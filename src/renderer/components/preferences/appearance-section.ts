@@ -3,7 +3,7 @@ import { createCustomSelect, type CustomSelectInstance } from '../custom-select.
 import { applyZoom, getZoomFactor, ZOOM_STEPS } from '../../zoom.js';
 import { t } from '../../i18n.js';
 import type { PreferencesContext, SectionController } from './section.js';
-import { toggleRow } from './shared.js';
+import { sectionDesc, subheading, toggleRow } from './shared.js';
 
 import type { Preferences, SidebarViews } from '../../../shared/types.js';
 
@@ -13,6 +13,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
   let zoomPrefUnsub: (() => void) | null = null;
   let sidebarCheckboxes: Record<keyof SidebarViews, HTMLInputElement> | null = null;
   let boardCardMetricsCheckbox: HTMLInputElement | null = null;
+  let bidiTextCheckbox: HTMLInputElement | null = null;
 
   function unsubZoom() {
     zoomPrefUnsub?.();
@@ -56,10 +57,15 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
         zoomSelect?.setValue(String(getZoomFactor()));
       });
 
-      const sidebarHeading = document.createElement('div');
-      sidebarHeading.className = 'preferences-subheading';
-      sidebarHeading.textContent = t('appearance.sidebarViews');
-      container.appendChild(sidebarHeading);
+      container.appendChild(subheading(t('appearance.terminal')));
+
+      const bidiText = toggleRow('pref-bidi-text', t('appearance.bidiText'), appState.preferences.bidiTextEnabled ?? false);
+      bidiTextCheckbox = bidiText.checkbox;
+      container.appendChild(bidiText.row);
+
+      container.appendChild(sectionDesc(t('appearance.bidiTextDesc')));
+
+      container.appendChild(subheading(t('appearance.sidebarViews')));
 
       const toggles: { key: keyof SidebarViews; label: string }[] = [
         { key: 'fileTree', label: t('appearance.fileTree') },
@@ -82,6 +88,8 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       boardHeading.textContent = t('appearance.board');
       container.appendChild(boardHeading);
 
+      container.appendChild(subheading(t('appearance.board')));
+
       const boardMetrics = toggleRow('pref-board-card-metrics', t('appearance.showMetricsOnCards'), appState.preferences.boardCardMetrics ?? true);
       boardCardMetricsCheckbox = boardMetrics.checkbox;
       container.appendChild(boardMetrics.row);
@@ -102,6 +110,9 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
           activeSessions: sidebarCheckboxes.activeSessions.checked,
         };
       }
+      if (bidiTextCheckbox && bidiTextCheckbox.checked !== (appState.preferences.bidiTextEnabled ?? false)) {
+        appState.setPreference('bidiTextEnabled', bidiTextCheckbox.checked);
+      }
       if (boardCardMetricsCheckbox && boardCardMetricsCheckbox.checked !== (appState.preferences.boardCardMetrics ?? true)) {
         patch.boardCardMetrics = boardCardMetricsCheckbox.checked;
       }
@@ -118,6 +129,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       if (zoomSelect) zoomSelect.destroy();
       themeSelect = null;
       zoomSelect = null;
+      bidiTextCheckbox = null;
     },
   };
 }

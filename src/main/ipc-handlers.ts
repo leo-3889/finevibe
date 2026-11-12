@@ -60,6 +60,9 @@ const PREFERENCE_KEYS = {
   locale: true, defaultProfiles: true, planModeDefaults: true,
   statusLineConsent: true, statusLineConsentCommand: true, statusLineConsentByDir: true,
   copyOnSelect: true, askAiFocus: true, defaultProjectsFolder: true,
+  // Upstream RTL terminals: an unlisted key is stripped here, so the preference
+  // would never persist across a restart.
+  bidiTextEnabled: true,
   keybindings: true, theme: true, readinessExcludedProviders: true,
   sidebarViews: true, boardCardMetrics: true,
   tuiMouseMode: true,

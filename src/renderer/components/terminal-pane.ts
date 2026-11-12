@@ -17,7 +17,7 @@ import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-sha
 import { openExternal } from '../open-external.js';
 import { FilePathLinkProvider, GithubLinkProvider } from './terminal-link-provider.js';
 import { attachAltScreenWheelScroll } from './terminal-wheel-scroll.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, loadWebglWithFallback, wrapBracketedPaste } from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer, wrapBracketedPaste , releaseTerminalRenderer} from './terminal-utils.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
 import { forwardResize } from '../sharing/share-manager.js';
 import { destroySearchBar } from './search-bar.js';
@@ -417,7 +417,7 @@ export function attachToContainer(sessionId: string, container: HTMLElement): vo
 
     attachCopyOnSelect(instance.terminal);
     collapseArmedTextareaOnContextMenu(instance.terminal);
-    loadWebglWithFallback(instance.terminal);
+    initTerminalRenderer(instance.terminal);
     // After open(), or it no-ops (see the note in createTerminal): plain-left
     // drag must stay a LOCAL selection even under SGR-mouse TUIs (rows 60/69).
     attachMouseForwardingGate(instance.terminal);
@@ -560,6 +560,7 @@ export function destroyTerminal(sessionId: string): void {
   destroySearchBar(sessionId);
   clearPendingPromptTimer(instance);
   window.finevibe.pty.kill(sessionId);
+  releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
   instance.element.remove();
   instances.delete(sessionId);

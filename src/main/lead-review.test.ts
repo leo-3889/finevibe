@@ -471,8 +471,10 @@ describe('review fixes (7c3238b9)', () => {
     const state = mockLoadState();
     requestLeadReview(SESSION_ID, REF);
     await flush();
-    const session = state.projects[0].sessions.find((x) => x.id === SESSION_ID);
-    expect(typeof session.leadReviewedAt).toBe('number');
+    const session = state.projects[0].sessions.find(
+      (x: { id: string; leadReviewedAt?: number }) => x.id === SESSION_ID,
+    );
+    expect(typeof session?.leadReviewedAt).toBe('number');
     expect(mockSaveState).toHaveBeenCalled();
     _resetLeadReviewForTesting();
     requestLeadReview(SESSION_ID, REF);

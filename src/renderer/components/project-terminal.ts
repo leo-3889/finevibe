@@ -7,7 +7,7 @@ import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-sha
 import { fitAllVisible } from './terminal-pane.js';
 import { destroySearchBar, hideSearchBar } from './search-bar.js';
 import { shortcutManager, displayKeys } from '../shortcuts.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, loadWebglWithFallback } from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer , releaseTerminalRenderer} from './terminal-utils.js';
 import { attachAltScreenWheelScroll } from './terminal-wheel-scroll.js';
 import { attachWin32TerminalKeys, unlatchWin32Key } from './win32-terminal-keys.js';
 import { isWin } from '../platform.js';
@@ -203,7 +203,7 @@ function activateShellInstance(instance: ShellTerminalInstance): void {
     // left-drag selects locally even when a TUI in the shell grabs the mouse.
     attachMouseForwardingGate(instance.terminal);
     collapseArmedTextareaOnContextMenu(instance.terminal);
-    loadWebglWithFallback(instance.terminal);
+    initTerminalRenderer(instance.terminal);
   }
   instance.element.style.display = '';
 
@@ -290,6 +290,7 @@ function closeShell(projectId: string, shellId: string): void {
 
   destroySearchBar(instance.sessionId);
   window.finevibe.pty.kill(instance.sessionId);
+  releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
   // C2R-13: the PTY dies here, so its mode-9001 latch entry dies with it.
   unlatchWin32Key(instance.sessionId);
@@ -452,6 +453,7 @@ function destroyAllShells(projectId: string): void {
   for (const instance of list) {
     destroySearchBar(instance.sessionId);
     window.finevibe.pty.kill(instance.sessionId);
+    releaseTerminalRenderer(instance.terminal);
     instance.terminal.dispose();
     // C2R-13: see closeShell — every killed PTY releases its latch entry.
     unlatchWin32Key(instance.sessionId);

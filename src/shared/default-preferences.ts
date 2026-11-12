@@ -26,6 +26,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   // `lead.enabled`, so this default costs nothing for a project with no lead.
   leadReviewsEnabled: true,
   copyOnSelect: false,
+  // RTL terminals (upstream #bidi): off by default — it forces the DOM renderer.
+  bidiTextEnabled: false,
   zoomFactor: 1.0,
   readinessExcludedProviders: [],
   sidebarViews: { gitPanel: true, sessionHistory: true, discussions: true, fileTree: true, activeSessions: true },

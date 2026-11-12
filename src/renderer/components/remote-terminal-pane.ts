@@ -6,7 +6,7 @@ import { getTerminalTheme } from '../terminal-theme.js';
 import { FitAddon } from '@xterm/addon-fit';
 import type { ShareMode } from '../../shared/sharing-types.js';
 import { appState } from '../state.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachMouseForwardingGate, loadWebglWithFallback } from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachMouseForwardingGate, initTerminalRenderer , releaseTerminalRenderer} from './terminal-utils.js';
 import { attachWin32TerminalKeys, unlatchWin32Key } from './win32-terminal-keys.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
 import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-shared.js';
@@ -152,7 +152,7 @@ export function attachRemoteToContainer(sessionId: string, container: HTMLElemen
     attachCopyOnSelect(instance.terminal);
     attachMouseForwardingGate(instance.terminal);
 
-    loadWebglWithFallback(instance.terminal);
+    initTerminalRenderer(instance.terminal);
   } else if (instance.element.parentElement !== container) {
     container.appendChild(instance.element);
   }
@@ -228,6 +228,7 @@ export function destroyRemoteTerminal(sessionId: string): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
 
+  releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
   // C2R-13: release this session's mode-9001 latch entry (the attach above keys
   // it `remote:<sessionId>`), otherwise every shared pane viewed by this
