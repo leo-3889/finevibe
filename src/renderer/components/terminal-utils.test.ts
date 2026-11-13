@@ -5,7 +5,7 @@ const { mockMatchesAnyShortcut, mockMatchEvent, mockPlatform, mockPreferences, m
   mockMatchesAnyShortcut: vi.fn(() => false),
   mockMatchEvent: vi.fn(() => false),
   mockPlatform: { isMac: false, isWin: false, isLinux: true },
-  mockPreferences: { copyOnSelect: false } as { copyOnSelect: boolean },
+  mockPreferences: { copyOnSelect: false, bidiTextEnabled: false } as { copyOnSelect: boolean; bidiTextEnabled: boolean },
   // The pane-alert banner attaches to the active session's mounted pane
   // (P1-20 rejections surface there).
   mockActiveSession: { current: null as { id: string } | null },
@@ -55,7 +55,7 @@ vi.mock('@xterm/addon-webgl', () => ({
 }));
 
 import { Terminal } from '@xterm/xterm';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, copySelection, copyText, createResizeCoalescer, initTerminalRenderer, pasteIntoTerminal, quoteShellPath, RESIZE_COALESCE_MS, _resetClipboardCopyStateForTesting } from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, copySelection, copyText, createResizeCoalescer, initTerminalRenderer, releaseTerminalRenderer, syncTerminalRenderers, pasteIntoTerminal, quoteShellPath, RESIZE_COALESCE_MS, _resetClipboardCopyStateForTesting, _resetForTesting as resetRendererRegistry } from './terminal-utils.js';
 
 const mockClipboardWrite = vi.fn().mockResolvedValue(undefined);
 // P3: clipboard writes are fire-and-forget `ipcRenderer.send` — void, no
@@ -121,6 +121,7 @@ class FakeTerminal {
   private selectionListener: (() => void) | null = null;
   private _selection = '';
   modes = { bracketedPasteMode: false };
+  input = vi.fn();
 
   attachCustomKeyEventHandler(handler: (e: KeyboardEvent) => boolean): void {
     this.keyHandler = handler;
@@ -483,6 +484,40 @@ describe('attachClipboardCopyHandler (macOS)', () => {
     expect(result).toBe(true);
     expect(mockFineVibeClipboardWrite).not.toHaveBeenCalled();
   });
+  it.each([
+    ['ArrowLeft', '\x01'],
+    ['ArrowRight', '\x05'],
+  ])('sends line motion for Cmd+%s on keydown', (key, seq) => {
+    const terminal = new FakeTerminal();
+    attachClipboardCopyHandler(terminal as any);
+
+    const preventDefault = vi.fn();
+    const result = terminal.simulateKey({ metaKey: true, key, type: 'keydown', preventDefault });
+
+    expect(result).toBe(false);
+    expect(preventDefault).toHaveBeenCalled();
+    expect(terminal.input).toHaveBeenCalledWith(seq);
+  });
+
+  it('suppresses Cmd+Arrow keyup without sending input', () => {
+    const terminal = new FakeTerminal();
+    attachClipboardCopyHandler(terminal as any);
+
+    const result = terminal.simulateKey({ metaKey: true, key: 'ArrowLeft', type: 'keyup', preventDefault: vi.fn() });
+
+    expect(result).toBe(false);
+    expect(terminal.input).not.toHaveBeenCalled();
+  });
+
+  it('leaves Shift+Cmd+Arrow to xterm', () => {
+    const terminal = new FakeTerminal();
+    attachClipboardCopyHandler(terminal as any);
+
+    const result = terminal.simulateKey({ metaKey: true, shiftKey: true, key: 'ArrowLeft', type: 'keydown' });
+
+    expect(result).toBe(true);
+    expect(terminal.input).not.toHaveBeenCalled();
+  });
 });
 
 describe('attachClipboardCopyHandler (non-mac Edit chords unchanged)', () => {
@@ -776,6 +811,8 @@ describe('copyText / copySelection (P3)', () => {
   });
 });
 describe('initTerminalRenderer', () => {
+  const makeTerminal = () => ({ loadAddon: vi.fn() });
+
   beforeEach(() => {
     webglState.shouldThrow = false;
     webglState.lastInstance = null;
