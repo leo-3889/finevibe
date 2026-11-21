@@ -1,9 +1,10 @@
 import * as fs from 'fs';
-import type { DeepSearchResult } from '../shared/types';
+import type { DeepSearchResult, DeepSearchScope } from '../shared/types';
+import { isPathUnder } from '../shared/platform';
 import type { CliProvider, TranscriptDiscovery } from './providers/provider';
 import { getAllProviders } from './providers/registry';
 import { readSearchIndex, writeSearchIndex, pruneSearchIndex } from './session-search-index';
-import { TRANSCRIPT_IO_CONCURRENCY, TRANSCRIPT_TEXT_SEPARATOR, mapWithConcurrency } from './providers/transcript-utils';
+import { TRANSCRIPT_IO_CONCURRENCY, TRANSCRIPT_TEXT_SEPARATOR, claudeProjectSlug, mapWithConcurrency } from './providers/transcript-utils';
 
 const MAX_DERIVED_NAME_LENGTH = 80;
 
@@ -195,6 +196,31 @@ async function readIndex(provider: CliProvider, transcriptPath: string, signal?:
   }
 }
 
+/** Unify separators and drop trailing ones (the filesystem root becomes '', which `isPathUnder` treats as containing every absolute path). */
+function normalizeDir(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+/**
+ * The scope's project roots: the path as the user added it plus its realpath. CLIs record
+ * the resolved `process.cwd()`, so a project added through a symlink would otherwise match nothing.
+ */
+async function projectRoots(projectPath: string): Promise<string[]> {
+  const roots = [normalizeDir(projectPath)];
+  try {
+    const real = normalizeDir(await fs.promises.realpath(projectPath));
+    if (real !== roots[0]) roots.push(real);
+  } catch { /* missing or unreadable — the given path is all we have */ }
+  return roots;
+}
+
+/** True when `cwd` is one of the project roots or anywhere beneath one, ignoring separator style. */
+function inProject(cwd: string, roots: string[]): boolean {
+  if (!cwd) return false;
+  const dir = normalizeDir(cwd);
+  return roots.some((root) => isPathUnder(dir, root));
+}
+
 function scoreFuzzy(textLower: string, query: string): number {
   const q = query.toLowerCase().trim();
   if (!q) return 0;
@@ -278,12 +304,34 @@ async function preflightTranscripts(
   return preflighted;
 }
 
-async function searchOneProvider(provider: CliProvider, query: string, signal?: AbortSignal): Promise<DeepSearchResult[]> {
+interface ResolvedScope {
+  roots: string[];
+  /** `claudeProjectSlug` of each root; '' for the filesystem root, which rules nothing out. */
+  claudeSlugs: string[];
+  cliSessionIds: Set<string>;
+}
+
+async function searchOneProvider(
+  provider: CliProvider,
+  query: string,
+  scope?: ResolvedScope,
+  signal?: AbortSignal,
+): Promise<DeepSearchResult[]> {
   if (!provider.discoverTranscripts || !provider.indexTranscript || signal?.aborted) return [];
   let discovery: TranscriptDiscovery;
   try { discovery = await provider.discoverTranscripts(signal); } catch { return []; }
   if (signal?.aborted) return [];
-  const descriptors = discovery.descriptors;
+  const allDescriptors = discovery.descriptors;
+  // Narrow before reading any file: a known cwd decides now. Claude descriptors carry
+  // only the folder slug, which is lossy, so it can rule a transcript out but not in.
+  const keep = (id: string, cwd: string): boolean =>
+    !scope || scope.cliSessionIds.has(id) || inProject(cwd, scope.roots);
+  const descriptors = allDescriptors.filter((d) => {
+    if (d.projectCwd) return keep(d.cliSessionId, d.projectCwd);
+    if (!scope || provider.meta.id !== 'claude' || !d.projectSlug) return true;
+    return scope.cliSessionIds.has(d.cliSessionId) || scope.claudeSlugs.some((slug) =>
+      slug === '' || d.projectSlug === slug || d.projectSlug!.startsWith(slug + '-'));
+  });
   let preflighted: Map<string, { entry: CacheEntry } | { version: StatVersion }>;
   try {
     preflighted = await preflightTranscripts(provider, descriptors.map(d => d.transcriptPath), signal);
@@ -314,6 +362,10 @@ async function searchOneProvider(provider: CliProvider, query: string, signal?: 
       }
     }
     if (signal?.aborted || !entry.textLower) return;
+    // A scoped search also checks the cwd the index just read: a descriptor's
+    // own projectCwd is optional, and Claude's folder slug alone cannot rule a
+    // transcript in.
+    if (!desc.projectCwd && !keep(desc.cliSessionId, entry.cwd)) return;
     const score = scoreFuzzy(entry.textLower, query);
     const identity = `${desc.profileId ?? ''}\u0000${desc.cliSessionId}`;
     const previous = best.get(identity);
@@ -333,13 +385,25 @@ async function searchOneProvider(provider: CliProvider, query: string, signal?: 
     console.warn(`[session-search] transcript discovery incomplete for ${provider.meta.id} (${root}); keeping the derived index`);
   }
   if (!signal?.aborted && discovery.complete && claimPruneSlot(provider.meta.id, Date.now())) {
-    await pruneSearchIndex(provider.meta.id, descriptors.map(d => d.transcriptPath));
+    // Prune off the FULL discovery list, never the scoped subset: a scoped search
+    // that only saw one project's paths would otherwise drop every other index entry.
+    await pruneSearchIndex(provider.meta.id, allDescriptors.map(d => d.transcriptPath));
   }
   return [...best.values()];
 }
 
-export async function searchSessions(query: string, signal?: AbortSignal): Promise<DeepSearchResult[]> {
+/** Searches every provider's transcripts, or only one project's when `scope` is given. */
+export async function searchSessions(
+  query: string,
+  scope?: DeepSearchScope,
+  signal?: AbortSignal,
+): Promise<DeepSearchResult[]> {
   if (!query.trim() || signal?.aborted) return [];
+  let resolved: ResolvedScope | undefined;
+  if (scope) {
+    const roots = await projectRoots(scope.projectPath);
+    resolved = { roots, claudeSlugs: roots.map(claudeProjectSlug), cliSessionIds: new Set(scope.cliSessionIds) };
+  }
   // Cancellation has to reach the items queued behind the read gate, not
   // only the ones in flight (P2-71).
   const onAbort = signal && (() => drainReadQueue());
@@ -350,7 +414,7 @@ export async function searchSessions(query: string, signal?: AbortSignal): Promi
     // capped at TRANSCRIPT_IO_CONCURRENCY — the old serial loop just
     // serialized six discovery sweeps on top of that cap.
     const perProvider = await Promise.all(
-      getAllProviders().map(provider => searchOneProvider(provider, query, signal)),
+      getAllProviders().map(provider => searchOneProvider(provider, query, resolved, signal)),
     );
     const results = perProvider.flat();
     results.sort((a, b) => b.score - a.score);

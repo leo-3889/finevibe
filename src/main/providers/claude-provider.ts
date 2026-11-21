@@ -13,7 +13,7 @@ import { startConfigWatcher as startConfigWatch, stopConfigWatcher as stopConfig
 import { getClaudeConfig, isManagedMcpConfigDir } from '../claude-cli';
 import { guardedInstall, validateSettings, reinstallSettings } from '../settings-guard';
 import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
-import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, UUID_RE, collectProfileRoots, TranscriptDiscoveryScan, readdirForDiscovery } from './transcript-utils';
+import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, UUID_RE, claudeProjectSlug, collectProfileRoots, TranscriptDiscoveryScan, readdirForDiscovery } from './transcript-utils';
 import { writeAgentFile, deleteAgentFile } from './agent-files';
 
 /**
@@ -186,7 +186,7 @@ export class ClaudeProvider implements CliProvider {
     // which the app owns. Decline as the provider's no-match shape.
     if (configDir && !isManagedMcpConfigDir(configDir)) return null;
     // Claude encodes the project path by replacing any non-alphanumeric char with '-'
-    const slug = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+    const slug = claudeProjectSlug(projectPath);
     const root = configDir ?? path.join(os.homedir(), '.claude');
     const filePath = path.join(root, 'projects', slug, `${cliSessionId}.jsonl`);
     return fs.existsSync(filePath) ? filePath : null;

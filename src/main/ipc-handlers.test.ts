@@ -1906,7 +1906,7 @@ it('cancels superseded IPC searches, palette cancellation and window destruction
   const sender = new EventEmitter();
   const signals: AbortSignal[] = [];
   const complete: Array<() => void> = [];
-  vi.mocked(searchSessions).mockImplementation((_query, signal) => {
+  vi.mocked(searchSessions).mockImplementation((_query, _scope, signal) => {
     signals.push(signal!);
     return new Promise(resolve => complete.push(() => resolve([])));
   });

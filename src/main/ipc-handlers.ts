@@ -30,7 +30,7 @@ import { listProfiles as listChromeProfiles, runImport as runChromeImport, clear
 import { sweepImportTempDirs } from './chrome-import/copy';
 import { dirSizeBytes } from './launch-session-dir';
 import { getLegacyRetirementStatus } from './userdata-migration';
-import type { ChromeImportOptions, ChromeImportProgress, ClipboardSource, ClipboardPastePayload } from '../shared/types';
+import type { ChromeImportOptions, ChromeImportProgress, ClipboardSource, ClipboardPastePayload, DeepSearchScope } from '../shared/types';
 import { shouldWarnStatusLine, getDirConsent, recordDirConsent } from './settings-guard';
 import { getMainWindow, showAndFocusWindow } from './main-window';
 import { registerLeafDomains } from './ipc/leaf-domains';
@@ -1444,13 +1444,13 @@ export function registerIpcHandlers(): void {
   ipcMain.on('session:cancelDeepSearch', safeOn('session:cancelDeepSearch', (event) => {
     searches.get(event.sender)?.abort();
   }));
-  ipcMain.handle('session:deepSearch', async (event, query: string) => {
+  ipcMain.handle('session:deepSearch', async (event, query: string, scope?: DeepSearchScope) => {
     searches.get(event.sender)?.abort();
     const controller = new AbortController();
     searches.set(event.sender, controller);
     const cancel = () => controller.abort();
     event.sender.once('destroyed', cancel);
-    try { return await searchSessions(query, controller.signal); }
+    try { return await searchSessions(query, scope, controller.signal); }
     finally {
       event.sender.removeListener('destroyed', cancel);
       if (searches.get(event.sender) === controller) searches.delete(event.sender);
