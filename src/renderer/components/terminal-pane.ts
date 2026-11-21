@@ -20,6 +20,7 @@ import { FilePathLinkProvider, GithubLinkProvider } from './terminal-link-provid
 import { attachAltScreenWheelScroll } from './terminal-wheel-scroll.js';
 import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer, wrapBracketedPaste , releaseTerminalRenderer} from './terminal-utils.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
+import { attachHoverCard } from './hover-card.js';
 import { forwardResize } from '../sharing/share-manager.js';
 import { destroySearchBar } from './search-bar.js';
 
@@ -672,23 +673,21 @@ function spendText(w: LimitWindow, sep: string): string | null {
 }
 
 function usageLimitsTooltip(accountKey: string): string {
-  const lines = getRateLimits(accountKey).map((w) => {
+  return getRateLimits(accountKey).map((w) => {
     const pct = `${Math.round(w.usedPercentage)}%`;
     const spend = spendText(w, ' of ');
     const used = spend ? `${spend} (${pct})` : `${pct} used`;
     const reset = w.resetsAt !== undefined ? ` · resets in ${formatResetIn(w.resetsAt)}` : '';
     return `${LIMIT_LABELS[w.key].long}: ${used}${reset}`;
-  });
-  lines.push('Shared by every tab on this profile');
-  return lines.join('\n');
+  }).join('\n');
 }
 
 /**
  * Plan usage limits segment: `5h ▬ 42% · 7d ▬ 18%` (or `spend ▬ $271 / $500`).
  * Null when the preference is off or Claude sent no live windows for this
  * account (API-key logins, before any tab's first reply), so the segment and
- * its rule disappear. The hover text is computed on hover so its reset
- * countdown is current; the node survives cost ticks (see `limitsSeg`).
+ * its rule disappear. Its hover card text is built when the card opens so the
+ * reset countdown is current; the node survives cost ticks (see `limitsSeg`).
  */
 function buildUsageLimits(accountKey: string): HTMLElement | null {
   if (appState.preferences.showUsageLimits === false) return null;
@@ -710,7 +709,9 @@ function buildUsageLimits(accountKey: string): HTMLElement | null {
     );
     return lim;
   }));
-  seg.addEventListener('mouseenter', () => { seg.title = usageLimitsTooltip(accountKey); });
+  // The app's hover card, not a native `title`, which never showed on this segment.
+  // Text is built when the card opens, so the reset countdown is current.
+  attachHoverCard(seg, () => usageLimitsTooltip(accountKey));
   return seg;
 }
 
@@ -783,7 +784,14 @@ export function updateCostDisplay(sessionId: string, cost: CostInfo | null): voi
       next.push(fresh);
     }
   });
-  el.replaceChildren(...next);
+  // Touch only what changed: keep the common prefix (index 0 is the usage-limits
+  // segment when present) and re-append from the first divergence. This runs on
+  // nearly every statusLine payload, and detaching the segment under the pointer
+  // — via replaceChildren() or a re-append — cancels the hover card it opened.
+  let shared = 0;
+  while (shared < next.length && shared < existing.length && existing[shared] === next[shared]) shared++;
+  for (const node of existing.slice(shared)) node.remove();
+  for (const node of next.slice(shared)) el.appendChild(node);
 
   if (cost && (cost.totalInputTokens > 0 || outTokens > 0)) {
     const durationSec = (cost.totalDurationMs / 1000).toFixed(1);
