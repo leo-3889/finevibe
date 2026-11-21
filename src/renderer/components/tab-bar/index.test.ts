@@ -73,7 +73,10 @@ vi.mock('../../state.js', () => ({
 }));
 vi.mock('../../session-activity.js', () => ({
   onChange: (cb: (sessionId: string, status: string) => void) => { harness.statusCbs.push(cb); },
+  onBackgroundChange: () => () => {},
   getStatus: () => 'idle',
+  getBackgroundTasks: () => [],
+  showsBackgroundWork: () => false,
   STATUS_GLYPH: {},
 }));
 vi.mock('../../host-registry.js', () => ({

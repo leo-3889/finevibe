@@ -4,7 +4,7 @@ import { LOCAL_HOST_ID } from '../../../shared/types.js';
 import { hostChipHtml } from '../../host-scope.js';
 import { getHostColor, getHostName, getEnrolledHosts } from '../../host-registry.js';
 import { findGroupForSession, isGroupableTab, TAB_GROUP_DWELL_MS } from '../../state/tab-group-state.js';
-import { getStatus, STATUS_GLYPH, type SessionStatus } from '../../session-activity.js';
+import { getStatus, getBackgroundTasks, showsBackgroundWork, STATUS_GLYPH, type SessionStatus } from '../../session-activity.js';
 import { isUnread } from '../../session-unread.js';
 import { hasUnreadInProject as hasGithubUnread } from '../../github-unread.js';
 import { ICON_KANBAN, ICON_TEAM, ICON_OVERVIEW } from '../../icons.js';
@@ -85,9 +85,16 @@ function sweepGroupHighlights(): void {
   for (const el of tabListEl.querySelectorAll('.drag-over-group')) el.classList.remove('drag-over-group');
 }
 
-function buildTooltip(status: SessionStatus, cliSessionId?: string): string {
+function buildTooltip(status: SessionStatus, cliSessionId?: string, sessionId?: string): string {
   const statusLine = t('tab.tooltip.statusPrefix', { status });
   const lines = [statusLine];
+  // Work that outlives the turn, listed under the status line. Only while the
+  // turn is over (showsBackgroundWork), because a new turn makes the list stale.
+  if (sessionId !== undefined && showsBackgroundWork(sessionId)) {
+    const tasks = getBackgroundTasks(sessionId);
+    lines.push(t('tab.tooltip.background', { count: tasks.length }));
+    for (const task of tasks) lines.push(`  ${task.type}${task.description ? `: ${task.description}` : ''}`);
+  }
   if (cliSessionId) lines.push(t('tab.tooltip.sessionPrefix', { cliSessionId }));
   return lines.join('\n');
 }
@@ -146,8 +153,13 @@ function tabTitle(_project: ProjectRecord, session: SessionRecord, status: Sessi
     case 'project-tab': return t('tab.tooltip.projectTools');
     case 'kanban': return t('tab.tooltip.kanbanBoard');
     case 'team': return t('tab.tooltip.team');
-    default: return buildTooltip(status, session.cliSessionId ?? undefined);
+    default: return buildTooltip(status, session.cliSessionId ?? undefined, session.id);
   }
+}
+
+/** The status dot's classes: the status, plus `bg` while background work outlives the turn. */
+function statusDotClass(status: SessionStatus, sessionId: string): string {
+  return `tab-status ${status}${showsBackgroundWork(sessionId) ? ' bg' : ''}`;
 }
 
 function startRename(tab: HTMLElement, project: ProjectRecord, session: SessionRecord): void {
@@ -657,7 +669,7 @@ export function render(): void {
     tab.title = tabTitle(project, session, status);
     const namePrefix = tabNamePrefix(session, project);
     const shareIndicator = sharing ? `<span class="tab-share-indicator" title="${esc(t('tab.shareIndicatorTooltip'))}"></span>` : '';
-    const statusDot = isSpecial ? '' : `<span class="tab-status ${status}" aria-hidden="true">${STATUS_GLYPH[status]}</span>`;
+    const statusDot = isSpecial ? '' : `<span class="${statusDotClass(status, session.id)}" aria-hidden="true">${STATUS_GLYPH[status]}</span>`;
     // pi-lens-ignore: xss-innerhtml, slop, no-inner-html
     tab.innerHTML = `
       ${statusDot}
@@ -810,11 +822,14 @@ export function render(): void {
 }
 
 // Surgically update a single tab's status dot + tooltip without a full re-render.
-export function updateTabStatus(sessionId: string, status: SessionStatus): void {
+export function updateTabStatus(sessionId: string, status?: SessionStatus): void {
+  // The status listener passes the new status; the background-work listener
+  // carries no status and the dot reads the live one.
+  const current = status ?? getStatus(sessionId);
   const dot = tabListEl.querySelector(`.tab-item[data-session-id="${sessionId}"] .tab-status`) as HTMLElement | null;
   if (dot) {
-    dot.className = `tab-status ${status}`;
-    dot.textContent = STATUS_GLYPH[status];
+    dot.className = statusDotClass(current, sessionId);
+    dot.textContent = STATUS_GLYPH[current];
   }
   const tab = tabListEl.querySelector(`.tab-item[data-session-id="${sessionId}"]`) as HTMLElement | null;
   if (tab) {
@@ -824,7 +839,7 @@ export function updateTabStatus(sessionId: string, status: SessionStatus): void 
     // it. Same reason the dot write above is guarded — render() omits the
     // .tab-status span for those tabs.
     if (!session || isCliSession(session)) {
-      tab.title = buildTooltip(status, session?.cliSessionId ?? undefined);
+      tab.title = buildTooltip(current, session?.cliSessionId ?? undefined, sessionId);
     }
   }
 }

@@ -63,6 +63,9 @@ const PREFERENCE_KEYS = {
   // Upstream RTL terminals: an unlisted key is stripped here, so the preference
   // would never persist across a restart.
   bidiTextEnabled: true,
+  // Upstream plan usage limits in the status rail: unlisted here means stripped
+  // at this boundary, so the toggle would never persist.
+  showUsageLimits: true,
   keybindings: true, theme: true, readinessExcludedProviders: true,
   sidebarViews: true, boardCardMetrics: true,
   tuiMouseMode: true,

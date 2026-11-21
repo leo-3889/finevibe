@@ -28,6 +28,10 @@ export const DEFAULT_PREFERENCES: Preferences = {
   copyOnSelect: false,
   // RTL terminals (upstream #bidi): off by default — it forces the DOM renderer.
   bidiTextEnabled: false,
+  // Plan usage limits (5h/7d or gateway spend) in the session status rail. On:
+  // the meter only renders when Claude actually reports `rate_limits`, so a
+  // default-on costs nothing for accounts that never send them.
+  showUsageLimits: true,
   zoomFactor: 1.0,
   readinessExcludedProviders: [],
   sidebarViews: { gitPanel: true, sessionHistory: true, discussions: true, fileTree: true, activeSessions: true },

@@ -4,11 +4,12 @@ import { initSidebar, promptNewProject } from './components/sidebar.js';
 import { initTabBar } from './components/tab-bar/index.js';
 import { initSplitLayout } from './components/split-layout.js';
 import { initKeybindings } from './keybindings.js';
-import { handlePtyData, destroyTerminal, updateCostDisplay, updateContextDisplay, applyThemeToAllTerminals, refreshProfileLabels } from './components/terminal-pane.js';
-import { setHookStatus, notifyInterrupt, noteInspectorEvents } from './session-activity.js';
+import { handlePtyData, destroyTerminal, updateCostDisplay, updateContextDisplay, applyThemeToAllTerminals, refreshCostDisplays, rateLimitAccountKey } from './components/terminal-pane.js';
+import { setHookStatus, notifyInterrupt, noteInspectorEvents, setBackgroundTasks } from './session-activity.js';
 import { parseCost, setCostData, onChange as onCostChange } from './session-cost.js';
 import { applyCliSessionName } from './session-title.js';
 import { setContextData, onChange as onContextChange } from './session-context.js';
+import { setRateLimits, onChange as onRateLimitsChange } from './account-rate-limits.js';
 import { initNotificationSound } from './notification-sound.js';
 import { initNotificationDesktop } from './notification-desktop.js';
 import { init as initSessionUnread } from './session-unread.js';
@@ -215,6 +216,8 @@ async function main(): Promise<void> {
     if (!appState.hasSession(sessionId)) return;
     logDebugEvent('costData', sessionId, costData);
     setCostData(sessionId, costData);
+    const accountKey = rateLimitAccountKey(sessionId);
+    if (accountKey !== null) setRateLimits(accountKey, costData.rate_limits);
     const contextBefore = getContext(sessionId);
     setContextData(sessionId, costData.context_window);
     captureInitialContext(sessionId, costData.context_window);
@@ -241,6 +244,9 @@ async function main(): Promise<void> {
     }
   });
 
+  // Limits are per account: one tab's report repaints every tab on that profile.
+  onRateLimitsChange(refreshCostDisplays);
+
   onCostChange((sessionId, cost) => {
     updateCostDisplay(sessionId, cost);
     appState.updateSessionCost(sessionId, cost);
@@ -255,6 +261,12 @@ async function main(): Promise<void> {
     if (!appState.hasSession(sessionId)) return;
     logDebugEvent('hookStatus', sessionId, hookName ? `${hookName}: ${status}` : status);
     setHookStatus(sessionId, status, hookName);
+  });
+
+  window.finevibe.session.onBackgroundTasks((sessionId, tasks) => {
+    if (!appState.hasSession(sessionId)) return;
+    logDebugEvent('backgroundTasks', sessionId, { count: tasks.length });
+    setBackgroundTasks(sessionId, tasks);
   });
 
   window.finevibe.session.onInspectorEvents((sessionId, events) => {
@@ -443,6 +455,10 @@ window.addEventListener('beforeunload', () => appState.flushPersistSync());
     if (autoTitle && !lastAutoTitle) window.finevibe.session.resyncStatus();
     lastAutoTitle = autoTitle;
 
+    // Status-bar display prefs (usage limits) live in the cost cluster. Repainting
+    // it is cheap and idempotent, so no per-pref change tracking.
+    refreshCostDisplays();
+
     const newLocale = appState.preferences.locale;
     if (newLocale && newLocale !== lastLocale) {
       lastLocale = newLocale;
@@ -452,7 +468,7 @@ window.addEventListener('beforeunload', () => appState.flushPersistSync());
     }
   });
   // Adding/removing a profile changes whether the status-line profile label is shown.
-  appState.on('profiles-changed', () => refreshProfileLabels());
+  appState.on('profiles-changed', () => refreshCostDisplays());
 
   const savedZoom = getZoomFactor();
   if (savedZoom !== 1.0) window.finevibe.zoom.set(savedZoom);
