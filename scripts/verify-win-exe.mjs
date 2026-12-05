@@ -299,7 +299,14 @@ if (isSetup) {
   } catch (err) {
     fail(`cannot read the app version from package.json: ${err.message}`);
   }
-  if (strings.FileVersion.split('-')[0] !== appVersion.split('-')[0]) {
+  // The app version must be what the stub carries. CI additionally passes
+  // `--config.buildVersion=<version>.<build>` so the Windows artifacts and the PE
+  // FileVersion share the 4th segment (NsisTarget stamps the stub from
+  // appInfo.buildVersion), which makes the stub version prefix-shaped relative to
+  // package.json — accept that, and nothing else.
+  const core = appVersion.split('-')[0];
+  const fvCore = (strings.FileVersion ?? '').split('-')[0];
+  if (fvCore !== core && !fvCore.startsWith(`${core}.`)) {
     fail(`Setup FileVersion ${JSON.stringify(strings.FileVersion)} does not carry the app version ${JSON.stringify(appVersion)}`);
   }
 } else {

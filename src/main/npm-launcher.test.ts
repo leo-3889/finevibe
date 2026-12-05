@@ -700,6 +700,31 @@ describe('packaged build configuration', () => {
     expect(build.files).not.toContain('!dist/**/*.map');
   });
 
+  it('keeps the build-number segment out of every artifact name the launcher fetches', () => {
+    // OPEN-16: `4.0.0.<build>` is a Windows-only on-disk marker — the NSIS Setup and
+    // portable names carry `${env.FB_BUILD}` so a build is identifiable in a folder of
+    // installers. It must not reach `build.win` or `build.linux`: `bin/finevibe.js`
+    // downloads the win zip (:51), the mac zip (:55-56) and the AppImage (:63) by
+    // name, so a segment there 404s every fresh `npx finevibe` install while every CI
+    // glob still matches (the mac case is the next test).
+    expect(build.nsis.artifactName).toContain('${env.FB_BUILD}');
+    expect(build.portable.artifactName).toContain('${env.FB_BUILD}');
+    for (const key of ['win', 'linux']) {
+      const name = build[key]?.artifactName;
+      expect(name, `build.${key}.artifactName must stay defined`).toBeTruthy();
+      expect(name).not.toContain('FB_BUILD');
+    }
+    // An undefined `env.*` macro is a hard abort, not a dropped suffix
+    // (app-builder-lib util/macroExpander.js:41-47), so the one workflow step that
+    // produces these two targets must export the variable — without it the
+    // build-windows job fails instead of shipping an oddly-named artifact.
+    const workflow = fs.readFileSync(
+      path.join(process.cwd(), '.github', 'workflows', 'release.yml'),
+      'utf8',
+    );
+    expect(workflow).toContain('FB_BUILD: ${{ inputs.build_number || github.run_number }}');
+  });
+
   it('leaves the mac artifact names at the builder defaults (row 72)', () => {
     // linux/win set `artifactName`; mac deliberately does not, and the
     // asymmetry is a download contract, not an oversight.

@@ -39,9 +39,15 @@ try {
   process.exit(1);
 }
 
-// Win32 version resources need 4 numeric parts: "0.3.9-dev" -> "0.3.9.0"
+// Win32 version resources need 4 numeric parts: "0.3.9-dev" -> "0.3.9.0".
+// FB_BUILD (the build segment release.yml exports into the Windows build) is the
+// 4th part when it is a plain integer, so the stamped exe and the
+// ${env.FB_BUILD} artifact names carry the same number. Unset or non-numeric
+// FB_BUILD keeps today's zero-pad exactly.
 const parts = String(pkg.version).split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
-while (parts.length < 4) parts.push(0);
+const envBuild = String(process.env.FB_BUILD ?? '').trim();
+const buildSegment = parts.length < 4 && /^\d+$/.test(envBuild) ? Number(envBuild) : null;
+while (parts.length < 4) parts.push(buildSegment ?? 0);
 const version = parts.join('.');
 
 const productName = pkg.build?.productName || 'FineVibe';
@@ -66,4 +72,7 @@ try {
   process.exit(1);
 }
 
+console.log(buildSegment != null
+  ? `4th version part: ${buildSegment} (from FB_BUILD)`
+  : '4th version part: 0 (zero-pad; FB_BUILD unset or not a plain integer)');
 console.log(`Stamped ${rel(exe)}: v${version}, icon ${rel(icon)}, product "${productName}", company "${author}"`);

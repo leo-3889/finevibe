@@ -109,11 +109,54 @@ its native runner and publishes to GitHub Releases:
 | `build-linux` | ubuntu-latest | `AppImage`, `deb` | x64 |
 | `build-windows` | windows-2022 | NSIS Setup `.exe`, portable `.exe`, `zip` | x64 |
 
-Artifact names come from `build.linux/win.artifactName`, e.g.
-`FineVibe-<version>-linux-amd64.deb`, plus `latest.yml` for the
+Artifact names come from the `build.*.artifactName` templates: `build.linux`
+(`FineVibe-<version>-linux-amd64.deb`), `build.win`
+(`FineVibe-<version>-win-x64.zip` — the template for every win target that does
+not override it), and the two Windows-only overrides `build.nsis`
+(`FineVibe-Setup-<version>.<build>.exe`) and `build.portable`
+(`FineVibe-<version>.<build>.exe`), plus `latest.yml` for the
 electron-updater/npm launcher. The `${arch}` macro is EXTENSION-aware
 (`builder-util getArtifactArchName`): x64 renders `amd64` for deb/snap but
 `x86_64` for AppImage/rpm — never assume one spelling for all linux targets.
+
+**The `<build>` segment (4th version part) is the NSIS Setup and portable names
+only, and it is spelled `${env.FB_BUILD}`** — `release.yml`'s `build_number`
+workflow_dispatch input, falling back to `github.run_number`. It must NOT reach
+`build.linux`, `build.win` or `build.mac`: `bin/finevibe.js` downloads those by
+name (`:51` win zip, `:55-56` mac zip, `:63` AppImage) and
+`src/main/npm-launcher.test.ts` derives the expected asset names from the very
+templates, so a segment there 404s every fresh `npx finevibe` install while
+every CI glob still matches. The linux template is shared by the deb and the
+launcher-fetched AppImage (one string, two extensions), and mac has no
+`artifactName` at all — see below, that absence is the contract. `package.json`
+`version` itself stays 3-part semver (the `release.yml` version gate rejects
+anything else; the deb control metadata and
+`appInfo.getVersionInWeirdWindowsForm` both parse 3 parts).
+
+Two consequences of the `${env.FB_BUILD}` spelling, both load-bearing:
+- The variable MUST be present for any build that produces those two artifacts.
+  An undefined env macro is a hard abort, not a dropped suffix
+  (`InvalidConfigurationError` / `ERR_ELECTRON_BUILDER_ENV_NOT_DEFINED`,
+  `app-builder-lib/…/out/util/macroExpander.js:41-47`), and there is no
+  default-value syntax — `${env.FB_BUILD:-0}` expands literally. So every
+  hand-run Windows nsis/portable build (`npm run dist`,
+  `npm run dist:win:local`, the wine cross-build) has to set `FB_BUILD` (use
+  `FB_BUILD=0` for a throwaway). Expansion is per-target
+  (`app-builder-lib/…/out/targets/nsis/NsisTarget.js:136` — the same class serves
+  the portable target, `:105`), so the linux and mac jobs never touch these two
+  patterns.
+- The `build-windows` Build step also passes
+  `--config.buildVersion=<version>.<build>`, which is what puts the same segment
+  in the PE `FileVersion`: `app-builder-lib/…/out/winPackager.js:142` sets the
+  app exe's file version from `appInfo.buildVersion` (`shortVersion` is unset) and
+  `app-builder-lib/…/out/targets/nsis/NsisTarget.js:388` stamps the Setup stub
+  from it. `ProductVersion` stays `<version>.0` — that one is
+  `getVersionInWeirdWindowsForm`, which reads `version`, not `buildVersion`.
+  This is the CI stamp path: the release workflow leaves
+  `win.signAndEditExecutable` on, so electron-builder's own rcedit edits the
+  exe and `npm run win:stamp` never runs there (it is the local-flow bypass,
+  and it takes its 4th part from `FB_BUILD` the same way).
+
 `build.mac.minimumSystemVersion` (row 76) is electron-builder's
 `LSMinimumSystemVersion`: it ships the Electron runtime's macOS floor (Electron
 41 = macOS 12 Monterey; Electron 38 dropped Big Sur, 44 drops Monterey) so an
@@ -190,7 +233,9 @@ deletes `out/win-unpacked` automatically after the nsis+zip legs.
 `npm run dev` build first, then launch it. `out/` is the electron-builder
 artifact tree (see [Build output
 directories](#build-output-directories)). `npm run dist:win:local` produces
-the standalone `out/FineVibe-Setup-<version>.exe` installer as one gated
+the standalone `out/FineVibe-Setup-<version>.<build>.exe` installer
+(`FB_BUILD` must be set — see [Artifact matrix](#artifact-matrix); `FB_BUILD=0`
+is the local convention) as one gated
 chain: dir build → `win:verify:native` → `win:stamp` → `win:verify` →
 nsis+zip repack from `out/win-unpacked` → `win:verify:setup`, so a native-ABI,
 stamp or identity failure aborts before anything ships. `npm run clean` removes `dist/` and `out/`; an

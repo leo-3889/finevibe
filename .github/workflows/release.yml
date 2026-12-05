@@ -18,6 +18,19 @@ on:
         required: false
         default: 'main'
         type: string
+      build_number:
+        description: 'Build segment for the Windows artifacts (4th version part + Setup/portable names). Empty = this run number'
+        required: false
+        default: ''
+        type: string
+      changelog_base:
+        # OPEN-17: the carried-over upstream tag v0.3.11 points at bdb10414, not at this
+        # fork's replayed "release: v0.3.11" (29379c1e), so the "previous v* tag" base
+        # narrates ~98 commits; this overrides only the base ref of that range.
+        description: 'Base ref for the changelog commit range instead of the previous v* tag. Empty = previous tag (default behaviour)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -94,7 +107,7 @@ jobs:
           Today's date is: $(date +%Y-%m-%d)
 
           Generate release notes and prepend them to CHANGELOG.md:
-          - Find the previous version tag: run 'git tag --list "v*" --sort=-version:refname'. The previous tag is the first tag that is NOT v${{ steps.version.outputs.version }}. If no previous tag exists, use the root commit.
+          - ${{ inputs.changelog_base != '' && format('Base-ref override: use {0} as the previous ref for the commit range and skip the tag lookup below. ', inputs.changelog_base) || '' }}Find the previous version tag: run 'git tag --list "v*" --sort=-version:refname'. The previous tag is the first tag that is NOT v${{ steps.version.outputs.version }}. If no previous tag exists, use the root commit.
           - Collect commits between the previous tag and HEAD using 'git log <range> --pretty=format:"%H %s" --no-merges'.
           - Filter out commits that are NOT user-facing (changelog is for end users of the app, not contributors). For each commit, inspect its changed files via 'git show --name-only --pretty=format: <sha>'. Exclude a commit if ALL of its changed files fall within these paths/patterns:
             - '.github/' (workflows, actions, issue templates, PR templates)
@@ -534,8 +547,22 @@ jobs:
       - name: Build
         # P1-8: `--publish never` — builds must not race the shared tag;
         # the single `publish` job below uploads every artifact.
+        # FB_BUILD is the 4th version segment, and it is NOT optional here:
+        # build.nsis/portable.artifactName expand `${env.FB_BUILD}`, and an
+        # undefined env macro aborts the target with
+        # ERR_ELECTRON_BUILDER_ENV_NOT_DEFINED (app-builder-lib
+        # util/macroExpander.js:41-47), so it falls back to the run number.
+        # --config.buildVersion is what puts the same segment in the PE
+        # FileVersion resource (appInfo.buildVersion: winPackager
+        # signAndEditResources sets the app exe from it, NsisTarget.js:388 the
+        # Setup stub); package.json "version" stays 3-part semver. This is the
+        # only step that produces the nsis/portable artifacts, so it is the only
+        # one that needs the segment. The linux/mac jobs are untouched: their
+        # names are fetched by bin/finevibe.js verbatim.
+        env:
+          FB_BUILD: ${{ inputs.build_number || github.run_number }}
         run: npm run build && npm run icons
-          && npx electron-builder --win --publish never --x64
+          && npx electron-builder --win --publish never --x64 --config.buildVersion="$(node -p 'require("./package.json").version').$env:FB_BUILD"
 
       - name: Verify packed native modules target the Electron ABI
         # Row 74: the two guards below only read PE resources, so nothing

@@ -1,6 +1,6 @@
 {
   "name": "finevibe",
-  "version": "0.3.11",
+  "version": "4.0.0",
   "description": "A terminal-centric IDE for AI-powered CLI tools, built on Electron",
   "author": {
     "name": "leo-3889",
@@ -131,12 +131,12 @@
       "icon": "build/icon.ico"
     },
     "nsis": {
-      "artifactName": "FineVibe-Setup-${version}.${ext}",
+      "artifactName": "FineVibe-Setup-${version}.${env.FB_BUILD}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     },
     "portable": {
-      "artifactName": "FineVibe-${version}.${ext}"
+      "artifactName": "FineVibe-${version}.${env.FB_BUILD}.${ext}"
     },
     "publish": {
       "provider": "github",
