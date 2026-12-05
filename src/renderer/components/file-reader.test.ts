@@ -258,30 +258,8 @@ describe('CRLF rendering (raw file reader)', () => {
   });
 });
 
-describe('remote file preview (per-host providers, parent plan §11)', () => {
-  it('routes the read through the host rail and watches via the host id', async () => {
-    const readFile = vi.fn().mockResolvedValue({ ok: true, content: 'from the host' });
-    const watchDir = vi.fn();
-    Object.assign((globalThis as unknown as { window: { finevibe: { fs: unknown } } }).window.finevibe.fs, {
-      readFile, watchDir,
-    });
-    createFileReaderPane('remote-pane', '/home/dev/dev/app/x.ts', undefined, 'h1');
-    const instance = getFileReaderInstance('remote-pane')!;
-    document.body.appendChild(instance.element);
-    try {
-      showFileReaderPane('remote-pane', false);
-      await vi.waitFor(() => expect(instance.loaded).toBe(true));
-      expect(readFile).toHaveBeenCalledWith('/home/dev/dev/app/x.ts', 'h1');
-      expect(instance.element.textContent).toContain('from the host');
-      // Phase 4 remote watcher: the parent dir is watched through the host
-      // rail (main polls it over sftp), never as a local path.
-      expect(watchDir).toHaveBeenCalledWith('/home/dev/dev/app', 'h1');
-    } finally {
-      destroyFileReaderPane('remote-pane');
-    }
-  });
-
-  it('local panes keep the 2-arg read and the watcher', async () => {
+describe('file preview reads the file and watches its directory', () => {
+  it('reads and watches the local path with no host argument', async () => {
     const readFile = vi.fn().mockResolvedValue({ ok: true, content: 'local' });
     const watchDir = vi.fn();
     Object.assign((globalThis as unknown as { window: { finevibe: { fs: unknown } } }).window.finevibe.fs, {
@@ -293,8 +271,9 @@ describe('remote file preview (per-host providers, parent plan §11)', () => {
     try {
       showFileReaderPane('local-pane', false);
       await vi.waitFor(() => expect(instance.loaded).toBe(true));
-      expect(readFile).toHaveBeenCalledWith('/repo/local.ts', undefined);
-      expect(watchDir).toHaveBeenCalled();
+      expect(readFile).toHaveBeenCalledWith('/repo/local.ts');
+      expect(instance.element.textContent).toContain('local');
+      expect(watchDir).toHaveBeenCalledWith('/repo');
     } finally {
       destroyFileReaderPane('local-pane');
     }

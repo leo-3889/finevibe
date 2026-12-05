@@ -12,7 +12,7 @@ export type { CostData } from '../shared/types';
 
 export interface FineVibeApi {
   pty: {
-    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string, hostId?: string): Promise<void>;
+    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string): Promise<void>;
     createShell(sessionId: string, cwd: string): Promise<void>;
     write(sessionId: string, data: string): void;
     resize(sessionId: string, cols: number, rows: number): void;
@@ -47,7 +47,7 @@ export interface FineVibeApi {
     browseDirectory(): Promise<string | null>;
     cloneRepo(url: string, destPath: string): Promise<{ ok: boolean; error?: string }>;
     ensureDirectory(dirPath: string): Promise<{ ok: boolean; path?: string; error?: string }>;
-    listFiles(cwd: string, query: string, hostId?: string): Promise<string[]>;
+    listFiles(cwd: string, query: string): Promise<string[]>;
     topFilesByTokens(cwd: string, limit: number): Promise<TopFilesResult>;
     exists(filePath: string): Promise<boolean>;
     readFile(filePath: string): Promise<ReadFileResult>;
@@ -76,13 +76,13 @@ export interface FineVibeApi {
     write(level: 'log' | 'info' | 'warn' | 'error', message: string): void;
   };
   profiles: {
-    provision(profileId: string, customPath?: string, providerId?: ProviderId, hostId?: string): Promise<{ configDir: string; managed: boolean }>;
+    provision(profileId: string, customPath?: string, providerId?: ProviderId): Promise<{ configDir: string; managed: boolean }>;
     keychainStatus(): Promise<{ status: 'supported' | 'unsupported' | 'unknown'; version: string | null }>;
   };
   provider: {
-    getConfig(providerId: ProviderId, projectPath: string, configDir?: string, hostId?: string): Promise<ProviderConfig>;
+    getConfig(providerId: ProviderId, projectPath: string, configDir?: string): Promise<ProviderConfig>;
     listProviders(): Promise<CliProviderMeta[]>;
-    checkBinary(providerId?: ProviderId, hostId?: string): Promise<boolean>;
+    checkBinary(providerId?: ProviderId): Promise<boolean>;
     watchProject(providerId: ProviderId, projectPath: string): void;
     onConfigChanged(callback: () => void): () => void;
     installAgent(slug: string, content: string, configDir?: string): Promise<Array<{ providerId: ProviderId; ok: boolean; filePath?: string; error?: string }>>;
@@ -224,8 +224,8 @@ function onChannel(channel: string, callback: (...args: unknown[]) => void): () 
 
 const api: FineVibeApi = {
   pty: {
-    create: (sessionId, cwd, cliSessionId, isResume, extraArgs, providerId, initialPrompt, systemPrompt, envVars, configDir, hostId) =>
-      ipcRenderer.invoke('pty:create', sessionId, cwd, cliSessionId, isResume, extraArgs || '', providerId || 'claude', initialPrompt, systemPrompt, envVars || '', configDir, hostId),
+    create: (sessionId, cwd, cliSessionId, isResume, extraArgs, providerId, initialPrompt, systemPrompt, envVars, configDir) =>
+      ipcRenderer.invoke('pty:create', sessionId, cwd, cliSessionId, isResume, extraArgs || '', providerId || 'claude', initialPrompt, systemPrompt, envVars || '', configDir),
     createShell: (sessionId, cwd) =>
       ipcRenderer.invoke('pty:createShell', sessionId, cwd),
     write: (sessionId, data) =>
@@ -278,30 +278,30 @@ const api: FineVibeApi = {
         callback(sessionId as string, events as InspectorEvent[])),
   },
   fs: {
-    isDirectory: (path, hostId?: string) => ipcRenderer.invoke('fs:isDirectory', path, hostId),
+    isDirectory: (path: string) => ipcRenderer.invoke('fs:isDirectory', path),
     expandPath: (path: string) => ipcRenderer.invoke('fs:expandPath', path),
     listDirs: (dirPath: string, prefix?: string) => ipcRenderer.invoke('fs:listDirs', dirPath, prefix),
-    listDir: (dirPath: string, hostId?: string) => ipcRenderer.invoke('fs:listDir', dirPath, hostId),
+    listDir: (dirPath: string) => ipcRenderer.invoke('fs:listDir', dirPath),
     browseDirectory: () => ipcRenderer.invoke('fs:browseDirectory'),
     cloneRepo: (url: string, destPath: string) => ipcRenderer.invoke('fs:cloneRepo', url, destPath),
     ensureDirectory: (dirPath: string) => ipcRenderer.invoke('fs:ensureDirectory', dirPath),
-    listFiles: (cwd: string, query: string, hostId?: string) => ipcRenderer.invoke('fs:listFiles', cwd, query, hostId),
+    listFiles: (cwd: string, query: string) => ipcRenderer.invoke('fs:listFiles', cwd, query),
     topFilesByTokens: (cwd: string, limit: number) => ipcRenderer.invoke('fs:topFilesByTokens', cwd, limit),
-    exists: (filePath: string, hostId?: string) => ipcRenderer.invoke('fs:exists', filePath, hostId),
-    readFile: (filePath: string, hostId?: string) => ipcRenderer.invoke('fs:readFile', filePath, hostId),
-    stat: (filePath: string, hostId?: string) => ipcRenderer.invoke('fs:stat', filePath, hostId),
+    exists: (filePath: string) => ipcRenderer.invoke('fs:exists', filePath),
+    readFile: (filePath: string) => ipcRenderer.invoke('fs:readFile', filePath),
+    stat: (filePath: string) => ipcRenderer.invoke('fs:stat', filePath),
     readImage: (filePath: string) => ipcRenderer.invoke('fs:readImage', filePath),
     trashItem: (filePath: string) => ipcRenderer.invoke('fs:trashItem', filePath),
     showInFolder: (targetPath: string) => ipcRenderer.invoke('fs:showInFolder', targetPath),
-    watchDir: (dirPath: string, hostId?: string) => ipcRenderer.send('fs:watchDir', dirPath, hostId),
-    unwatchDir: (dirPath: string, hostId?: string) => ipcRenderer.send('fs:unwatchDir', dirPath, hostId),
+    watchDir: (dirPath: string) => ipcRenderer.send('fs:watchDir', dirPath),
+    unwatchDir: (dirPath: string) => ipcRenderer.send('fs:unwatchDir', dirPath),
     onFsChange: (callback: (changes: FsChange[]) => void) => onChannel('fs:changed', (changes) => callback(changes as FsChange[])),
     getDroppedFilePath: (file: File) => webUtils.getPathForFile(file),
   },
   provider: {
-    getConfig: (providerId, projectPath, configDir?, hostId?) => ipcRenderer.invoke('provider:getConfig', providerId, projectPath, configDir, hostId),
+    getConfig: (providerId, projectPath, configDir?) => ipcRenderer.invoke('provider:getConfig', providerId, projectPath, configDir),
     listProviders: () => ipcRenderer.invoke('provider:listProviders'),
-    checkBinary: (providerId, hostId) => ipcRenderer.invoke('provider:checkBinary', providerId || 'claude', hostId),
+    checkBinary: (providerId) => ipcRenderer.invoke('provider:checkBinary', providerId || 'claude'),
     watchProject: (providerId, projectPath) => ipcRenderer.send('config:watchProject', providerId, projectPath),
     onConfigChanged: (callback) => onChannel('config:changed', callback),
     installAgent: (slug, content, configDir) => ipcRenderer.invoke('provider:installAgent', slug, content, configDir),
@@ -328,7 +328,7 @@ const api: FineVibeApi = {
     write: (level: 'log' | 'info' | 'warn' | 'error', message: string) => ipcRenderer.send('log:write', level, message),
   },
   profiles: {
-    provision: (profileId, customPath, providerId, hostId) => ipcRenderer.invoke('profiles:provision', profileId, customPath, providerId, hostId),
+    provision: (profileId, customPath, providerId) => ipcRenderer.invoke('profiles:provision', profileId, customPath, providerId),
     keychainStatus: () => ipcRenderer.invoke('profiles:keychainStatus'),
   },
   git: {

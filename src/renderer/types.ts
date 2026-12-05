@@ -5,7 +5,7 @@ import type { DiskHealth, PerfStats } from '../shared/types.js';
 
 export interface FinevibeApi {
   pty: {
-    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string, hostId?: string): Promise<void>;
+    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string): Promise<void>;
     createShell(sessionId: string, cwd: string): Promise<void>;
     write(sessionId: string, data: string): void;
     resize(sessionId: string, cols: number, rows: number): void;
@@ -33,23 +33,23 @@ export interface FinevibeApi {
     release(sessionId: string): void;
   };
   fs: {
-    isDirectory(path: string, hostId?: string): Promise<boolean>;
+    isDirectory(path: string): Promise<boolean>;
     expandPath(path: string): Promise<string>;
-    listDir(dirPath: string, hostId?: string): Promise<Array<{ name: string; path: string; isDirectory: boolean }>>;
+    listDir(dirPath: string): Promise<Array<{ name: string; path: string; isDirectory: boolean }>>;
     listDirs(dirPath: string, prefix?: string): Promise<string[]>;
     browseDirectory(): Promise<string | null>;
     cloneRepo(url: string, destPath: string): Promise<{ ok: boolean; error?: string }>;
     ensureDirectory(dirPath: string): Promise<{ ok: boolean; path?: string; error?: string }>;
-    listFiles(cwd: string, query: string, hostId?: string): Promise<string[]>;
+    listFiles(cwd: string, query: string): Promise<string[]>;
     topFilesByTokens(cwd: string, limit: number): Promise<TopFilesResult>;
-    exists(filePath: string, hostId?: string): Promise<boolean>;
-    readFile(filePath: string, hostId?: string): Promise<ReadFileResult>;
-    stat(filePath: string, hostId?: string): Promise<FileStatResult>;
+    exists(filePath: string): Promise<boolean>;
+    readFile(filePath: string): Promise<ReadFileResult>;
+    stat(filePath: string): Promise<FileStatResult>;
     trashItem(filePath: string): Promise<{ ok: boolean; error?: string }>;
     readImage(filePath: string): Promise<{ dataUrl: string } | null>;
     showInFolder(targetPath: string): Promise<{ ok: boolean; error?: string }>;
-    watchDir(dirPath: string, hostId?: string): void;
-    unwatchDir(dirPath: string, hostId?: string): void;
+    watchDir(dirPath: string): void;
+    unwatchDir(dirPath: string): void;
     getDroppedFilePath(file: File): string;
     onFsChange(callback: (changes: FsChange[]) => void): () => void;
   };
@@ -69,13 +69,13 @@ export interface FinevibeApi {
     write(level: 'log' | 'info' | 'warn' | 'error', message: string): void;
   };
   profiles: {
-    provision(profileId: string, customPath?: string, providerId?: ProviderId, hostId?: string): Promise<{ configDir: string; managed: boolean }>;
+    provision(profileId: string, customPath?: string, providerId?: ProviderId): Promise<{ configDir: string; managed: boolean }>;
     keychainStatus(): Promise<{ status: 'supported' | 'unsupported' | 'unknown'; version: string | null }>;
   };
   provider: {
-    getConfig(providerId: ProviderId, projectPath: string, configDir?: string, hostId?: string): Promise<ProviderConfig>;
+    getConfig(providerId: ProviderId, projectPath: string, configDir?: string): Promise<ProviderConfig>;
     listProviders(): Promise<CliProviderMeta[]>;
-    checkBinary(providerId?: ProviderId, hostId?: string): Promise<boolean>;
+    checkBinary(providerId?: ProviderId): Promise<boolean>;
     watchProject(providerId: ProviderId, projectPath: string): void;
     onConfigChanged(callback: () => void): () => void;
     installAgent(slug: string, content: string, configDir?: string): Promise<Array<{ providerId: ProviderId; ok: boolean; filePath?: string; error?: string }>>;
