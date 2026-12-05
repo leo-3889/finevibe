@@ -17,7 +17,13 @@ function git(cwd: string, args: string[]): Promise<string> {
 // child_process or fs so that Git's own -z porcelain output (raw, unquoted
 // path bytes) is exercised end to end, including non-ASCII filenames that
 // Git C-quotes in non -z mode.
-describe('getGitFiles (real repository)', () => {
+// These suites spawn the real git binary per assertion. Alone the file needs
+// ~5.8s/test; under the suite's 4 fork workers on Windows the 15s default is
+// close enough to that to flip red with no regression, so the real-repository
+// suites ask for their own ceiling instead of raising testTimeout for all files.
+const REAL_REPO_TIMEOUT = 60_000;
+
+describe('getGitFiles (real repository)', { timeout: REAL_REPO_TIMEOUT }, () => {
   let repoDir: string;
 
   beforeEach(async () => {
@@ -29,7 +35,9 @@ describe('getGitFiles (real repository)', () => {
   });
 
   afterEach(async () => {
-    await fs.promises.rm(repoDir, { recursive: true, force: true });
+    // Windows: Defender holds the just-written .git objects briefly, so a plain
+  // recursive rm intermittently exits EBUSY and fails the file's teardown.
+  await fs.promises.rm(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   it('decodes a non-ASCII untracked filename and reads its diff', async () => {
@@ -57,7 +65,7 @@ describe('getGitFiles (real repository)', () => {
 // Real git, because the gate delegates the ref rules to git itself: a mock
 // proves the argv shape, only the real binary proves `check-ref-format
 // --branch` accepts the names the panel offers and rejects the rest.
-describe('branch checkout (real repository)', () => {
+describe('branch checkout (real repository)', { timeout: REAL_REPO_TIMEOUT }, () => {
   let repoDir: string;
   const head = () => git(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']).then((s) => s.trim());
 
@@ -74,7 +82,9 @@ describe('branch checkout (real repository)', () => {
   });
 
   afterEach(async () => {
-    await fs.promises.rm(repoDir, { recursive: true, force: true });
+    // Windows: Defender holds the just-written .git objects briefly, so a plain
+  // recursive rm intermittently exits EBUSY and fails the file's teardown.
+  await fs.promises.rm(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   it('creates a real branch and checks it back out', async () => {
@@ -108,7 +118,7 @@ describe('branch checkout (real repository)', () => {
 // the working-tree + untracked verification end to end: the root itself,
 // ignored files, tracked content and non-repos must all survive, and the
 // legit untracked file/folder discards must still work.
-describe('gitDiscardFile (real repository)', () => {
+describe('gitDiscardFile (real repository)', { timeout: REAL_REPO_TIMEOUT }, () => {
   let repoDir: string;
 
   beforeEach(async () => {
@@ -131,7 +141,9 @@ describe('gitDiscardFile (real repository)', () => {
   });
 
   afterEach(async () => {
-    await fs.promises.rm(repoDir, { recursive: true, force: true });
+    // Windows: Defender holds the just-written .git objects briefly, so a plain
+  // recursive rm intermittently exits EBUSY and fails the file's teardown.
+  await fs.promises.rm(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   it('discards a verified untracked file and leaves the repo intact', async () => {
