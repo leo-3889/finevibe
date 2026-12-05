@@ -181,6 +181,9 @@ describe('hydrateLoadedState', () => {
     Object.assign(state.projects[0], { hostId: 'h1' });
     Object.assign(state.projects[0].sessions[0], { hostId: 'h1', sshHost: 'lab.example.com' });
     Object.assign(state.projects[0].sessions[0], { name: 'S' });
+    // Profiles carried the same retired keys; this is the only pin for that branch.
+    Object.assign(state, { profiles: [{ id: 'work', name: 'Work', providerId: 'claude', configDir: '/c', managed: true, createdAt: 0 }] });
+    Object.assign(state.profiles![0], { hostId: 'h1' });
 
     hydrateLoadedState(state, {} as Preferences);
 
@@ -189,6 +192,7 @@ describe('hydrateLoadedState', () => {
     expect(Object.hasOwn(state, 'hosts')).toBe(false);
     expect(Object.hasOwn(state.preferences, 'activeHostId')).toBe(false);
     expect(Object.hasOwn(state.projects[0], 'hostId')).toBe(false);
+    expect(Object.hasOwn(state.profiles![0], 'hostId')).toBe(false);
     const session = state.projects[0].sessions[0];
     expect(Object.hasOwn(session, 'hostId')).toBe(false);
     expect(Object.hasOwn(session, 'sshHost')).toBe(false);
