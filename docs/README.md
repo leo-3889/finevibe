@@ -8,7 +8,6 @@ updated in the same commit.
 |---|---|
 | [FEATURES.md](FEATURES.md) | Every feature with observable behavior, owning module(s), numeric limits and the test files covering it |
 | [provider-contracts.md](provider-contracts.md) | The provider registry, profiles, spawn arguments, transcript and status sources per CLI |
-| [hosts.md](hosts.md) | Multi-host SSH: registry, enrollment lifecycle, secret storage, host-key pinning, shell channel and limits |
 | [session-lifecycle.md](session-lifecycle.md) | PTY exit, title adoption, Kanban sync, persistence and watchers |
 | [security-boundaries.md](security-boundaries.md) | Renderer/main boundary, path validation, temp dirs, sharing and browser data |
 | [performance.md](performance.md) | Search/preview/cache limits, event retention, boot/bundle instrumentation and the measured budget |
