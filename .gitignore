@@ -47,3 +47,5 @@ dev/*
 todos/
 
 .deploy-keys/
+# local machine facts (host-specific, not for upstream)
+.pi/ENVIRONMENT.md

@@ -38,8 +38,9 @@ privacy gate files.
 - Before ANY restructure: read every file you will touch; after: re-read the
   result. Verify every file:line reference you rewrite still resolves.
 - Moves are local (todos/ is gitignored): plain mv, never git mv, never commit.
-- Privacy: no passwords/tokens/keys in any todos/ file, ever; host IPs only in
-  operational context that is already there.
+- Privacy: no passwords/tokens/keys in any todos/ file, ever. Machine names, user
+  directory paths, IP addresses and network endpoints go in `.pi/ENVIRONMENT.md` only —
+  never in a persona, a `todos/` file, a doc, or a commit message.
 - Row verdicts need EVIDENCE: a row moves to closed/archive only with a commit
   sha or explicit owner word; when evidence is thin, mark NEEDS-OWNER, never
   self-certify.

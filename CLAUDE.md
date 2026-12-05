@@ -48,8 +48,32 @@ The fork `leo-3889/finevibe` MUST stay able to rebuild/rebase onto `origin` (`el
 
 ## Skills
 
-`.claude/skills/` is the single source of repo-maintenance knowledge: `add-npm-dependency`, `import-legacy-settings`, `plan-status-audit`, `ui-dev`, `windows-packaging` (plus the `/commit`, `/release-notes`, `/release` commands in `.claude/commands/`).
+`.claude/skills/` is the single source of repo-maintenance knowledge: `add-npm-dependency`, `import-legacy-settings`, `commit`, `plan-status-audit`, `ui-dev`, `windows-packaging` (plus the `/release-notes`, `/release` commands in `.claude/commands/`).
 
-Claude Code discovers `.claude/skills/` automatically. Pi and Pi-Bolt do not: `.pi/settings.json` maps the same directory via `"skills": ["../.claude/skills"]`, and project settings load **only after project trust** is granted — an untrusted project loads nothing (`pi-bolt doctor` prints `not trusted (not loaded)`). Verified 2026-10-24: without trust the project skills are absent; with `pi-bolt -a` (trust for one run) all five load. One-off loading, no trust needed: `pi-bolt --skill .claude/skills/<name>`. Do not copy skills into `.pi/skills/` — duplicates drift.
+Claude Code discovers `.claude/skills/` automatically. Pi and Pi-Bolt do not: `.pi/settings.json` maps the same directory via `"skills": ["../.claude/skills"]`, and project settings load **only after project trust** is granted — an untrusted project loads nothing (`pi-bolt doctor` prints `not trusted (not loaded)`). Verified 2026-10-24: without trust the project skills are absent; with `pi-bolt -a` (trust for one run) all six load. One-off loading, no trust needed: `pi-bolt --skill .claude/skills/<name>`. Do not copy skills into `.pi/skills/` — duplicates drift.
 
 `todos/` (the work queue that `plan-status-audit` reads) is gitignored: on a fresh clone the skill's subject matter does not exist.
+
+## Agent team (standing)
+
+Delegate by default. The base session is the **team lead**: it owns scope, the git index,
+commits, and verifying every child's claim against the tree before acting on it. Use a team
+whenever the work splits; a lane is worth it when it can finish on its own.
+
+- One writer per working tree at a time; read-only lanes fan out freely.
+- Every child gets an explicit file list, at most one targeted test command, and
+  "report, don't decide". Never hand a child an open-ended "audit all of X" — shard it
+  into file lists. Open-ended reasoning that needs accumulated context stays with the lead.
+- Personas live in `.pi/agents/`: `code-scout` (bounded probe, ~10 min), `code-auditor`
+  (one named area, ~20 min, read-only), and the writer personas (`renderer-eng`,
+  `main-eng`, `qa-eng`, `code-reviewer`, ~30 min). A read-only lane uses a read-only
+  persona — `acceptanceRole: read-only` and no `edit`/`write` tools — never a writer plus
+  a promise in the prompt.
+- Children never touch the index; the lead stages and commits (see each persona's
+  operating rules). Full-suite, build and coverage runs are the lead's lane unless the
+  child was given an explicit time budget.
+- Team instructions and personas are **host-agnostic**: they may name platforms
+  (Windows / Linux / macOS, `process.platform`, OS path rules) but never a specific
+  machine, user directory, IP address, or machine-measured timing. Those belong in
+  `.pi/ENVIRONMENT.md` (gitignored). A persona or doc naming a box is a defect of the
+  same class as a stale claim: fix it, do not qualify it.
