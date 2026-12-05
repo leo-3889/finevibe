@@ -41,6 +41,7 @@ jobs:
       - name: Run Claude Code security review
         uses: anthropics/claude-code-action@v1
         with:
+          # pi-lens-ignore: line-length
           prompt: |
             Run /security-review on PR #${{ steps.pr.outputs.number }} of this repository.
             The PR diff is at ./pr-context/diff.patch — read it for the changes.

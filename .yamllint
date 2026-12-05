@@ -1,0 +1,7 @@
+# FineVibe does not lint YAML in CI (no yamllint dependency, no job). The only
+# YAML gate here is `git diff --check`. This file exists to state the project's
+# actual policy — CI workflow files legitimately carry long shell and expression
+# lines — so editor/tooling defaults do not report the ~250 pre-existing lines
+# the project never adopted a rule for.
+rules:
+  line-length: disable
