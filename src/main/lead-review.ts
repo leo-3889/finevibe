@@ -9,7 +9,7 @@ import { sendToMainWindow } from './main-window';
 import { evictOldest } from './bounded-map';
 import { launchSessionDir, ensureLaunchSessionDir } from './launch-session-dir';
 import { normalizeLeadReview } from '../shared/lead-review';
-import { LEAD_CHARTER_MAX_BYTES, LOCAL_HOST_ID } from '../shared/types';
+import { LEAD_CHARTER_MAX_BYTES } from '../shared/types';
 import type { LaunchSessionProvider } from './launch-session-dir';
 import type { LoadedState } from './store';
 import type {
@@ -122,9 +122,7 @@ export function isSwarmMemberSession(project: ProjectRecord, session: SessionRec
 
 /**
  * Every cost gate in one pure read of the state (no fs, no spawn), returning
- * the target or null with the skip reason for the log. `session.hostId` is the
- * local check: a registry-host session's project/provider live on another
- * machine, and v1 reviews local sessions only.
+ * the target or null with the skip reason for the log.
  */
 export function resolveLeadReviewTarget(
   state: Pick<LoadedState, 'projects' | 'preferences'>,
@@ -139,11 +137,6 @@ export function resolveLeadReviewTarget(
   if (!lead?.enabled || lead.reviewMode !== 'on-complete') {
     return { target: null, skip: 'lead review off for project' };
   }
-  if (session.hostId && session.hostId !== LOCAL_HOST_ID) return { target: null, skip: 'remote session' };
-  // Review 7c3238b9-6: a session under a REGISTRY-HOST project whose record
-  // normalized to LOCAL_HOST_ID would execFile with cwd = a host path
-  // (fails safe at ENOENT, but burns the one-time claim - skip at the gate).
-  if (project.hostId && project.hostId !== LOCAL_HOST_ID) return { target: null, skip: 'remote project' };
   if (isSwarmMemberSession(project, session)) return { target: null, skip: 'swarm member' };
   if (!session.cliSessionId) return { target: null, skip: 'no cli session id' };
   // One review per session EVER survives restart (review 7c3238b9-2): the

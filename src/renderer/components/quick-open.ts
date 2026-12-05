@@ -63,7 +63,7 @@ async function searchFiles(): Promise<void> {
   const token = ++latestSearchToken;
   let files: string[];
   try {
-    files = await window.finevibe.fs.listFiles(project.path, fileQuery, project.hostId);
+    files = await window.finevibe.fs.listFiles(project.path, fileQuery);
   } catch {
     files = [];
   }

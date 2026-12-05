@@ -30,13 +30,4 @@ describe('systemPromptArg (POSIX guard lane)', () => {
     expect(systemPromptArg(file, out)).toBe(`\n${file}`);
     expect(fs.existsSync(out)).toBe(false);
   });
-
-  it('remote launches stay inline with the guard applied (a host-only path stats as missing locally)', () => {
-    const hostPath = '/home/dev/personas/cmo.md';
-    fs.writeFileSync(path.join(dir, 'cmo.md'), 'x', 'utf8');
-    // The stat is LOCAL by contract (provider-contracts.md): a host-spelled
-    // path is unmatched here — the remote CLI's own substitution is the
-    // documented remote ceiling, charters must not spell host paths.
-    expect(systemPromptArg(hostPath, path.join(dir, 'guard-remote'), true)).toBe(hostPath);
-  });
 });

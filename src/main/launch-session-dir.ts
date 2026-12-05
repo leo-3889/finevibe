@@ -79,23 +79,6 @@ export function launchSessionDir(providerId: LaunchSessionProvider, uiSessionId:
 }
 
 /**
- * The HOST-side spelling of the per-launch session dir (audit T2 #5): a
- * registry-host launch cannot carry the local userData path — the primary
- * deployment (Windows controller → Linux host) makes that path impossible
- * on the host, and the transcript mirror silently backs off forever. ONE
- * derivation serves both planes — the spawn argv (`--session-dir`) and
- * transcript-sync resolution — so they can never disagree.
- *
- * Home-relative posix (`~/.finevibe/sessions/<provider>/<id>`): the file
- * seam maps it to `~/…` over sftp; the enrollment dirs step owns `mkdir -p`
- * of `~/.finevibe`. The id goes through the same sanitizer as
- * launchSessionDir, so a weird id maps 1:1 across planes.
- */
-export function remoteLaunchSessionDir(providerId: LaunchSessionProvider, uiSessionId: string): string {
-  return `~/.finevibe/sessions/${providerId}/${sanitizeUiSessionId(uiSessionId)}`;
-}
-
-/**
  * The argv value for a Pi-compatible `--append-system-prompt`.
  *
  * Pi, Pi-Bolt and OMP accept a FILE PATH there ("append text or file
@@ -105,19 +88,19 @@ export function remoteLaunchSessionDir(providerId: LaunchSessionProvider, uiSess
  * `quoteArgForCmdExe` rejects such argv rather than producing an injectable
  * command line). The prompt is therefore written into the launch's own
  * session dir — pruned with it — and referenced by path (Windows file names
- * can never contain a quote). POSIX launches, quote-free prompts, and remote
- * (SSH-host) launches — where a local path is unreadable — stay inline.
+ * can never contain a quote). POSIX launches and quote-free prompts stay
+ * inline.
  *
  * Inline values additionally carry the audit-108 path-spelling guard.
  */
-export function systemPromptArg(prompt: string, sessionDir: string, isRemote = false): string {
+export function systemPromptArg(prompt: string, sessionDir: string): string {
   // Row 129 review: on Windows the guard's leading newline is the byte the
   // `cmd.exe /c` fallback truncates at (cmd ends its command at the first
   // newline — provider-contracts.md), so a path-spelling prompt routes into
   // the session-dir file branch there exactly like a quoted prompt: the value
   // handed to the CLI is a file this launch just wrote, contents appended
   // verbatim, never re-resolved.
-  if (isWin && !isRemote && (prompt.includes('"') || isPathSpellingFile(prompt))) {
+  if (isWin && (prompt.includes('"') || isPathSpellingFile(prompt))) {
     const file = path.join(sessionDir, 'system-prompt.md');
     fs.mkdirSync(sessionDir, { recursive: true });
     fs.writeFileSync(file, prompt, 'utf8');
@@ -150,10 +133,7 @@ export function systemPromptArg(prompt: string, sessionDir: string, isRemote = f
  * RELATIVE-path charter is matched against the app's cwd, not the launch cwd
  * the CLI resolves it from; absolute spellings — the ones that reach outside
  * the project — are covered, and a missed relative match restores exactly the
- * pre-fix behavior. The stat is LOCAL, so on a remote (SSH-host) launch a
- * charter spelling a path that exists only ON THE HOST is unmatched and the
- * remote CLI performs the substitution — remote charters must not spell host
- * file paths (same ceiling class as relative paths, named in the contract).
+ * pre-fix behavior.
  */
 function isPathSpellingFile(prompt: string): boolean {
   const trimmed = prompt.trim();

@@ -61,7 +61,6 @@ function stubShell() {
     app: { openExternal: vi.fn() },
     store: { load: vi.fn(), save: vi.fn(async () => {}) },
     fs: {},
-    hosts: { list: vi.fn(async () => []), status: vi.fn(async () => []) },
   };
 }
 

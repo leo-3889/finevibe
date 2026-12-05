@@ -1,8 +1,8 @@
 /**
  * Row 26 slice 6 seam gate: the git:* domain registration.
  *
- * The git behaviours themselves (root gate, remote routing, watched-worktree
- * admission, path escapes) stay covered in ipc-handlers.test.ts — that suite
+ * The git behaviours themselves (root gate, watched-worktree admission, path
+ * escapes) stay covered in ipc-handlers.test.ts — that suite
  * runs the real `registerIpcHandlers`, which now calls `registerGitDomains`.
  * This file pins only what the split can silently break, in the
  * `ipc/fs-domains.test.ts` idiom:
@@ -32,18 +32,16 @@ vi.mock('electron', () => ({
   },
   shell: { openPath: vi.fn(() => Promise.resolve('')) },
 }));
-vi.mock('../git-on', () => ({
-  gitOnStatus: vi.fn(), gitOnFiles: vi.fn(), gitOnDiff: vi.fn(), gitOnWorktrees: vi.fn(),
-  gitOnRemoteUrl: vi.fn(), gitOnBranches: vi.fn(), gitOnStageFile: vi.fn(async () => {}),
-  gitOnUnstageFile: vi.fn(async () => {}), gitOnDiscardFile: vi.fn(async () => {}),
-  gitOnCheckoutBranch: vi.fn(async () => {}), gitOnCreateBranch: vi.fn(async () => {}),
+vi.mock('../git-status', () => ({
+  getGitStatus: vi.fn(), getGitFiles: vi.fn(), getGitDiff: vi.fn(), getGitWorktrees: vi.fn(),
+  getGitRemoteUrl: vi.fn(), listGitBranches: vi.fn(), gitStageFile: vi.fn(async () => {}),
+  gitUnstageFile: vi.fn(async () => {}), gitDiscardFile: vi.fn(async () => {}),
+  checkoutGitBranch: vi.fn(async () => {}), createGitBranch: vi.fn(async () => {}),
 }));
 vi.mock('../git-watcher', () => ({ startGitWatcher: vi.fn() }));
-vi.mock('../hosts/host-registry', () => ({ getHost: vi.fn(() => null) }));
 vi.mock('../main-window', () => ({ getMainWindow: () => null }));
 vi.mock('../project-gates', () => ({
   isWithinKnownProject: () => knownProject.value,
-  remoteProjectOwnerOf: () => undefined,
 }));
 
 import { registerGitDomains, requireGitRoot } from './git-domains';

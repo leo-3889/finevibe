@@ -4,19 +4,7 @@ vi.mock('../session-cost.js', () => ({ restoreCost: vi.fn() }));
 vi.mock('../session-context.js', () => ({ restoreContext: vi.fn() }));
 
 import { serializeForSave, hydrateLoadedState, PREDEFINED_CACHE_PERSIST_MAX_AGE_MS, PREDEFINED_CACHE_PERSIST_MAX_SUGGESTIONS } from './persistence.js';
-import type { HostRecord, PersistedState, Preferences, SessionRecord } from '../../shared/types.js';
-
-const VALID_HOST: HostRecord = {
-  id: '3f2504e0-4f89-41d3-9a0c-0305e82c3301',
-  name: 'lab',
-  user: 'dev',
-  host: '192.0.2.242',
-  port: 22,
-  authKind: 'key',
-  privateKeyPath: '/home/finevibe/hosts/3f2504e0-4f89-41d3-9a0c-0305e82c3301/id_ed25519',
-  managedKey: true,
-  enrollmentStatus: 'enrolled',
-};
+import type { PersistedState, Preferences, SessionRecord } from '../../shared/types.js';
 
 function baseState(session: Partial<SessionRecord>): PersistedState {
   return {
@@ -181,49 +169,33 @@ describe('hydrateLoadedState', () => {
     });
   });
 
-  // per-host providers T1: renderer-side mirror of the store.ts load-time
-  // normalization — hostId-less sessions/profiles hydrate as 'local'.
-  it('normalizes hostId-less sessions and profiles to the local host', () => {
+  // The multi-host feature now lives on branch `extract/hosts-standalone`. What
+  // still has to hold is that a state.json it wrote is a VALID file: every
+  // project and session survives, and none of the retired keys are left in
+  // memory or reach the next save. Keys are attached with Object.assign because
+  // the types no longer describe them — that is exactly the point of the test.
+  it('loads a pre-extraction state.json, keeping records and dropping host keys', () => {
     const state = baseState({});
-    state.profiles = [{ id: 'work', name: 'Work', providerId: 'pi', configDir: '/cfg/work', managed: true, createdAt: 0 }];
+    Object.assign(state, { hosts: [{ id: 'h1', name: 'lab', host: 'lab.example.com' }] });
+    Object.assign(state.preferences, { activeHostId: 'h1' });
+    Object.assign(state.projects[0], { hostId: 'h1' });
+    Object.assign(state.projects[0].sessions[0], { hostId: 'h1', sshHost: 'lab.example.com' });
+    Object.assign(state.projects[0].sessions[0], { name: 'S' });
 
     hydrateLoadedState(state, {} as Preferences);
 
-    expect(state.projects[0].sessions[0].hostId).toBe('local');
-    expect(state.profiles[0].hostId).toBe('local');
-  });
-
-  it('keeps a persisted non-local hostId untouched', () => {
-    const state = baseState({ hostId: 'remote1' });
-
-    hydrateLoadedState(state, {} as Preferences);
-
-    expect(state.projects[0].sessions[0].hostId).toBe('remote1');
-  });
-
-  // parent §11 retire tail: the free-text sshHost is gone from SessionRecord,
-  // so an old state.json must hydrate with the key stripped (registry match
-  // adopts the id, anything else pins to local) and re-save without it.
-  it('adopts the registry id for a legacy sshHost and strips the retired key', () => {
-    const state = baseState({ sshHost: 'lab.example.com' } as Partial<SessionRecord>);
-    state.hosts = [{ ...VALID_HOST, host: 'lab.example.com' }];
-
-    hydrateLoadedState(state, {} as Preferences);
-
+    expect(state.projects.map((p) => p.id)).toEqual(['p1']);
+    expect(state.projects[0].sessions.map((s) => s.id)).toEqual(['s1']);
+    expect(Object.hasOwn(state, 'hosts')).toBe(false);
+    expect(Object.hasOwn(state.preferences, 'activeHostId')).toBe(false);
+    expect(Object.hasOwn(state.projects[0], 'hostId')).toBe(false);
     const session = state.projects[0].sessions[0];
-    expect(session.hostId).toBe(VALID_HOST.id);
+    expect(Object.hasOwn(session, 'hostId')).toBe(false);
     expect(Object.hasOwn(session, 'sshHost')).toBe(false);
-    expect(serializeForSave(state).projects[0].sessions[0]).not.toHaveProperty('sshHost');
-  });
-
-  it('strips an unregistered legacy sshHost and pins the session to local', () => {
-    const state = baseState({ sshHost: 'nowhere.example.com' } as Partial<SessionRecord>);
-
-    hydrateLoadedState(state, {} as Preferences);
-
-    const session = state.projects[0].sessions[0];
-    expect(session.hostId).toBe('local');
-    expect(Object.hasOwn(session, 'sshHost')).toBe(false);
+    // And the next save stays clean — a reopened app must not resurrect them.
+    const resaved = JSON.stringify(serializeForSave(state));
+    expect(resaved).not.toContain('hostId');
+    expect(resaved).not.toContain('activeHostId');
   });
 });
 

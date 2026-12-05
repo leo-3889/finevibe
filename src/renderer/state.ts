@@ -4,9 +4,8 @@ import type { ShareMode } from '../shared/sharing-types.js';
 import { getProviderCapabilities, getProviderAvailabilitySnapshot } from './provider-availability.js';
 import { pruneGithubLastSeen } from '../shared/github-last-seen.js';
 import { basename } from '../shared/platform.js';
-import { LOCAL_HOST_ID } from '../shared/types.js';
 import { DEFAULT_PREFERENCES as defaultPreferences } from '../shared/default-preferences.js';
-import { defaultProfileKey, keyMatchesProvider } from '../shared/profile-keys.js';
+import { keyMatchesProvider } from '../shared/profile-keys.js';
 import { isCliSession } from './session-utils.js';
 import {
   archiveSession as archiveSessionPure,
@@ -399,17 +398,6 @@ class AppState {
     return this.state.preferences;
   }
 
-  /** Active host tab (parent §11 UR-1). Absent = 'local'; the host-tabs
-   * component owns the removed-host fallback, this getter never mutates. */
-  get activeHostId(): string {
-    return this.preferences.activeHostId ?? LOCAL_HOST_ID;
-  }
-
-  /** Persist the active host tab; 'local' stores undefined (absent = local). */
-  setActiveHost(hostId: string): void {
-    this.setPreference('activeHostId', hostId === LOCAL_HOST_ID ? undefined : hostId);
-  }
-
   /** Sidebar-section lookup with the default-on fallback baked in. */
   sidebarView(key: keyof SidebarViews): boolean {
     return this.preferences.sidebarViews?.[key] ?? true;
@@ -450,14 +438,11 @@ class AppState {
     this.emit('project-changed');
   }
 
-  /** `hostId` (T5, UR-6): the host the path lives on; absent = 'local' (the
-   * load-time normalization already defaults every pre-Phase-2 record). */
-  addProject(name: string, path: string, defaultProfileId?: string, hostId?: string): ProjectRecord {
+  addProject(name: string, path: string, defaultProfileId?: string): ProjectRecord {
     const project: ProjectRecord = {
       id: crypto.randomUUID(),
       name,
       path,
-      hostId,
       sessions: [],
       activeSessionId: null,
       layout: { mode: 'tabs', splitPanes: [], splitDirection: 'horizontal' },
@@ -544,7 +529,7 @@ class AppState {
     // Pin the effective profile (explicit > project default > global default,
     // provider-matched) onto the session at creation so it stays sticky — resume
     // must reuse the same config dir even if a default changes later.
-    const pinnedProfileId = resolveProfile({ profileId }, project, this.preferences, cliProviderId, this.profiles, project?.hostId)?.id;
+    const pinnedProfileId = resolveProfile({ profileId }, project, this.preferences, cliProviderId, this.profiles)?.id;
     const session = buildCliSession({
       name,
       providerId: cliProviderId,
@@ -767,17 +752,15 @@ class AppState {
    * Create a profile. Provisions its config dir in the main process first,
    * then records the resolved absolute path. Async because provisioning is IPC.
    */
-  async addProfile(input: { name: string; providerId: ProviderId; customPath?: string; hostId?: string }): Promise<Profile> {
+  async addProfile(input: { name: string; providerId: ProviderId; customPath?: string }): Promise<Profile> {
     const id = crypto.randomUUID();
-    const hostId = input.hostId ?? LOCAL_HOST_ID;
-    const { configDir, managed } = await window.finevibe.profiles.provision(id, input.customPath, input.providerId, hostId);
+    const { configDir, managed } = await window.finevibe.profiles.provision(id, input.customPath, input.providerId);
     const profile: Profile = {
       id,
       name: input.name.trim(),
       providerId: input.providerId,
       configDir,
       managed,
-      hostId,
       createdAt: Date.now(),
     };
     this.profiles.push(profile);
@@ -881,12 +864,11 @@ class AppState {
     this.emit('project-changed');
   }
 
-  /** Set (or clear) the default profile for one provider ON ONE HOST (default: local). */
-  setProviderDefaultProfile(providerId: ProviderId, profileId: string | undefined, hostId?: string): void {
+  /** Set (or clear) the default profile for one provider. */
+  setProviderDefaultProfile(providerId: ProviderId, profileId: string | undefined): void {
     const map = { ...this.preferences.defaultProfiles };
-    const key = defaultProfileKey(hostId, providerId);
-    if (profileId) map[key] = profileId;
-    else delete map[key];
+    if (profileId) map[providerId] = profileId;
+    else delete map[providerId];
     this.setPreference('defaultProfiles', map);
   }
 
@@ -1352,21 +1334,6 @@ class AppState {
     if ((session.browserIsolated ?? false) === isolated) return;
     session.browserIsolated = isolated || undefined;
     this.persist();
-  }
-
-  /** Set/clear the registry host a session launches through (registry
-   * picker, parent §11 sshHost retirement). Null clears to local. The
-   * retired free-text `sshHost` is gone from the model: load-time migration
-   * adopts registry-matching values and strips the key from old state. */
-  setSessionHost(sessionId: string, hostId: string | null): boolean {
-    const session = this.findSessionById(sessionId);
-    if (!session) return false;
-    const next = hostId ?? LOCAL_HOST_ID;
-    if (session.hostId === next) return true;
-    session.hostId = next;
-    this.persist();
-    this.emitSessionChanged({ sessionId, kind: 'metadata' });
-    return true;
   }
 
   renameSession(projectId: string, sessionId: string, name: string, userRenamed?: boolean): void {

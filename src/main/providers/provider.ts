@@ -52,12 +52,7 @@ export interface CliProvider {
    * the spawn path runs no synchronous PATH probe.
    */
   buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string; pathEnv?: string }): Record<string, string>;
-  /**
-   * `remote` = the command runs on an SSH host, so any LOCAL file a prompt is
-   * redirected to (Pi-compatible `--append-system-prompt` on Windows) is
-   * unreadable there and the value must stay a literal argument.
-   */
-  buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string; remote?: boolean }): string[];
+  buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string }): string[];
   installHooks(win?: BrowserWindow | null, projectPath?: string): Promise<void>;
   installStatusScripts(): void;
   cleanup(): void;
@@ -102,18 +97,13 @@ export interface CliProvider {
    * Begin CLI session-id discovery for a freshly spawned session. Only
    * providers without a hook system that reports the id implement this
    * (codex tails history.jsonl, pi watches its sessions tree).
-   *
-   * `hostId` is the registry host of a REMOTE launch (undefined/`local` =
-   * a local launch). Providers that track on-disk state locally MUST skip
-   * the local dir/watcher work for a remote launch — see
-   * pi-compatible-provider's audit row 36 branch.
    */
-  onSessionStarted?(sessionId: string, cwd: string, win: BrowserWindow, configDir?: string, hostId?: string): void;
+  onSessionStarted?(sessionId: string, cwd: string, win: BrowserWindow, configDir?: string): void;
   /**
    * The CLI session id this launch pinned for a FRESH session (the id
    * `onSessionStarted` generated and put in the argv), or null when the CLI
    * generates its own. Callers that must attribute an on-disk transcript
-   * before the id is discoverable — the remote transcript mirror — use this.
+   * before the id is discoverable.
    */
   getLaunchCliSessionId?(sessionId: string): string | null;
   /**
@@ -125,12 +115,8 @@ export interface CliProvider {
    * the CLI starts a brand-new transcript under a new id in the same dir,
    * and the watcher re-adopts it (handing the new id to the transcript
    * sync) instead of the tab freezing on the pre-clear conversation.
-   *
-   * `hostId` is the registry host of a REMOTE launch (undefined/`local` =
-   * a local launch): a remote transcript is not on the controller's disk,
-   * so nothing local is created, scanned or watched for it.
    */
-  onSessionResumed?(sessionId: string, cwd: string, win: BrowserWindow, configDir: string | undefined, cliSessionId: string, hostId?: string): void;
+  onSessionResumed?(sessionId: string, cwd: string, win: BrowserWindow, configDir: string | undefined, cliSessionId: string): void;
   /**
    * The CLI's own title read from a resolved transcript path, or null when
    * it has none yet. Only meaningful for providers with

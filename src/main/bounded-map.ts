@@ -21,9 +21,8 @@
  *  - the cap is inclusive: after `boundedSet`/`evictOldest` the map holds at
  *    most `max` entries;
  *  - `onEvict` runs WHILE the entry is still in the map, and the delete
- *    follows: the repo's stateful callbacks (`file-watcher`'s `unwatchDir`,
- *    `remote-watch`'s `dropWatch`) look the entry up to release its external
- *    resource (chokidar watch + fd, poll interval) — a post-delete callback
+ *    follows: the repo's stateful callbacks (`file-watcher`'s `unwatchDir`) look the entry up to release its external
+ *    resource (chokidar watch + fd) — a post-delete callback
  *    sees `undefined`, no-ops, and LEAKS the resource (review e43c639d 🔴1 +
  *    ℹ️11, both copies tripped on exactly this). A callback that deletes the
  *    entry itself makes the following delete a no-op, so the map is never

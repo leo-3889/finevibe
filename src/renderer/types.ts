@@ -1,5 +1,5 @@
 export type { McpServer, Agent, Skill, Command, ProviderConfig, ClaudeConfig, GitWorktree, GitFileEntry, CostData, McpResult, ProviderId, CliProviderMeta, CliProviderCapabilities, StatsCache, ReadinessResult, ReadinessCategory, ReadinessCheck, ReadinessCheckStatus, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload } from '../shared/types.js';
-import type { BackgroundTask, CostData, ProviderConfig, GitWorktree, McpResult, CliSessionStatus, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, TopFilesResult, FsChange, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, InspectorEvent, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, ReadFileResult, FileStatResult, DeepSearchResult, DeepSearchScope, GithubFetchResult, GithubRepo, StartupPrefs, ArchivedSession, HostRecord, LeadReviewNote } from '../shared/types.js';
+import type { BackgroundTask, CostData, ProviderConfig, GitWorktree, McpResult, CliSessionStatus, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, TopFilesResult, FsChange, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, InspectorEvent, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, ReadFileResult, FileStatResult, DeepSearchResult, DeepSearchScope, GithubFetchResult, GithubRepo, StartupPrefs, ArchivedSession, LeadReviewNote } from '../shared/types.js';
 import type { ImportableLegacyProject } from '../shared/types.js';
 import type { DiskHealth, PerfStats } from '../shared/types.js';
 
@@ -71,28 +71,6 @@ export interface FinevibeApi {
   profiles: {
     provision(profileId: string, customPath?: string, providerId?: ProviderId, hostId?: string): Promise<{ configDir: string; managed: boolean }>;
     keychainStatus(): Promise<{ status: 'supported' | 'unsupported' | 'unknown'; version: string | null }>;
-  };
-  hosts: {
-    list(): Promise<HostRecord[]>;
-    create(draft: unknown): Promise<HostRecord>;
-    update(id: string, patch: Record<string, unknown>): Promise<HostRecord>;
-    delete(id: string): Promise<void>;
-    openShell(id: string, sessionId: string): Promise<void>;
-    generateKey(): Promise<{ id: string; privateKeyPath: string; publicKey: string }>;
-    secretsAvailable(): Promise<boolean>;
-    setSecret(id: string, kind: 'password' | 'keypass', secret: string): Promise<void>;
-    forgetPassword(id: string): Promise<void>;
-    test(id: string): Promise<{ ok: boolean; fingerprint?: string; newFingerprint?: string; hostKeyChanged: boolean; steps: { step: string; ok: boolean; detail?: string }[] }>;
-    approveHostKey(id: string, fingerprint: string): Promise<HostRecord | null>;
-    enroll(id: string): Promise<{ ok: boolean; steps: { step: string; ok: boolean; detail?: string }[] }>;
-    unenroll(id: string): Promise<{ ok: boolean; detail?: string }>;
-    syncSettings(id: string, providerIds: ProviderId[], confirmOverwrite?: boolean): Promise<{ ok: boolean; drift?: string[]; steps: { step: string; ok: boolean; detail?: string }[] }>;
-    /** Remote open/add folder (T5, UR-6): the Add-project verbs on the host. */
-    listDirs(id: string, dirPath: string, prefix?: string): Promise<{ ok: boolean; dirs?: string[]; home?: string; error?: string }>;
-    stat(id: string, path: string): Promise<{ ok: boolean; isDirectory?: boolean; size?: number; mtimeMs?: number; error?: string }>;
-    ensureDir(id: string, dirPath: string): Promise<{ ok: boolean; path?: string; error?: string }>;
-    cloneRepo(id: string, url: string, destPath: string): Promise<{ ok: boolean; error?: string }>;
-    onStatus(callback: (event: { id: string; status: string; detail?: string }) => void): () => void;
   };
   provider: {
     getConfig(providerId: ProviderId, projectPath: string, configDir?: string, hostId?: string): Promise<ProviderConfig>;

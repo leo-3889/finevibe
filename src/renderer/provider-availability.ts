@@ -1,13 +1,9 @@
 import type { ProviderId, CliProviderMeta, CliProviderCapabilities } from '../shared/types.js';
-import { LOCAL_HOST_ID } from '../shared/types.js';
 
 let cachedProviders: CliProviderMeta[] | null = null;
-// Per-host providers plan §2: availability is a per-machine fact, so the
-// cache is keyed by hostId. 'local' probes binaries; remote hosts hydrate
-// from the registry record's enrollment-time prereq probe (no probing, no
-// SSH on this path — hosts:list already carries prerequisites).
-const cachedAvailability = new Map<string, Map<ProviderId, boolean>>();
-const availabilityLoadPromises = new Map<string, Promise<void>>();
+// Availability is a per-machine fact: probe the local binaries once.
+const cachedAvailability = new Map<ProviderId, boolean>();
+let loadPromise: Promise<void> | null = null;
 
 export async function loadProviderMetas(): Promise<void> {
   if (!cachedProviders) {
@@ -15,39 +11,29 @@ export async function loadProviderMetas(): Promise<void> {
   }
 }
 
-export async function loadProviderAvailability(hostId: string = LOCAL_HOST_ID): Promise<void> {
-  if (cachedAvailability.has(hostId)) return;
-  const inflight = availabilityLoadPromises.get(hostId);
-  if (inflight) return inflight;
-  const promise = (async () => {
+export async function loadProviderAvailability(): Promise<void> {
+  if (cachedAvailability.size) return;
+  if (loadPromise) return loadPromise;
+  loadPromise = (async () => {
     await loadProviderMetas();
-    if (hostId === LOCAL_HOST_ID) {
-      const checks = await Promise.all(
-        cachedProviders!.map(async p => ({ id: p.id, ok: await window.finevibe.provider.checkBinary(p.id, hostId) }))
-      );
-      cachedAvailability.set(hostId, new Map(checks.map(c => [c.id, c.ok])));
-    } else {
-      const hosts = await window.finevibe.hosts.list();
-      const record = hosts.find(h => h.id === hostId);
-      cachedAvailability.set(hostId, new Map(
-        cachedProviders!.map(p => [p.id, record?.prerequisites?.[p.id]?.ok === true])
-      ));
-    }
+    const checks = await Promise.all(
+      cachedProviders!.map(async p => ({ id: p.id, ok: await window.finevibe.provider.checkBinary(p.id) }))
+    );
+    for (const c of checks) cachedAvailability.set(c.id, c.ok);
   })();
-  availabilityLoadPromises.set(hostId, promise);
   try {
-    await promise;
+    await loadPromise;
   } finally {
-    availabilityLoadPromises.delete(hostId);
+    loadPromise = null;
   }
 }
 
-function availabilityFor(hostId: string): Map<ProviderId, boolean> | null {
-  return cachedAvailability.get(hostId) ?? null;
+function availabilityFor(): Map<ProviderId, boolean> | null {
+  return cachedAvailability.size ? cachedAvailability : null;
 }
 
-export function hasMultipleAvailableProviders(hostId: string = LOCAL_HOST_ID): boolean {
-  const availability = availabilityFor(hostId);
+export function hasMultipleAvailableProviders(): boolean {
+  const availability = availabilityFor();
   if (!availability) return false;
   let count = 0;
   for (const ok of availability.values()) {
@@ -57,11 +43,11 @@ export function hasMultipleAvailableProviders(hostId: string = LOCAL_HOST_ID): b
   return false;
 }
 
-export function getProviderAvailabilitySnapshot(hostId: string = LOCAL_HOST_ID): {
+export function getProviderAvailabilitySnapshot(): {
   providers: CliProviderMeta[];
   availability: Map<ProviderId, boolean>;
 } | null {
-  const availability = availabilityFor(hostId);
+  const availability = availabilityFor();
   if (!cachedProviders || !availability) return null;
   return {
     providers: cachedProviders,
@@ -73,19 +59,19 @@ export function getCachedProviderMetas(): CliProviderMeta[] {
   return cachedProviders ?? [];
 }
 
-export function getAvailableProviderMetas(hostId: string = LOCAL_HOST_ID): CliProviderMeta[] {
-  const availability = availabilityFor(hostId);
+export function getAvailableProviderMetas(): CliProviderMeta[] {
+  const availability = availabilityFor();
   if (!cachedProviders || !availability) return [];
   return cachedProviders.filter(p => availability.get(p.id));
 }
 
-export function getTeamChatProviderMetas(hostId: string = LOCAL_HOST_ID): CliProviderMeta[] {
-  return getAvailableProviderMetas(hostId).filter(p => p.capabilities.systemPromptInjection);
+export function getTeamChatProviderMetas(): CliProviderMeta[] {
+  return getAvailableProviderMetas().filter(p => p.capabilities.systemPromptInjection);
 }
 
 /** The ids of installed providers that can run team personas (system-prompt injection). */
-export function getTeamCapableProviderIds(hostId: string = LOCAL_HOST_ID): Set<ProviderId> {
-  return new Set(getTeamChatProviderMetas(hostId).map((m) => m.id));
+export function getTeamCapableProviderIds(): Set<ProviderId> {
+  return new Set(getTeamChatProviderMetas().map((m) => m.id));
 }
 
 export function getProviderCapabilities(providerId: ProviderId): CliProviderCapabilities | null {

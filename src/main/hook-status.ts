@@ -7,8 +7,6 @@ import { BrowserWindow } from 'electron';
 import { isWin, pythonBin } from './platform';
 import { STDIN_UTF8_GUARD } from '../shared/python';
 import type { CliSessionStatus } from '../shared/types';
-import { readProviderFileWindow } from './hosts/provider-fs';
-import { evictOldest } from './bounded-map';
 
 /**
  * The status-data directory (the watcher's root; every `.status`/`.cost`/
@@ -68,48 +66,8 @@ const eventReaders = new Map<string, BoundedEventReader>();
 const eventContinuations = new Map<string, ReturnType<typeof setTimeout>>();
 const knownSessionIds = new Set<string>();
 
-/**
- * Sessions whose provider runs on a registry host (per-host providers plan
- * §3): their status sidecar lives on the HOST (`~/.finevibe/run/<id>.status`,
- * written by the enrollment-merged host hooks), not in the local STATUS_DIR.
- * The poll loop reads them through the sftp seam — no fs.watch exists for a
- * remote file. Bounded by the session registry: every entry is added at PTY
- * spawn (registerRemoteStatus) and dropped by unregisterSession/cleanupAll,
- * exactly like knownSessionIds.
- */
-const remoteStatuses = new Map<string, { hostId: string; last: string | null }>();
-
-/**
- * Per-host cooldown after a failed remote read (audit T2 #2): a down host
- * costs one connect timeout, then goes quiet for REMOTE_HOST_COOLDOWN_MS —
- * every session on it used to re-pay the full connect budget every tick
- * (N sessions × ~11 s), starving the local STATUS_DIR sweep. FIFO-capped
- * at REMOTE_HOST_COOLDOWN_MAX (registry-scale; hosts churn far less than
- * sessions) and cleared wholesale by cleanupAll.
- */
-const remoteHostCooldown = new Map<string, number>();
-const REMOTE_HOST_COOLDOWN_MS = 30_000;
-const REMOTE_HOST_COOLDOWN_MAX = 32;
-
-function armHostCooldown(hostId: string): void {
-  if (!remoteHostCooldown.has(hostId)) evictOldest(remoteHostCooldown, REMOTE_HOST_COOLDOWN_MAX - 1);
-  remoteHostCooldown.set(hostId, Date.now() + REMOTE_HOST_COOLDOWN_MS);
-}
-
 export function registerSession(sessionId: string): void {
   knownSessionIds.add(sessionId);
-}
-
-/** Register a session whose status sidecar lives on `hostId` (remote poll). */
-export function registerRemoteStatus(sessionId: string, hostId: string): void {
-  registerSession(sessionId);
-  // Same filename-injection gate as the local writers: the id becomes a
-  // path segment in the sidecar read.
-  if (!UI_SESSION_ID_RE.test(sessionId)) {
-    console.warn(`Refusing remote status poll for unsafe session id: ${JSON.stringify(sessionId)}`);
-    return;
-  }
-  remoteStatuses.set(sessionId, { hostId, last: null });
 }
 
 let statusDirEnsured = false;
@@ -191,7 +149,6 @@ export function writeStatus(uiSessionId: string, status: CliSessionStatus): void
 
 export function unregisterSession(sessionId: string): void {
   knownSessionIds.delete(sessionId);
-  remoteStatuses.delete(sessionId);
 }
 
 function isKnownExtension(filename: string): boolean {
@@ -463,11 +420,6 @@ let pollInFlight = false;
 export const PUSH_DEBOUNCE_MS = 150;
 export const SAFETY_NET_POLL_MS = 30_000;
 export const WATCHER_DOWN_POLL_MS = 2_000;
-/** Remote sidecar cadence (audit T2 #2 lane): the 30 s local safety net must
- * NOT pace the remote sweep — pre-row-18 the sidecar kicked every sweep tick
- * (2 s poll) behind a 15 s per-host cooldown; 30 s was a silent 2x regression
- * (review a922ffa0). Its own timer, same 15 s effective rate. */
-export const REMOTE_SIDECAR_POLL_MS = 15_000;
 const STAT_CONCURRENCY = 16;
 let pollMs = SAFETY_NET_POLL_MS;
 
@@ -535,54 +487,6 @@ async function statAndDeliver(win: BrowserWindow, filename: string): Promise<voi
 /** One remote sweep: sequential per session (one shared connection), with
  * the per-host cooldown deciding participation. Never awaited by the local
  * sweep — see pollForChanges. */
-let remoteSweepInFlight = false;
-async function sweepRemoteStatuses(win: BrowserWindow): Promise<void> {
-  if (remoteSweepInFlight || win.isDestroyed()) return;
-  remoteSweepInFlight = true;
-  try {
-    const now = Date.now();
-    for (const [sessionId, entry] of remoteStatuses) {
-      const until = remoteHostCooldown.get(entry.hostId);
-      if (until !== undefined) {
-        if (until > now) continue;
-        remoteHostCooldown.delete(entry.hostId); // expired: this tick probes again
-      }
-      let raw: string | null;
-      try {
-        // Windowed tail read (audit T2 #7): the payload is `<event>:<status>`
-        // — a fat sidecar file must never be slurped whole.
-        raw = await readProviderFileWindow(entry.hostId, `.finevibe/run/${sessionId}.status`, 4096, { fromEnd: true });
-      } catch {
-        // Connect/op failure: the whole host goes quiet for the cooldown
-        // window (every session on it shares the same dead connection).
-        armHostCooldown(entry.hostId);
-        continue;
-      }
-      if (raw === null) continue;
-      const content = raw.trim();
-      if (content === entry.last) continue;
-      entry.last = content;
-      deliverRemoteStatus(win, sessionId, content);
-    }
-  } finally {
-    remoteSweepInFlight = false;
-  }
-}
-
-/** Same content gate as the local `.status` branch of handleFileChange. */
-function deliverRemoteStatus(win: BrowserWindow, sessionId: string, raw: string): void {
-  const colonIdx = raw.indexOf(':');
-  const hookName = colonIdx === -1 ? '' : raw.slice(0, colonIdx);
-  const content = colonIdx === -1 ? raw : raw.slice(colonIdx + 1);
-  if (content === 'working' || content === 'waiting' || content === 'completed' || content === 'input') {
-    if (!win.isDestroyed()) {
-      win.webContents.send('session:hookStatus', sessionId, content, hookName);
-    }
-  } else if (content) {
-    console.warn(`[hook-status] Dropped unknown remote session status "${content}" for session ${sessionId}`);
-  }
-}
-
 function startPolling(win: BrowserWindow): void {
   stopPolling();
   pollMs = watcher ? SAFETY_NET_POLL_MS : WATCHER_DOWN_POLL_MS;
@@ -594,22 +498,6 @@ function startPolling(win: BrowserWindow): void {
  * Deliberately does NOT go through stopPolling: the mtime bookkeeping must
  * survive a cadence switch, or every file would be re-delivered at once.
  */
-let sidecarInterval: ReturnType<typeof setInterval> | null = null;
-
-function startSidecarLane(win: BrowserWindow): void {
-  stopSidecarLane();
-  sidecarInterval = setInterval(() => {
-    if (win.isDestroyed() || remoteStatuses.size === 0) return;
-    void sweepRemoteStatuses(win);
-  }, REMOTE_SIDECAR_POLL_MS);
-  sidecarInterval.unref?.();
-}
-
-function stopSidecarLane(): void {
-  if (sidecarInterval) clearInterval(sidecarInterval);
-  sidecarInterval = null;
-}
-
 function applyPollCadence(win: BrowserWindow): void {
   const want = watcher ? SAFETY_NET_POLL_MS : WATCHER_DOWN_POLL_MS;
   if (!pollInterval || want === pollMs) return;
@@ -619,7 +507,6 @@ function applyPollCadence(win: BrowserWindow): void {
 }
 
 function stopPolling(): void {
-  stopSidecarLane();
   if (pollInterval) {
     clearInterval(pollInterval);
     pollInterval = null;
@@ -737,7 +624,6 @@ function restartWatcher(win: BrowserWindow): void {
   w.add(STATUS_DIR);
 
   startPolling(win);
-  startSidecarLane(win);
 }
 
 export function resyncAllSessions(win: BrowserWindow): void {
@@ -812,8 +698,6 @@ export function cleanupAll(): void {
   stopPolling();
   clearPushLane();
   knownSessionIds.clear();
-  remoteStatuses.clear();
-  remoteHostCooldown.clear();
   closeWatcher();
   cleanupDir(STATUS_DIR, isKnownExtension);
   // SCRIPT_DIR is intentionally kept — scripts are idempotent and reinstalled

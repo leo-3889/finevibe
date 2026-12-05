@@ -79,12 +79,6 @@ vi.mock('../../session-activity.js', () => ({
   showsBackgroundWork: () => false,
   STATUS_GLYPH: {},
 }));
-vi.mock('../../host-registry.js', () => ({
-  onHostsChange: () => () => {},
-  getHostColor: () => '',
-  getHostName: () => '',
-  getEnrolledHosts: () => [],
-}));
 vi.mock('../../provider-availability.js', () => ({
   loadProviderAvailability: async () => {},
   hasMultipleAvailableProviders: () => false,

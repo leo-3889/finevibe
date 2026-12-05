@@ -39,14 +39,12 @@ export async function openFileReaderChecked(
     // Sequential, never `Promise.all`: `fs:isDirectory` is the consent-gated
     // stat in main, so a path that does not exist must resolve on `exists`
     // alone — a parallel probe would ask the user to consent on a dead path.
-    // Remote projects (parent plan §11): project.hostId routes both probes
-    // over sftp in main ('local' rides the local rails untouched).
-    const exists = await window.finevibe.fs.exists(fullPath, project.hostId);
+    const exists = await window.finevibe.fs.exists(fullPath);
     if (!exists) {
       rlog('warn', `[open-file] not an openable file: ${fullPath}`);
       return;
     }
-    const isDir = await window.finevibe.fs.isDirectory(fullPath, project.hostId);
+    const isDir = await window.finevibe.fs.isDirectory(fullPath);
     if (isDir) {
       rlog('warn', `[open-file] not an openable file: ${fullPath}`);
       return;

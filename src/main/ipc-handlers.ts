@@ -7,23 +7,18 @@ import { spawnPty, spawnShellPty, writePty, resizePty, killPty, getPtyCwd } from
 import { isManagedMcpConfigDir } from './claude-cli';
 import { fileURLToPath } from 'node:url';
 import { loadState, saveState, saveStateSync, getKnownProjectPaths, invalidateStateCache, PersistedState } from './store';
-import { getHost } from './hosts/host-registry';
-import { refreshHostTools } from './hosts/enrollment';
-import { isRemotePathInKnownProject } from './hosts/remote-fs';
 import { startWatching, cleanupSessionStatus, resyncAllSessions, registerSession } from './hook-status';
-import { registerTranscriptSync, unregisterTranscriptSync, getSyncedTranscriptPath, isRemoteSyncedSession } from './session-transcript-sync';
+import { registerTranscriptSync, unregisterTranscriptSync, getSyncedTranscriptPath } from './session-transcript-sync';
 import type { SessionExitReason } from './providers/pi-compatible-transcripts';
 import { notifyGitChanged, onGitChanged } from './git-watcher';
 import { registerMcpHandlers } from './mcp-ipc-handlers';
 import { getProvider, getAllProviderMetas, getAllProviders } from './providers/registry';
 import { exportSessionArchive, resolveLaunchSessionDir } from './session-export';
-import { remoteLaunchSessionDir } from './launch-session-dir';
 import type { CliProvider } from './providers/provider';
 import { buildHandoffPrompt } from './providers/resume-handoff';
 import { searchSessions } from './session-deep-search';
 import { SPAWN_REJECTED_EXIT_REASON } from '../shared/constants';
 import type { ProviderId, Profile, Preferences, SettingsValidationResult, ArchivedSession } from '../shared/types';
-import { LOCAL_HOST_ID } from '../shared/types';
 import { canonicalPath, invalidateCanonicalPathIfRootsChanged } from './fs-utils';
 import { isLinux, isMac, isWin } from './platform';
 import { listProfiles as listChromeProfiles, runImport as runChromeImport, clearImportedCookies, getCookieCount } from './chrome-import/importer';
@@ -36,11 +31,10 @@ import { getMainWindow, showAndFocusWindow } from './main-window';
 import { registerLeafDomains } from './ipc/leaf-domains';
 import { registerAppDomains } from './ipc/app-domains';
 import { registerSupportDomains } from './ipc/support-domains';
-import { registerHostsDomains } from './ipc/hosts-domains';
 import { registerFsDomains, invalidateEnumerations } from './ipc/fs-domains';
 import { registerGitDomains, requireGitRoot } from './ipc/git-domains';
 import { safeOn } from './ipc/safe-on';
-import { isWithinKnownProject, remoteProjectOwnerOf } from './project-gates';
+import { isWithinKnownProject } from './project-gates';
 
 // SA-P2-4: `store:save` / `store:save-sync` take the renderer's PersistedState
 // verbatim. saveState validates the gate roots (P1-12) and grafts the
@@ -69,7 +63,6 @@ const PREFERENCE_KEYS = {
   keybindings: true, theme: true, readinessExcludedProviders: true,
   sidebarViews: true, boardCardMetrics: true,
   tuiMouseMode: true,
-  activeHostId: true,
   chromeImport: true,
 } satisfies Record<keyof Preferences, true>;
 
@@ -424,7 +417,7 @@ export function registerIpcHandlers(): void {
   // PA-07: invalidate the Quick Open enumeration cache on the same debounced
   // git:changed signal the renderer receives.
   onGitChanged(invalidateEnumerations);
-  ipcMain.handle('pty:create', async (_event, sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs: string, providerId: ProviderId = 'claude', initialPrompt?: string, systemPrompt?: string, envVars: string = '', configDir?: string, hostId?: string) => {
+  ipcMain.handle('pty:create', async (_event, sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs: string, providerId: ProviderId = 'claude', initialPrompt?: string, systemPrompt?: string, envVars: string = '', configDir?: string) => {
     const win = getMainWindow();
     if (!win) return;
 
@@ -454,41 +447,16 @@ export function registerIpcHandlers(): void {
       win.webContents.send('pty:data', sessionId, `\r\n\x1b[31m${message}\x1b[0m\r\n`);
       win.webContents.send('pty:exit', sessionId, 1, undefined, SPAWN_REJECTED_EXIT_REASON, undefined);
     };
-    // Audit R96: the cwd gate is host-aware. A REMOTE launch's cwd is a HOST
-    // path, and isWithinKnownProject canonicalizes against the LOCAL disk
-    // (realpath of existing dirs): a Windows controller turned `/srv/app` into
-    // `C:\srv\app` and refused every remote provider launch, while a Linux
-    // controller whose paths mirror the host's accepted the same string for the
-    // WRONG machine. Remote launches are therefore contained against the project
-    // roots recorded FOR THAT HOST (remote-fs' rule, no local disk touched).
-    const remoteLaunchHost = hostId !== undefined && hostId !== LOCAL_HOST_ID ? hostId : undefined;
-    // The launch's transcript dir on the plane the CLI runs on, ONE derivation
-    // for both registration branches (audit T2 #5 + row 36): the host-side
-    // spelling a registry-host launch's argv carries, else the local launch dir;
-    // only the Pi-compatible providers take a `--session-dir`.
+    // The launch's transcript dir: only the Pi-compatible providers take a
+    // `--session-dir`, and resolveLaunchSessionDir is the ONE derivation both
+    // the registration below and the spawn argv use (audit T2 #5 + row 36).
     const launchSessionDir =
       providerId === 'pi' || providerId === 'pi-bolt' || providerId === 'omp'
-        ? remoteLaunchHost !== undefined
-          ? remoteLaunchSessionDir(providerId, sessionId)
-          : resolveLaunchSessionDir(providerId, sessionId)
+        ? resolveLaunchSessionDir(providerId, sessionId)
         : undefined;
-    if (remoteLaunchHost !== undefined) {
-      if (!isRemotePathInKnownProject(remoteLaunchHost, cwd)) {
-        rejectLaunch(`Refused to launch: the working directory ${cwd} is not a known project of host ${JSON.stringify(remoteLaunchHost)}.`);
-        return;
-      }
-    } else {
-      // Phase 3 belt, on the RAW string (the requireGitTarget lesson): a path a
-      // REMOTE project owns must not spawn the LOCAL CLI in the mirror dir.
-      const mirroredOwner = remoteProjectOwnerOf(cwd);
-      if (mirroredOwner !== undefined) {
-        rejectLaunch(`Refused to launch: ${cwd} is a project on remote host ${JSON.stringify(mirroredOwner)} — start the session with that host selected.`);
-        return;
-      }
-      if (!isWithinKnownProject(path.resolve(cwd))) {
-        rejectLaunch(`Refused to launch: the working directory ${cwd} is not a known project.`);
-        return;
-      }
+    if (!isWithinKnownProject(path.resolve(cwd))) {
+      rejectLaunch(`Refused to launch: the working directory ${cwd} is not a known project.`);
+      return;
     }
     if (configDir && !isManagedMcpConfigDir(configDir)) {
       rejectLaunch(`Refused to launch: the config directory ${configDir} is not a managed profile directory.`);
@@ -505,35 +473,15 @@ export function registerIpcHandlers(): void {
       // sessionDir (Pi/OMP) is the launch's exclusive transcript dir:
       // path resolution checks it first, so a post-`/clear` transcript is
       // found where the CLI wrote it, not only in the legacy trees.
-      // Audit T2 #5: a remote launch's dir is the HOST-side spelling (the
-      // same remoteLaunchSessionDir the spawn argv carries — one derivation,
-      // both planes; a local userData path can never exist on the host).
-      registerTranscriptSync(sessionId, providerId, cliSessionId, cwd, configDir, { sessionDir: launchSessionDir, hostId });
+      registerTranscriptSync(sessionId, providerId, cliSessionId, cwd, configDir, { sessionDir: launchSessionDir });
       // ...and let the provider re-attach to its own on-disk state,
       // seeding the sessions watcher as an ADOPTED entry (known id +
       // existing transcript path) so a later `/clear` — a brand-new
       // transcript under a new id in the launch's own dir — is
       // re-adopted instead of the tab freezing on the pre-clear file.
-      provider.onSessionResumed?.(sessionId, cwd, win, configDir, cliSessionId, remoteLaunchHost);
+      provider.onSessionResumed?.(sessionId, cwd, win, configDir, cliSessionId);
     } else {
-      provider.onSessionStarted?.(sessionId, cwd, win, configDir, remoteLaunchHost);
-      // Audit row 36: a REMOTE fresh Pi/Pi-Bolt launch writes its transcript on
-      // the HOST, so the provider's local sessions watcher never sees it and the
-      // tab would stay blank for the session's whole life. The launch pinned
-      // its CLI id in the argv (`--session-id`), so the host-side transcript is
-      // attributable from its first append — register the same host-plane sync
-      // the RESUME branch above uses, with the same host dir derivation.
-      // OMP pins no id (it generates one on the host), so it has nothing to
-      // attribute and stays blank until resumed (docs/provider-contracts.md).
-      if (remoteLaunchHost !== undefined) {
-        const pinnedCliId = provider.getLaunchCliSessionId?.(sessionId) ?? null;
-        if (pinnedCliId) {
-          registerTranscriptSync(sessionId, providerId, pinnedCliId, cwd, configDir, {
-            sessionDir: launchSessionDir,
-            hostId: remoteLaunchHost,
-          });
-        }
-      }
+      provider.onSessionStarted?.(sessionId, cwd, win, configDir);
     }
 
     const launchStartedAt = Date.now();
@@ -585,11 +533,7 @@ export function registerIpcHandlers(): void {
           // dir. Gate the whole resolution on the consumer.
           let reason: SessionExitReason | null = null;
           let transcriptPath: string | null = null;
-          // Remote launches keep their transcript on the host: a local-fs read
-          // of the mirrored path would probe a controller path that is not
-          // this session's file (and for fresh remote launches exists only as
-          // the sync lane's business). Exit reason stays the generic PTY one.
-          if (provider.readSessionExitReason && !isRemoteSyncedSession(sessionId)) {
+          if (provider.readSessionExitReason) {
             transcriptPath = getSyncedTranscriptPath(sessionId);
             if (!transcriptPath && cliSessionId) {
               try {
@@ -622,8 +566,7 @@ export function registerIpcHandlers(): void {
             w.webContents.send('pty:exit', sessionId, exitCode, signal, exitReason, pid);
           }
         },
-        configDir,
-        hostId
+        configDir
       );
     } catch (err) {
       // spawnPty threw before installing the exit callback — cancel pending
@@ -863,10 +806,6 @@ export function registerIpcHandlers(): void {
 
   // Row 26 slice 3: stats/readiness/profiles in src/main/ipc/support-domains.ts.
   registerSupportDomains({ requireGitRoot });
-  // Row 26 slice 4: the hosts:* domain in src/main/ipc/hosts-domains.ts. The
-  // only closure value it needs is the pty coalescer factory, shared with the
-  // pty:* handlers below, so it stays here and is injected.
-  registerHostsDomains({ createPtyDataSink: ptyDataSink });
 
   // Row 31: the renderer's console goes to devtools and dies with the window,
   // so renderer diagnostics never reached `finevibe.log` (main's console is
@@ -1286,49 +1225,7 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'provider:getConfig',
-    async (_event, providerId: ProviderId, projectPath: string, configDir?: string, hostId?: string) => {
-      if (hostId !== undefined && hostId !== LOCAL_HOST_ID) {
-        // Remote branch (per-host providers plan §3): read the host's config
-        // through the sftp seam. SEC-03's shape preserved — the gates are the
-        // host-scope analogues of the local ones (paths are host-side posix;
-        // canonicalizing against the local disk would be meaningless).
-        if (!getHost(hostId)) throw new Error(`Unknown host: ${JSON.stringify(hostId)}`);
-        if (configDir !== undefined) {
-          // Managed-profile gate, host scope: configDir must be exactly a
-          // persisted profile's configDir recorded FOR THIS HOST — the same
-          // "never derived from the payload's path shape" rule as the local
-          // branch, without the local-fs canonicalization.
-          const profiles = loadState().profiles ?? [];
-          const isManagedRemote = profiles.some((p) => (p.hostId ?? LOCAL_HOST_ID) === hostId && p.configDir === configDir);
-          if (!isManagedRemote) throw new Error(`Not a managed profile config dir: ${JSON.stringify(configDir)}`);
-        }
-        // Audit T2 #4: project containment is HOST-scoped. The gate roots
-        // are the project paths RECORDED FOR THIS HOST (`ProjectRecord.hostId`,
-        // normalized 'local' at load) — never the local-disk roots, which
-        // canonicalize against the controller's filesystem and would let a
-        // locally-known path unlock a read of the same string on the host.
-        // Until T5 registers remote projects, a host with no recorded
-        // project of its own gets no remote project scope at all.
-        const hostProjects = (loadState().projects ?? []).filter(
-          (p) => (p.hostId ?? LOCAL_HOST_ID) === hostId,
-        );
-        // Audit R94: the compare is remote-fs' ONE containment helper (used by
-        // the fs tree rails too), which rejects `..` on the raw segments and
-        // compares normalized spellings on both sides. The old raw `startsWith`
-        // let `/proj/evil/../../secret` through the gate and `joinPosix` +
-        // `normalizeProviderPath` collapsed the `..` AFTER it — an arbitrary
-        // host-directory read of the fixed config filenames (.mcp.json, tokens
-        // in) behind a path that looked contained.
-        if (!isRemotePathInKnownProject(hostId, projectPath)) {
-          throw new Error(
-            hostProjects.length === 0
-              ? `No projects are registered for host ${JSON.stringify(hostId)} — remote project-scope config is refused`
-              : `Path is not within a known project of host ${JSON.stringify(hostId)}: ${JSON.stringify(projectPath)}`,
-          );
-        }
-        const { getRemoteProviderConfig } = await import('./hosts/remote-provider-config');
-        return getRemoteProviderConfig(providerId, hostId, projectPath, configDir);
-      }
+    async (_event, providerId: ProviderId, projectPath: string, configDir?: string) => {
       // SEC-03: both paths are renderer-supplied and reach provider config
       // reads - the gates every other config-reading channel enforces: the
       // configDir must be a managed profile dir (P2-113) and the project
@@ -1457,20 +1354,7 @@ export function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('provider:checkBinary', async (_event, providerId: ProviderId = 'claude', hostId?: string) => {
-    if (hostId !== undefined && hostId !== LOCAL_HOST_ID) {
-      // Per-host providers plan §2: a registry host answers from its record —
-      // no probing, no SSH on the request path. Stale (or never-probed)
-      // records answer anyway and refresh in the background over the exec
-      // lane (concurrent refreshes dedupe).
-      const record = getHost(hostId);
-      if (!record) return false;
-      const probedAt = record.lastProbeAt ? Date.parse(record.lastProbeAt) : 0;
-      if (Date.now() - probedAt > 24 * 60 * 60 * 1000) {
-        refreshHostTools(record).catch(() => { /* the next checkBinary retries */ });
-      }
-      return record.prerequisites?.[providerId]?.ok === true;
-    }
+  ipcMain.handle('provider:checkBinary', async (_event, providerId: ProviderId = 'claude') => {
     const provider = getProvider(providerId);
     // S4-03: async twin (Wave E) — the sync probe chain (`where` 3 s,
     // `npm prefix -g` 5 s per missing binary) blocked main; Preferences→

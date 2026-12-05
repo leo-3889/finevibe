@@ -8,7 +8,7 @@
  *
  * Design note (audit row 26): like slice 5, none of this was state a caller
  * owns. The git handlers closed over four gates declared beside them
- * (`requireGitRoot` / `requireGitTarget` / `requireRemoteRelPath` /
+ * (`requireGitRoot` / `requireGitFilePath` /
  * `requireGitFilePath`) and the watched-roots set `requireGitRoot` admits from
  * — all git-private except `requireGitRoot` itself, which is exported because
  * `github:detectRepo` (app-domains) and `readiness:analyze` (support-domains)
@@ -24,24 +24,23 @@
 import { ipcMain, shell } from 'electron';
 import * as path from 'path';
 import {
-  gitOnStatus,
-  gitOnFiles,
-  gitOnDiff,
-  gitOnWorktrees,
-  gitOnRemoteUrl,
-  gitOnBranches,
-  gitOnStageFile,
-  gitOnUnstageFile,
-  gitOnDiscardFile,
-  gitOnCheckoutBranch,
-  gitOnCreateBranch,
-  type GitTarget,
-} from '../git-on';
+  getGitStatus,
+  getGitFiles,
+  getGitDiff,
+  getGitWorktrees,
+  getGitRemoteUrl,
+  listGitBranches,
+  gitStageFile,
+  gitUnstageFile,
+  gitDiscardFile,
+  checkoutGitBranch,
+  createGitBranch,
+  type GitFileEntry,
+} from '../git-status';
 import { startGitWatcher } from '../git-watcher';
-import { getHost } from '../hosts/host-registry';
 import { getMainWindow } from '../main-window';
 import { canonicalPath, canonicalRoot, isWithin } from '../fs-utils';
-import { isWithinKnownProject, remoteProjectOwnerOf } from '../project-gates';
+import { isWithinKnownProject } from '../project-gates';
 import { safeOn } from './safe-on';
 
 export interface GitDomainsDeps {
@@ -67,11 +66,6 @@ const MAX_GIT_WATCHED_ROOTS = 200;
 export function requireGitRoot(channel: string, projectPath: string): string {
   if (typeof projectPath !== 'string') throw new Error('Invalid project path');
   const resolved = path.resolve(projectPath);
-  const remoteOwner = remoteProjectOwnerOf(resolved);
-  if (remoteOwner) {
-    console.warn(`${channel} blocked: ${resolved} is a project on remote host ${remoteOwner} - git runs on this machine only`);
-    throw new Error('Project lives on a remote host');
-  }
   // Register and compare in canonical form. The renderer spells the same
   // directory differently (drive-letter case, separators, `..`, junctions) and
   // isWithinKnownProject canonicalizes on its side, so a raw-string set let one
@@ -83,42 +77,6 @@ export function requireGitRoot(channel: string, projectPath: string): string {
     throw new Error('Path is not within a known project');
   }
   return resolved;
-}
-
-/**
- * Phase 3.5 R2 routing: a remote-owned path resolves to its host record and
- * the exec lane; everything else goes through the local requireGitRoot gate
- * (a remote root whose host record was deleted keeps the belt refusal).
- */
-function requireGitTarget(channel: string, projectPath: string): GitTarget {
-  if (typeof projectPath !== 'string') throw new Error('Invalid project path');
-  // R3: the remote compare runs on the RAW string. path.resolve on the
-  // controller turns posix `/srv/app` into `C:\srv\app` on Windows and the
-  // match is lost there - the old belt only fired cross-platform because it
-  // compared the resolved form (and was inert on Windows, per its own test).
-  const owner = remoteProjectOwnerOf(projectPath);
-  const record = owner ? getHost(owner) : null;
-  if (owner && record) {
-    const posix = projectPath.replace(/\\/g, '/');
-    return { kind: 'remote', record, cwd: posix.replace(/\/+$/, '') || '/' };
-  }
-  return { kind: 'local', cwd: requireGitRoot(channel, projectPath) };
-}
-
-/**
- * filePath for a REMOTE project: git's own relative spelling (from the
- * porcelain list). No path.resolve on the controller - a posix string
- * canonicalized on Windows is the R3 shared-fiction bug - so validate
- * structurally: relative, no `..` segments, no NUL.
- */
-function requireRemoteRelPath(channel: string, filePath: string): string {
-  if (typeof filePath !== 'string' || filePath.trim() === '') throw new Error('Invalid file path');
-  const posix = filePath.replace(/\\/g, '/');
-  if (posix.includes('\0') || path.posix.isAbsolute(posix) || posix.split('/').includes('..')) {
-    console.warn(`${channel} blocked: ${filePath} is not a path inside the project`);
-    throw new Error('Invalid file path');
-  }
-  return posix;
 }
 
 /** filePath arrives from the renderer; keep the joined target inside the root. */
@@ -142,50 +100,35 @@ function requireGitFilePath(channel: string, root: string, filePath: string): st
 
 
 export function registerGitDomains(deps: GitDomainsDeps): void {
-  ipcMain.handle('git:getStatus', (_event, projectPath: string) => gitOnStatus(requireGitTarget('git:getStatus', projectPath)));
+  ipcMain.handle('git:getStatus', (_event, projectPath: string) => getGitStatus(requireGitRoot('git:getStatus', projectPath)));
 
-  ipcMain.handle('git:getRemoteUrl', (_event, projectPath: string) => gitOnRemoteUrl(requireGitTarget('git:getRemoteUrl', projectPath)));
+  ipcMain.handle('git:getRemoteUrl', (_event, projectPath: string) => getGitRemoteUrl(requireGitRoot('git:getRemoteUrl', projectPath)));
 
-  ipcMain.handle('git:getFiles', (_event, projectPath: string) => gitOnFiles(requireGitTarget('git:getFiles', projectPath)));
+  ipcMain.handle('git:getFiles', (_event, projectPath: string) => getGitFiles(requireGitRoot('git:getFiles', projectPath)));
 
   ipcMain.handle('git:getDiff', (_event, projectPath: string, filePath: string, area: string) => {
-    const target = requireGitTarget('git:getDiff', projectPath);
-    const rel = target.kind === 'remote'
-      ? requireRemoteRelPath('git:getDiff', filePath)
-      : requireGitFilePath('git:getDiff', target.cwd, filePath);
-    return gitOnDiff(target, rel, area);
+    const root = requireGitRoot('git:getDiff', projectPath);
+    const rel = requireGitFilePath('git:getDiff', root, filePath);
+    return getGitDiff(root, rel, area);
   });
 
-  ipcMain.handle('git:getWorktrees', (_event, projectPath: string) => gitOnWorktrees(requireGitTarget('git:getWorktrees', projectPath)));
+  ipcMain.handle('git:getWorktrees', (_event, projectPath: string) => getGitWorktrees(requireGitRoot('git:getWorktrees', projectPath)));
 
   ipcMain.handle('git:stageFile', async (_event, projectPath: string, filePath: string) => {
-    const target = requireGitTarget('git:stageFile', projectPath);
-    // Phase 4b: the write routes through the gitOn lane; the local sibling
-    // keeps the requireGitFilePath gate, the remote one validates internally
-    // (path.resolve on a controller would mangle a remote posix path).
-    await gitOnStageFile(
-      target,
-      target.kind === 'local' ? requireGitFilePath('git:stageFile', target.cwd, filePath) : filePath,
-    );
+    const root = requireGitRoot('git:stageFile', projectPath);
+    await gitStageFile(root, requireGitFilePath('git:stageFile', root, filePath));
     deps.notifyGitChanged();
   });
 
   ipcMain.handle('git:unstageFile', async (_event, projectPath: string, filePath: string) => {
-    const target = requireGitTarget('git:unstageFile', projectPath);
-    await gitOnUnstageFile(
-      target,
-      target.kind === 'local' ? requireGitFilePath('git:unstageFile', target.cwd, filePath) : filePath,
-    );
+    const root = requireGitRoot('git:unstageFile', projectPath);
+    await gitUnstageFile(root, requireGitFilePath('git:unstageFile', root, filePath));
     deps.notifyGitChanged();
   });
 
   ipcMain.handle('git:discardFile', async (_event, projectPath: string, filePath: string, area: string) => {
-    const target = requireGitTarget('git:discardFile', projectPath);
-    await gitOnDiscardFile(
-      target,
-      target.kind === 'local' ? requireGitFilePath('git:discardFile', target.cwd, filePath) : filePath,
-      area,
-    );
+    const root = requireGitRoot('git:discardFile', projectPath);
+    await gitDiscardFile(root, requireGitFilePath('git:discardFile', root, filePath), area as GitFileEntry['area']);
     deps.notifyGitChanged();
   });
 
@@ -218,17 +161,15 @@ export function registerGitDomains(deps: GitDomainsDeps): void {
     startGitWatcher(win, resolved);
   }));
 
-  ipcMain.handle('git:listBranches', (_event, projectPath: string) => gitOnBranches(requireGitTarget('git:listBranches', projectPath)));
+  ipcMain.handle('git:listBranches', (_event, projectPath: string) => listGitBranches(requireGitRoot('git:listBranches', projectPath)));
 
   ipcMain.handle('git:checkoutBranch', async (_event, projectPath: string, branch: string) => {
-    const target = requireGitTarget('git:checkoutBranch', projectPath);
-    await gitOnCheckoutBranch(target, branch);
+    await checkoutGitBranch(requireGitRoot('git:checkoutBranch', projectPath), branch);
     deps.notifyGitChanged();
   });
 
   ipcMain.handle('git:createBranch', async (_event, projectPath: string, branch: string) => {
-    const target = requireGitTarget('git:createBranch', projectPath);
-    await gitOnCreateBranch(target, branch);
+    await createGitBranch(requireGitRoot('git:createBranch', projectPath), branch);
     deps.notifyGitChanged();
   });
 

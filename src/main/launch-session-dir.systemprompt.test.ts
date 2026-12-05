@@ -50,12 +50,6 @@ describe('systemPromptArg (Windows cmd.exe quote gate)', () => {
     expect(systemPromptArg('You are the CMO.', out)).toBe('You are the CMO.');
     expect(fs.existsSync(out)).toBe(false);
   });
-
-  it('keeps a quoted prompt inline for a remote launch — the host cannot read a local path', () => {
-    const out = path.join(dir, 'remote');
-    expect(systemPromptArg(QUOTED, out, true)).toBe(QUOTED);
-    expect(fs.existsSync(out)).toBe(false);
-  });
 });
 
 /**

@@ -1,6 +1,4 @@
-import type { BoardColumn, BoardData, HostRecord, PersistedState, Preferences, ProjectRecord, SessionRecord, SidebarViews } from '../../shared/types.js';
-import { LOCAL_HOST_ID } from '../../shared/types.js';
-import { validateHostRecordShape, migrateLegacySessionSshHosts } from '../../shared/ssh-host.js';
+import type { BoardColumn, BoardData, PersistedState, Preferences, ProjectRecord, SessionRecord, SidebarViews } from '../../shared/types.js';
 import { restoreCost } from '../session-cost.js';
 import { restoreContext } from '../session-context.js';
 import { buildKanbanSession } from './session-factory.js';
@@ -22,40 +20,49 @@ export function createDefaultBoard(): BoardData {
   return { columns, tasks: [] };
 }
 
+/** View a persisted record as the string-keyed object it was parsed from.
+ * SAFETY: these records come off JSON.parse into plain objects, so string keys
+ * are exactly what they can contain; the keys reached through here are only ever
+ * deleted, never read or written, and deleting an absent key is a no-op. The
+ * double cast is the one place it is needed — the record types declare no index
+ * signature, so a direct assertion is not comparable. */
+const legacyView = <T,>(record: T): Record<string, unknown> =>
+  record as unknown as Record<string, unknown>;
+
+/** Delete the keys the multi-host feature wrote (preserved on branch
+ * `extract/hosts-standalone`). The types no longer declare them, and main's
+ * store passes records through untouched, so this load path is where a
+ * pre-extraction state.json is cleaned. Tolerant by design: such a file is a
+ * valid file. */
+function dropLegacyHostKeys(state: PersistedState): void {
+  const strip = (record: Record<string, unknown>): void => {
+    delete record.hostId;
+    delete record.sshHost;
+  };
+  delete legacyView(state).hosts;
+  delete legacyView(state.preferences).activeHostId;
+  for (const profile of state.profiles ?? []) strip(legacyView(profile));
+  for (const project of state.projects) {
+    strip(legacyView(project));
+    for (const session of project.sessions) strip(legacyView(session));
+  }
+}
+
 /**
  * Apply forward-compat migrations and runtime priming to a freshly-loaded state.
  * Mutates `state` in place.
  */
 export function hydrateLoadedState(state: PersistedState, defaultPreferences: Preferences): void {
   state.preferences = { ...defaultPreferences, ...state.preferences };
-  // Hosts normalize once here too (multi-host Phase 1): entries the shared
-  // validator rejects are dropped, never trusted (mirrors store.ts on main).
-  const hosts: HostRecord[] = [];
-  for (const host of state.hosts ?? []) {
-    const validated = validateHostRecordShape(host);
-    if (validated) hosts.push(validated);
-  }
-  state.hosts = hosts;
-  // Legacy sshHost adoption runs before the hostId defaults (parent §11
-  // retire tail), mirroring store.ts on main: a session tagged with a registry
-  // hostname adopts the host id and every legacy sshHost key is stripped, so
-  // an old state.json hydrates safely and the retired field never reaches the
-  // UI or a re-save. Unregistered/ambiguous targets get no hostId; the
-  // normalization below pins them to LOCAL_HOST_ID.
-  migrateLegacySessionSshHosts(state.projects, hosts);
-  // Per-host providers plan §2: pre-existing profiles and sessions carry no
-  // hostId — normalize 'local' once at load, mirroring store.ts on main.
-  for (const profile of state.profiles ?? []) {
-    if (!profile.hostId) profile.hostId = LOCAL_HOST_ID;
-  }
-  for (const project of state.projects) {
-    // Audit T2 #4: projects carry a hostId too (remote project-scope gates);
-    // normalize once, mirroring store.ts on main.
-    if (!project.hostId) project.hostId = LOCAL_HOST_ID;
-    for (const session of project.sessions) {
-      if (!session.hostId) session.hostId = LOCAL_HOST_ID;
-    }
-  }
+  // The multi-host SSH feature is out of the app (preserved on branch
+  // `extract/hosts-standalone`), but a user's existing state.json still carries
+  // what it wrote. Drop those keys once at load instead of type-tolerating them
+  // forever: `hosts`, `preferences.activeHostId`, and every `hostId`/`sshHost`
+  // on profiles, projects and sessions. Nothing here can fail — an unknown key
+  // in a loaded file is a leftover, not an error, and the projects array is
+  // validated independently below, so a pre-extraction state.json keeps all of
+  // its projects and sessions.
+  dropLegacyHostKeys(state);
   // Per-key merge: a save written before a new sidebar section existed must
   // inherit its default instead of leaving the key undefined (the shallow
   // spread above replaces the whole object).

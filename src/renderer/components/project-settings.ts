@@ -29,7 +29,7 @@ export function promptProjectSettings(project: ProjectRecord): void {
   const effectiveProvider = (value: string) => (value || appState.preferences.defaultProvider || 'claude') as ProviderId;
   const profileOptions = (value: string) => [
     { value: '', label: t('sidebar.defaultProfileOption') },
-    ...providerProfileOptions(effectiveProvider(value), project.hostId),
+    ...providerProfileOptions(effectiveProvider(value)),
   ];
   const personas = personaChoices();
   showModal(t('sidebar.projectSettings.title'), [

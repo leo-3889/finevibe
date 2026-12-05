@@ -84,7 +84,7 @@ describe('renderMarkdownContent link handling', () => {
   it('does not open a tab for a directory link', async () => {
     isDirectory.mockResolvedValue(true);
     await clickFirstLink('[x](../guides)', '/repo/docs');
-    await vi.waitFor(() => expect(isDirectory).toHaveBeenCalledWith('/repo/guides', undefined));
+    await vi.waitFor(() => expect(isDirectory).toHaveBeenCalledWith('/repo/guides'));
     expect(addFileReaderSession).not.toHaveBeenCalled();
   });
 

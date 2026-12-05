@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import type { ImportableLegacyProject } from '../shared/types';
 import type { DiskHealth, PerfStats } from '../shared/types';
-import type { BackgroundTask, CostData, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, InspectorEvent, CliSessionStatus, GitWorktree, McpResult, ProviderConfig, ReadFileResult, FileStatResult, TopFilesResult, FsChange, DeepSearchResult, DeepSearchScope, GithubFetchResult, GithubRepo, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, StartupPrefs, ArchivedSession, HostRecord, LeadReviewNote } from '../shared/types';
+import type { BackgroundTask, CostData, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, InspectorEvent, CliSessionStatus, GitWorktree, McpResult, ProviderConfig, ReadFileResult, FileStatResult, TopFilesResult, FsChange, DeepSearchResult, DeepSearchScope, GithubFetchResult, GithubRepo, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, StartupPrefs, ArchivedSession, LeadReviewNote } from '../shared/types';
 // Mirrors ZOOM_MIN/ZOOM_MAX from src/shared/types.ts. These two values are
 // duplicated rather than imported because the main window runs with
 // sandbox: true, and a sandboxed preload's polyfilled require cannot load
@@ -78,29 +78,6 @@ export interface FineVibeApi {
   profiles: {
     provision(profileId: string, customPath?: string, providerId?: ProviderId, hostId?: string): Promise<{ configDir: string; managed: boolean }>;
     keychainStatus(): Promise<{ status: 'supported' | 'unsupported' | 'unknown'; version: string | null }>;
-  };
-  hosts: {
-    list(): Promise<HostRecord[]>;
-    create(draft: unknown): Promise<HostRecord>;
-    update(id: string, patch: Record<string, unknown>): Promise<HostRecord>;
-    delete(id: string): Promise<void>;
-    openShell(id: string, sessionId: string): Promise<void>;
-    generateKey(): Promise<{ id: string; privateKeyPath: string; publicKey: string }>;
-    secretsAvailable(): Promise<boolean>;
-    setSecret(id: string, kind: 'password' | 'keypass', secret: string): Promise<void>;
-    forgetPassword(id: string): Promise<void>;
-    test(id: string): Promise<{ ok: boolean; fingerprint?: string; newFingerprint?: string; hostKeyChanged: boolean; steps: { step: string; ok: boolean; detail?: string }[] }>;
-    approveHostKey(id: string, fingerprint: string): Promise<HostRecord | null>;
-    enroll(id: string, opts?: { pin?: string }): Promise<{ ok: boolean; steps: { step: string; ok: boolean; detail?: string }[] }>;
-    unenroll(id: string): Promise<{ ok: boolean; detail?: string }>;
-    syncSettings(id: string, providerIds: ProviderId[], confirmOverwrite?: boolean): Promise<{ ok: boolean; drift?: string[]; steps: { step: string; ok: boolean; detail?: string }[] }>;
-    /** Remote open/add folder (T5, UR-6): the Add-project verbs on the host.
-     * Main owns normalization/traversal/quoting; the record is the consent. */
-    listDirs(id: string, dirPath: string, prefix?: string): Promise<{ ok: boolean; dirs?: string[]; home?: string; error?: string }>;
-    stat(id: string, path: string): Promise<{ ok: boolean; isDirectory?: boolean; size?: number; mtimeMs?: number; error?: string }>;
-    ensureDir(id: string, dirPath: string): Promise<{ ok: boolean; path?: string; error?: string }>;
-    cloneRepo(id: string, url: string, destPath: string): Promise<{ ok: boolean; error?: string }>;
-    onStatus(callback: (event: { id: string; status: string; detail?: string }) => void): () => void;
   };
   provider: {
     getConfig(providerId: ProviderId, projectPath: string, configDir?: string, hostId?: string): Promise<ProviderConfig>;
@@ -353,27 +330,6 @@ const api: FineVibeApi = {
   profiles: {
     provision: (profileId, customPath, providerId, hostId) => ipcRenderer.invoke('profiles:provision', profileId, customPath, providerId, hostId),
     keychainStatus: () => ipcRenderer.invoke('profiles:keychainStatus'),
-  },
-  hosts: {
-    list: () => ipcRenderer.invoke('hosts:list'),
-    create: (draft) => ipcRenderer.invoke('hosts:create', draft),
-    update: (id, patch) => ipcRenderer.invoke('hosts:update', id, patch),
-    delete: (id) => ipcRenderer.invoke('hosts:delete', id),
-    openShell: (id, sessionId) => ipcRenderer.invoke('hosts:openShell', id, sessionId),
-    generateKey: () => ipcRenderer.invoke('hosts:generateKey'),
-    secretsAvailable: () => ipcRenderer.invoke('hosts:secretsAvailable'),
-    setSecret: (id, kind, secret) => ipcRenderer.invoke('hosts:setSecret', id, kind, secret),
-    forgetPassword: (id) => ipcRenderer.invoke('hosts:forgetPassword', id),
-    test: (id) => ipcRenderer.invoke('hosts:test', id),
-    approveHostKey: (id, fingerprint) => ipcRenderer.invoke('hosts:approveHostKey', id, fingerprint),
-    enroll: (id) => ipcRenderer.invoke('hosts:enroll', id),
-    unenroll: (id) => ipcRenderer.invoke('hosts:unenroll', id),
-    syncSettings: (id, providerIds, confirmOverwrite) => ipcRenderer.invoke('hosts:syncSettings', id, providerIds, confirmOverwrite),
-    listDirs: (id, dirPath, prefix) => ipcRenderer.invoke('hosts:listDirs', id, dirPath, prefix),
-    stat: (id, target) => ipcRenderer.invoke('hosts:stat', id, target),
-    ensureDir: (id, dirPath) => ipcRenderer.invoke('hosts:ensureDir', id, dirPath),
-    cloneRepo: (id, url, destPath) => ipcRenderer.invoke('hosts:cloneRepo', id, url, destPath),
-    onStatus: (callback) => onChannel('hosts:status', callback as (...args: unknown[]) => void),
   },
   git: {
     getStatus: (path) => ipcRenderer.invoke('git:getStatus', path),

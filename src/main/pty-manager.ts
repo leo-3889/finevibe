@@ -5,16 +5,11 @@ import * as os from 'os';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { ProviderId } from '../shared/types';
-import { LOCAL_HOST_ID } from '../shared/types';
 import { parseEnvVars, partitionUserEnv, providerOwnedEnvReason } from '../shared/env-vars';
 import { findConflictingEnvKeys, findConflictingLaunchFlags, tokenizeArgs } from '../shared/launch-args';
-import { isRegistryHostTarget } from '../shared/ssh-host';
 import { SPAWN_REJECTED_EXIT_REASON } from '../shared/constants';
 import { getProvider } from './providers/registry';
-import { getHost } from './hosts/host-registry';
-import { hostTrustSshArgs } from './hosts/host-trust';
-import { remoteLaunchSessionDir } from './launch-session-dir';
-import { registerSession, registerRemoteStatus, unregisterSession } from './hook-status';
+import { registerSession, unregisterSession } from './hook-status';
 import { guardedProfileInstall } from './settings-guard';
 import { getKeychainIsolationStatusAsync } from './claude-keychain';
 import { isLinux, isMac, isWin, pathSep, utf8LocaleEnv } from './platform';
@@ -640,155 +635,25 @@ export class LaunchSpecError extends Error {
   }
 }
 
-/** POSIX single-quote quoting for one token of the remote command string. */
-function posixQuote(arg: string): string {
-  return `'${arg.replace(/'/g, `'\\''`)}'`;
-}
-
 /**
- * The provider binary for a launch, keyed per host (per-host providers plan
- * §2). `hostId` absent/'local' → the existing local resolution (PATH/nvm
- * probes + BinaryCache). A registry host resolves from the enrollment-time
- * prereq probe — `HostRecord.prerequisites[providerId].path`, an absolute
- * path ON THE HOST; local `resolveBinary` never runs for a remote session.
- * Throws (LaunchSpecError → spawn-rejected pane message) when the host lacks
- * the tool.
+ * The provider binary for a launch: the local resolution (PATH/nvm probes +
+ * BinaryCache). Throws (LaunchSpecError → spawn-rejected pane message) when
+ * the tool is missing.
  */
-export function resolveProviderBinary(providerId: ProviderId, hostId?: string): string {
-  if (hostId === undefined || hostId === LOCAL_HOST_ID) return getProvider(providerId).resolveBinaryPath();
-  const record = getHost(hostId);
-  if (!record) {
-    throw new LaunchSpecError(`Unknown host ${JSON.stringify(hostId)} — enroll it in Settings → Hosts first.`);
-  }
-  const prereq = record.prerequisites?.[providerId];
-  if (!prereq?.ok || !prereq.path) {
-    throw new LaunchSpecError(
-      `Host ${JSON.stringify(record.name)} has no ${providerId} binary (prereq probe: ${prereq ? 'missing' : 'never probed'}) — re-probe its tools in Settings → Hosts.`,
-    );
-  }
-  return prereq.path;
+export function resolveProviderBinary(providerId: ProviderId): string {
+  return getProvider(providerId).resolveBinaryPath();
 }
 
 /**
  * Row 17: the spawn-lane twin of {@link resolveProviderBinary} — same rule, no
  * synchronous probe. `spawnPty` awaits this and hands the answer to
- * `resolveLaunchSpec` as `binaryPath`; the local branch runs
- * `provider.resolveBinaryPathAsync` (async `which`/`npm prefix`, same cache),
- * falling back to the sync resolver for providers that do not implement it
- * (tests, future registrations). A registry host answers from the in-memory
- * enrollment record, so the sync function's `LaunchSpecError` applies verbatim.
+ * `resolveLaunchSpec` as `binaryPath`: it runs `provider.resolveBinaryPathAsync`
+ * (async `which`/`npm prefix`, same cache), falling back to the sync resolver
+ * for providers that do not implement it (tests, future registrations).
  */
-export async function resolveProviderBinaryAsync(providerId: ProviderId, hostId?: string): Promise<string> {
-  // A registry host resolves from the in-memory enrollment record — no local
-  // probe runs, so the sync rule (and its LaunchSpecError) applies verbatim.
-  if (hostId !== undefined && hostId !== LOCAL_HOST_ID) return resolveProviderBinary(providerId, hostId);
+export async function resolveProviderBinaryAsync(providerId: ProviderId): Promise<string> {
   const provider = getProvider(providerId);
   return provider.resolveBinaryPathAsync ? provider.resolveBinaryPathAsync() : provider.resolveBinaryPath();
-}
-
-/**
- * The provider launch command as one string for the remote login shell:
- * the prereq's recorded path — an ABSOLUTE path on the host, from
- * `HostRecord.prerequisites` (probed there; never a local path, never
- * reduced to a basename; row 113) — plus every argument, each POSIX-quoted.
- * A provider with no ok prereq is refused upstream (`resolveProviderBinary`).
- * The Windows `.CMD`/`.EXE` stem rule belongs to the LOCAL lane
- * (`resolveWindowsShell`), not this one.
- */
-function remoteCommand(bin: string, argv: string[], homeTokens: Set<string>): string {
-  // `homeTokens` (the home-relative session dir, and on a resume the
-  // transcript re-anchored under it) are emitted "…"-quoted so the remote
-  // login shell expands their leading `~` — single quotes (posixQuote) would
-  // hand the CLI a literal `~` directory. Each token is the sanitized
-  // remoteLaunchSessionDir spelling ([A-Za-z0-9_./-] after `~/`) plus a
-  // sanitized transcript basename, so double quoting carries no expansion
-  // risk.
-  return [bin, ...argv]
-    .map((t) => (homeTokens.has(t) ? `"${t.replace(/^~/, '$HOME')}"` : posixQuote(t)))
-    .join(' ');
-}
-
-/** Providers that steer their transcripts into a per-launch `--session-dir`. */
-function usesSessionDirArgv(providerId: ProviderId): providerId is 'pi' | 'pi-bolt' | 'omp' {
-  return providerId === 'pi' || providerId === 'pi-bolt' || providerId === 'omp';
-}
-
-/**
- * Resume flags whose value the Pi-compatible CLIs accept as a transcript path
- * OR an id looked up in `--session-dir` (`pi --session <path|id>`,
- * `omp --resume <path|id>`).
- */
-const REMOTE_RESUME_FLAGS = ['--session', '--resume'];
-
-/**
- * Swap a locally-derived `--session-dir` value for the host-side spelling,
- * and re-anchor a path-shaped resume token under it (audit row 97).
- *
- * The provider resolves its resume target to the CONTROLLER's transcript file
- * (pi/omp `resumeTarget`); on the host that path does not exist, and both
- * CLIs read a missing `--session|--resume <path>` as "start this file" — a
- * blank transcript under the pinned id, silently. The transcript itself IS on
- * the host, under the same basename in the host session dir (the mirror
- * resolves it there), so a basename swap is enough. A bare id needs nothing:
- * the CLIs look it up in `--session-dir`, which this function already swapped.
- */
-function remoteSessionDirArgv(argv: string[], hostDir: string): string[] {
-  const out = [...argv];
-  let changed = false;
-  const i = out.indexOf('--session-dir');
-  if (i >= 0 && i + 1 < argv.length) {
-    out[i + 1] = hostDir;
-    changed = true;
-  }
-  for (const flag of REMOTE_RESUME_FLAGS) {
-    const j = out.indexOf(flag);
-    if (j < 0 || j + 1 >= argv.length) continue;
-    const value = out[j + 1];
-    // Split on BOTH separators: the controller path is Windows-style on the
-    // primary deployment (Windows controller → Linux host), where
-    // path.basename on a POSIX build would return the whole string.
-    const base = value.split(/[/\\]/).pop() ?? '';
-    // `base !== value` is the path-shape test: a bare id has no separator.
-    // ponytail: a basename outside [A-Za-z0-9._-] keeps the old (broken) local
-    // spelling rather than escaping — our own transcript names
-    // (`<stamp>_<cliSessionId>.jsonl`) never hit that branch, and the ceiling
-    // is one blank resume, not an injectable command line.
-    if (base && base !== value && /^[A-Za-z0-9._-]+$/.test(base)) {
-      out[j + 1] = `${hostDir}/${base}`;
-      changed = true;
-    }
-  }
-  return changed ? out : argv;
-}
-
-/**
- * Env assignments the remote command must carry. ssh runs the remote command
- * under a fresh login shell — the local child env (pty.spawn's `env`)
- * applies to the ssh client only, so a profile's config-dir pointer (Pi/OMP
- * `PI_CODING_AGENT_DIR`, Claude `CLAUDE_CONFIG_DIR`) must ride inside the
- * command string. Full env forwarding is a SendEnv/AcceptEnv contract
- * (sshd-side allowlist) — out of T1 scope.
- * // ponytail: config-dir vars only; forward the rest when a concrete
- * consumer needs it (then move to ssh SendEnv, not string-prefixing).
- */
-const REMOTE_ENV_KEYS = ['PI_CODING_AGENT_DIR', 'CLAUDE_CONFIG_DIR', 'CLAUDE_IDE_SESSION_ID', 'FINEVIBE_SESSION_ID'];
-/**
- * Session-id env values become FILE PATHS on the host (the merged hooks
- * write `$HOME/.finevibe/run/$<ID>.status` — the id lands in a `mv` target),
- * and the id is renderer-supplied. The poll side gates the same id with
- * UI_SESSION_ID_RE (hook-status.ts); this is the spawn-side gate (audit T2
- * #3): a hostile id is DROPPED — the session launches, hooks just no longer
- * resolve a sidecar path (the host hook's `echo > "$.../<empty>.status"`
- * targets the fixed dir; no attacker-controlled path component).
- */
-const SESSION_ID_ENV_KEYS = new Set(['CLAUDE_IDE_SESSION_ID', 'FINEVIBE_SESSION_ID']);
-const SESSION_ID_VALUE_RE = /^[A-Za-z0-9_-]{1,128}$/;
-function remoteEnvPrefix(env: Record<string, string>): string {
-  return REMOTE_ENV_KEYS.filter(
-    (k) => env[k] !== undefined && (!SESSION_ID_ENV_KEYS.has(k) || SESSION_ID_VALUE_RE.test(env[k])),
-  )
-    .map((k) => `${k}=${posixQuote(env[k])}`)
-    .join(' ');
 }
 
 /**
@@ -812,14 +677,6 @@ export function resolveLaunchSpec(params: {
   envVars: string;
   configDir?: string;
   /**
-   * Registry host id (per-host providers plan §2). Absent/'local' → local
-   * binary resolution; a remote id resolves the binary from the host's
-   * prereq probe and ssh-wraps the launch through the registry record
-   * (user@host, port). The legacy free-text `sshHost` wire was retired
-   * 2026-10-28 (parent §11) — the registry is the only remote spelling.
-   */
-  hostId?: string;
-  /**
    * Row 17: the caller's PRE-RESOLVED login-shell PATH — `spawnPty` awaits
    * `getFullPathAsync()` and passes it in, so the spawn lane runs no
    * synchronous login-shell/registry probe. Absent → the providers probe
@@ -835,9 +692,8 @@ export function resolveLaunchSpec(params: {
 }): LaunchSpec {
   const {
     sessionId, cliSessionId, isResume, extraArgs, providerId, initialPrompt,
-    systemPrompt, envVars, configDir, hostId, pathEnv, binaryPath,
+    systemPrompt, envVars, configDir, pathEnv, binaryPath,
   } = params;
-  const isRemoteHost = hostId !== undefined && hostId !== LOCAL_HOST_ID;
   const provider = getProvider(providerId);
   const issues: string[] = [];
 
@@ -879,10 +735,7 @@ export function resolveLaunchSpec(params: {
   }
 
   const base: LaunchSpec = {
-    executable: binaryPath ?? resolveProviderBinary(providerId, hostId),
-    // `remote` reaches the providers that can hand a quote-bearing prompt to
-    // the CLI as a FILE (see systemPromptArg): on an SSH host a local path is
-    // unreadable, so the value must stay a literal argument there.
+    executable: binaryPath ?? resolveProviderBinary(providerId),
     argv: provider.buildArgs({
       sessionId,
       cliSessionId,
@@ -890,52 +743,12 @@ export function resolveLaunchSpec(params: {
       extraArgs,
       initialPrompt,
       systemPrompt,
-      remote: isRemoteHost,
     }),
     env,
     providerId,
     configDir,
     storageMode: 'default',
   };
-  if (isRemoteHost) {
-    // Registry-host launch (per-host providers plan §2): the binary is the
-    // host's prereq path (base.executable — an absolute path on the host,
-    // used verbatim, never a local basename), and the wrap targets the
-    // record's user@host:port. The record fields are registry-validated.
-    const record = getHost(hostId!)!;
-    // Registry-validated target: isRegistryHostTarget matches the record's
-    // own gate, incl. the bracketed IPv6 spelling the registry stores on
-    // purpose (audit T1 #2).
-    if (!isRegistryHostTarget(record.user, record.host)) {
-      throw new LaunchSpecError(`Host ${JSON.stringify(record.name)} has an invalid user/host — re-save it in Settings → Hosts.`);
-    }
-    const prefix = remoteEnvPrefix(base.env);
-    // Host-side session dir (audit T2 #5): the same derivation the transcript
-    // mirror uses, swapped into the provider argv, plus a cheap mkdir guard
-    // (the CLI's local flow pre-creates the dir; the host's must exist too).
-    let argv = base.argv;
-    let mkdir = '';
-    let homeTokens = new Set<string>();
-    if (usesSessionDirArgv(providerId)) {
-      const hostDir = remoteLaunchSessionDir(providerId, sessionId);
-      argv = remoteSessionDirArgv(base.argv, hostDir);
-      if (argv !== base.argv) {
-        // Every host-derived token (the dir, and a resume path re-anchored
-        // under it) carries the leading `~` that the login shell must expand.
-        homeTokens = new Set(argv.filter((t) => t === hostDir || t.startsWith(`${hostDir}/`)));
-        mkdir = `mkdir -p "${hostDir.replace(/^~/, '$HOME')}" && `;
-      }
-    }
-    const cmd = `${mkdir}${prefix ? `${prefix} ` : ''}${remoteCommand(base.executable, argv, homeTokens)}`;
-    // Row 35: the app's ssh reads FineVibe's own per-host trust store (seeded at
-    // enrollment from the approved pin's key) instead of the user's known_hosts.
-    // No seeded file → no options → the user's store, as before.
-    return {
-      ...base,
-      executable: 'ssh',
-      argv: ['-tt', ...hostTrustSshArgs(record), '-p', String(record.port), '--', `${record.user}@${record.host}`, cmd],
-    };
-  }
   return base;
 }
 
@@ -954,8 +767,7 @@ export async function spawnPty(
   // ever existed for this session, so the exit is not a process exit. Real PTY
   // exits leave it undefined.
   onExit: (exitCode: number, signal?: number, pid?: number, spawnRejectedReason?: string) => void,
-  configDir?: string,
-  hostId?: string
+  configDir?: string
 ): Promise<void> {
   // Register the in-flight spawn BEFORE any side effect: the window
   // between this request and the PTY landing in `ptys` is exactly where a
@@ -988,9 +800,9 @@ export async function spawnPty(
       // answer; concurrent launches share the in-flight PATH promise.
       const [pathEnv, binaryPath] = await Promise.all([
         getFullPathAsync(),
-        resolveProviderBinaryAsync(providerId, hostId),
+        resolveProviderBinaryAsync(providerId),
       ]);
-      spec = resolveLaunchSpec({ sessionId, cliSessionId, isResume, extraArgs, providerId, initialPrompt, systemPrompt, envVars, configDir, hostId, pathEnv, binaryPath });
+      spec = resolveLaunchSpec({ sessionId, cliSessionId, isResume, extraArgs, providerId, initialPrompt, systemPrompt, envVars, configDir, pathEnv, binaryPath });
       // Audit R114: the Windows shell wrap is part of the SPEC, not part of the
       // spawn. quoteArgForCmdExe rejects an argument carrying a literal `"` (cmd
       // has no escape for one) and throws a LaunchSpecError; resolving it HERE
@@ -1012,14 +824,7 @@ export async function spawnPty(
       return;
     }
 
-    // Remote-host sessions poll their status sidecar on the host over the
-    // sftp seam (per-host providers plan §3); local ones keep the STATUS_DIR
-    // watcher. registerSession is implied by registerRemoteStatus.
-    if (hostId !== undefined && hostId !== LOCAL_HOST_ID) {
-      registerRemoteStatus(sessionId, hostId);
-    } else {
-      registerSession(sessionId);
-    }
+    registerSession(sessionId);
 
     const provider = getProvider(providerId);
 
@@ -1230,12 +1035,6 @@ export async function spawnShellPty(
   cwd: string,
   onData: (data: string) => void,
   onExit: (exitCode: number, signal?: number) => void,
-  /** Set = open the shell on a remote host via `ssh -tt -p <port> -- <host>`
-   * (multi-host Phase 1, council R-2): the local cwd is irrelevant (the
-   * remote cwd is `remote.defaultFolder`, falling back to the remote home).
-   * `hostId` is the registry id behind `host` — it selects the per-host trust
-   * store (audit row 35); without it the lane uses the user's known_hosts. */
-  remote?: { hostId?: string; host: string; port: number; defaultFolder?: string },
 ): Promise<void> {
   // Row 17 review (8dddea9a findings 1-2): the PATH await below reopened the
   // kill/replace window this function used to close atomically. Register in
@@ -1269,27 +1068,7 @@ export async function spawnShellPty(
     spawningInFlight.delete(sessionId);
     return;
   }
-  // Remote branch: the PTY runs system ssh; the remote login shell answers
-  // there. `--` stops ssh from parsing the host token as an option (the
-  // registry grammar already gates it), matching the resolveLaunchSpec wrap.
-  const useRemote = remote !== undefined;
-  const executable = useRemote ? 'ssh' : shell;
-  // Row 35: same trust store as the launch lane. The record is the enrolled one
-  // the caller (hosts:openShell) just gate-checked; an unknown id seeds nothing.
-  const remoteRecord = useRemote && remote.hostId ? getHost(remote.hostId) : undefined;
-  const trustArgs = remoteRecord ? hostTrustSshArgs(remoteRecord) : [];
-  const argv = useRemote
-    ? [
-        '-tt',
-        ...trustArgs,
-        '-p',
-        String(remote.port),
-        '--',
-        remote.host,
-        ...(remote.defaultFolder ? [`cd ${posixQuote(remote.defaultFolder)} && exec $SHELL`] : []),
-      ]
-    : [];
-  const ptyProcess = pty.spawn(executable, argv, {
+  const ptyProcess = pty.spawn(shell, [], {
     name: 'xterm-256color',
     cols: 120,
     rows: 15,

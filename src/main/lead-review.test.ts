@@ -252,12 +252,6 @@ describe('resolveLeadReviewTarget gates', () => {
     expect(targetOf(noMode).target).toBeNull();
   });
 
-  it('skips a remote session (v1 reviews local sessions only)', () => {
-    const state = makeState();
-    state.projects[0].sessions[0].hostId = 'host-1';
-    expect(targetOf(state).skip).toBe('remote session');
-  });
-
   it('skips a session with no CLI id (no transcript to digest)', () => {
     const state = makeState();
     state.projects[0].sessions[0].cliSessionId = null;
@@ -480,16 +474,6 @@ describe('review fixes (7c3238b9)', () => {
     requestLeadReview(SESSION_ID, REF);
     await flush();
     expect(mockExecFile).toHaveBeenCalledTimes(1);
-  });
-
-  it('skips a session under a REMOTE project (registry-host cwd is not a local path)', async () => {
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const state = mockLoadState();
-    state.projects[0].hostId = 'host-1';
-    requestLeadReview(SESSION_ID, REF);
-    await flush();
-    expect(mockExecFile).not.toHaveBeenCalled();
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('remote project'));
   });
 
   it('skips an over-cap charter hand-edited into state.json (the cap is not renderer-only)', async () => {

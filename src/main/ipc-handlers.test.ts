@@ -9,7 +9,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ClipboardPastePayload, SettingsValidationResult } from '../shared/types';
 import * as path from 'path';
 import { SPAWN_REJECTED_EXIT_REASON } from '../shared/constants';
-import { launchSessionDir } from './launch-session-dir';
 
 /**
  * Focused on the `pty:create` lifecycle: which provider hook fires for a
@@ -24,7 +23,6 @@ type ExitCallback = (exitCode: number, signal?: number, pid?: number, spawnRejec
 const calls = vi.hoisted(() => [] as string[]);
 const handlers = vi.hoisted(() => new Map<string, (...args: unknown[]) => unknown>());
 const knownPaths = vi.hoisted(() => [] as string[]);
-const remoteRoots = vi.hoisted(() => [] as Array<{ path: string; hostId: string }>);
 const fakeWin = vi.hoisted(() => ({
   isDestroyed: () => false,
   webContents: { send: vi.fn() },
@@ -36,7 +34,6 @@ const mockUnregisterSync = vi.hoisted(() => vi.fn(() => { calls.push('unregister
 const mockGetProvider = vi.hoisted(() => vi.fn());
 const mockGetAvailableAsync = vi.hoisted(() => vi.fn(async () => [] as string[]));
 const mockGetSyncedPath = vi.hoisted(() => vi.fn((): string | null => null));
-const mockIsRemoteSynced = vi.hoisted(() => vi.fn((): boolean => false));
 const mockRegisterSession = vi.hoisted(() => vi.fn());
 
 // Modules the handler-under-test imports but this suite never exercises: a
@@ -132,7 +129,6 @@ vi.mock('./session-transcript-sync', () => ({
   registerTranscriptSync: mockRegisterSync,
   unregisterTranscriptSync: mockUnregisterSync,
   getSyncedTranscriptPath: mockGetSyncedPath,
-  isRemoteSyncedSession: mockIsRemoteSynced,
 }));
 
 vi.mock('./providers/registry', () => ({
@@ -147,7 +143,6 @@ vi.mock('./store', () => ({
   saveState: vi.fn(),
   saveStateSync: vi.fn(),
   getKnownProjectPaths: () => knownPaths,
-  getRemoteProjectRoots: () => remoteRoots,
 }));
 
 vi.mock('./hook-status', () => ({
@@ -203,40 +198,6 @@ vi.mock('./close-state', autoStub);
 vi.mock('./profiles', autoStub);
 vi.mock('./claude-keychain', autoStub);
 vi.mock('../shared/token-estimate', autoStub);
-// Per-host providers T1: the channel tests drive the host record lookup and
-// the shared tool refresh; the SSH stack must never load in this suite.
-vi.mock('./hosts/host-registry', autoStub);
-const sshExec = vi.hoisted(() => vi.fn());
-vi.mock('./hosts/ssh-client', () => ({
-  exec: (...args: unknown[]) => sshExec(...args),
-  sftpRead: vi.fn(),
-  // remote-fs (loaded REAL below for its pure path helpers) imports the whole
-  // sftp surface; Vitest throws on a named import the factory does not define.
-  sftpListDirEntries: vi.fn(),
-  sftpReadRange: vi.fn(),
-  sftpStat: vi.fn(),
-}));
-vi.mock('./hosts/enrollment', autoStub);
-vi.mock('./hosts/remote-provider-config', autoStub);
-vi.mock('./hosts/settings-sync', autoStub);
-// The sftp/exec lanes are stubs (no ssh2 in this suite), but remote-fs' PURE
-// path/containment helper stays real: the tree-rail gate (audit R93), the
-// provider:getConfig containment (R94) and the pty:create host gate (R96) all
-// ARE that compare, and a bare vi.fn() answers `undefined` — i.e. every gate
-// refuses, which would silently make each gate test prove nothing.
-vi.mock('./hosts/remote-fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./hosts/remote-fs')>();
-  return {
-    ...actual,
-    listRemoteDir: vi.fn(),
-    listRemoteDirs: vi.fn(),
-    readRemoteFile: vi.fn(),
-    statRemotePath: vi.fn(),
-    walkRemoteFiles: vi.fn(),
-    ensureRemoteDir: vi.fn(),
-    cloneRemoteRepo: vi.fn(),
-  };
-});
 
 import {
   registerIpcHandlers, uidScopedTempDir,
@@ -258,11 +219,6 @@ import { buildFineVibeIgnoreMatcher } from './finevibeignore';
 import { estimateTokens } from '../shared/token-estimate';
 
 import { getAllProviders, getAvailableProviderIdsAsync } from './providers/registry';
-import { getHost } from './hosts/host-registry';
-import { refreshHostTools, provisionRemoteProfileDir } from './hosts/enrollment';
-import { syncSettingsToHost } from './hosts/settings-sync';
-import { getRemoteProviderConfig } from './hosts/remote-provider-config';
-import { listRemoteDir, readRemoteFile, statRemotePath, walkRemoteFiles } from './hosts/remote-fs';
 function makeProvider(): CliProvider {
   return {
     // hookStatus off keeps the post-spawn settings-warning block out of the way.
@@ -331,7 +287,6 @@ beforeEach(() => {
   _resetHomeOutsideConsentForTesting();
   handlers.clear();
   knownPaths.length = 0;
-  remoteRoots.length = 0;
   provider = makeProvider();
   mockGetProvider.mockReturnValue(provider);
   // pty:create gates a renderer-supplied configDir through the managed
@@ -635,107 +590,8 @@ describe('stats:getCache memoization (PA-24)', () => {
   });
 });
 
-// Phase 3 coherence belt: a remote project's path must never be served by
-// the LOCAL git/fs sinks. The belt compares raw posix strings (no local
-// canonicalization), so it fires exactly where the old shared-fiction gate
-// passed: a controller whose local paths mirror the host's (Linux/macOS).
-// On Windows a remote posix path canonicalizes to a phantom drive path that
-// fails on its own, so the belt is inert there - skip.
-describe.skipIf(process.platform === 'win32')('remote-scope belt (git/fs)', () => {
-  it('git:getStatus refuses a remote project root and its subtrees', () => {
-    remoteRoots.push({ path: '/srv/app', hostId: 'host-1' });
-    // Same-path LOCAL record (the mirror-path lie): the shared-fiction gate
-    // passes, the belt must catch it.
-    knownPaths.push('/srv/app');
-    expect(() => handlers.get('git:getStatus')!({}, '/srv/app')).toThrow(/remote host/);
-    expect(() => handlers.get('git:getStatus')!({}, '/srv/app/sub')).toThrow(/remote host/);
-    // Trailing slash on the record, deep path in the call - both normalize.
-    remoteRoots[0].path = '/srv/app/';
-    expect(() => handlers.get('git:getStatus')!({}, '/srv/app/a/b')).toThrow(/remote host/);
-  });
-
-  it('fs:listFiles refuses a remote-rooted cwd with a greppable warn', async () => {
-    remoteRoots.push({ path: '/srv/app', hostId: 'host-1' });
-    knownPaths.push('/srv/app');
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const files = await handlers.get('fs:listFiles')!({}, '/srv/app', '');
-    expect(files).toEqual([]);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fs:listFiles blocked'));
-    warn.mockRestore();
-  });
-
-  // R2 Phase 4a: naming the host routes to the sftp walk sibling instead of
-  // the belt refusal above.
-  it('fs:listFiles with a remote hostId answers from the sftp walk (Phase 4a)', async () => {
-    vi.mocked(walkRemoteFiles).mockReset().mockResolvedValue(['src/a.ts', 'src/b.ts', 'README.md']);
-    const files = await handlers.get('fs:listFiles')!({}, '/home/u/app', 'src/', 'host-1') as string[];
-    expect(walkRemoteFiles).toHaveBeenCalledWith('host-1', '/home/u/app');
-    expect(files).toEqual(['src/a.ts', 'src/b.ts']);
-  });
-
-  it('local projects are untouched by the belt', async () => {
-    knownPaths.push(path.resolve('/local/proj'));
-    expect(() => handlers.get('git:getStatus')!({}, path.resolve('/local/proj'))).not.toThrow();
-  });
-
-  // Audit R96: pty:create was the one launch sink without this belt — a
-  // no-hostId launch into a mirrored remote path spawned the LOCAL CLI there.
-  it('pty:create refuses a local launch into a mirrored remote project path', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    remoteRoots.push({ path: '/srv/app', hostId: 'host-1' });
-    knownPaths.push('/srv/app'); // the mirror lie: the local gate passes
-    await handlers.get('pty:create')!({}, 'belt-1', '/srv/app', null, false, '', 'pi');
-    expect(mockSpawnPty).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('pty:create blocked'));
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('is a project on remote host'));
-    warn.mockRestore();
-  });
-
-  // Audit R101: fs:topFilesByTokens is fs:listFiles' polling twin and ran the
-  // local gate without the belt — the widget ranked the WRONG machine.
-  it('fs:topFilesByTokens refuses a remote-rooted cwd with a greppable warn', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    remoteRoots.push({ path: '/srv/top', hostId: 'host-1' });
-    knownPaths.push('/srv/top');
-    await expect(handlers.get('fs:topFilesByTokens')!({}, '/srv/top', 10)).resolves.toEqual({ ok: false });
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fs:topFilesByTokens blocked'));
-    warn.mockRestore();
-  });
-});
-
-// Phase 3.5 (git-on.ts): a remote project with a live host record ROUTES to
-// the exec lane instead of the belt refusal; mutations still refuse (the
-// panel is read-only until the remote write-side lands in Phase 4).
-describe('git:* remote routing (Phase 3.5)', () => {
-  it('git:getStatus routes a remote project to the exec lane', async () => {
-    remoteRoots.push({ path: '/srv/rout', hostId: 'host-1' });
-    const record = { id: 'host-1', name: 'h', host: 'h.example' } as never;
-    vi.mocked(getHost).mockReturnValueOnce(record);
-    sshExec.mockResolvedValueOnce('# branch.head main\n# branch.ab +1 -0\n');
-    const gitStatus = await import('./git-status');
-    await handlers.get('git:getStatus')!({}, '/srv/rout');
-    // The exec command is the routing contract; parsing itself is pinned in
-    // git-on.test.ts (here git-status is autoStubbed, so the parsed value is stub noise).
-    expect(sshExec).toHaveBeenCalledWith(
-      record,
-      "git -C '/srv/rout' status --porcelain=v2 --branch --untracked-files=all",
-      { timeoutMs: 5000 },
-    );
-    expect(vi.mocked(gitStatus.getGitStatus)).not.toHaveBeenCalled();
-  });
-
-  // Phase 4b retired the read-only refusal: remote stage now routes to the
-  // exec lane sibling instead of throwing.
-  it('git:stageFile on a remote project routes to the exec lane (Phase 4b)', async () => {
-    remoteRoots.push({ path: '/srv/rout2', hostId: 'host-1' });
-    const record = { id: 'host-1', name: 'h', host: 'h.example' } as never;
-    vi.mocked(getHost).mockReturnValueOnce(record);
-    sshExec.mockResolvedValueOnce('');
-    await expect(handlers.get('git:stageFile')!({}, '/srv/rout2', 'x.ts')).resolves.toBeUndefined();
-    expect(sshExec).toHaveBeenCalledWith(record, "git -C '/srv/rout2' add -- 'x.ts'", { timeoutMs: 5000 });
-  });
-});
-
+// The git root gate is the sink's guard: every git:* channel refuses a
+// cwd the renderer invented, read and mutation alike.
 describe('git:* root gate', () => {
   it('blocks git handlers aimed at a cwd the renderer invented', async () => {
     const gitStatus = await import('./git-status');
@@ -906,38 +762,6 @@ describe('store:save-sync (S1-03)', () => {
 // store.test.ts). These two cases pin the wiring contract both halves depend on:
 // every renderer flush channel hands the UNFILTERED hosts array to the store —
 // so there is no path around the graft, and no channel that quietly loses hosts.
-describe('store:save / store:save-sync pass renderer hosts to the store graft (rows 31/34)', () => {
-  const forgedHost = {
-    id: 'h1', name: 'remote1', user: 'dev', host: '192.0.2.242', port: 22,
-    authKind: 'key', privateKeyPath: '~/.ssh/id_ed25519', managedKey: true,
-    enrollmentStatus: 'enrolled',
-  };
-
-  it('store:save forwards the forged record to saveState untouched', async () => {
-    const store = await import('./store');
-    const payload = { projects: [], preferences: {}, hosts: [forgedHost] } as never;
-
-    handlers.get('store:save')!({}, payload);
-
-    const passed = vi.mocked(store.saveState).mock.calls[0][0] as unknown as { hosts: Array<typeof forgedHost> };
-    expect(passed.hosts[0]).toBe(forgedHost);
-  });
-
-  // The `beforeunload` flush is the other whole-state write; a fix on the async
-  // channel alone would leave the quit path carrying the forged record to disk.
-  it('store:save-sync forwards it to saveStateSync untouched', async () => {
-    const store = await import('./store');
-    const payload = { projects: [], preferences: {}, hosts: [forgedHost] } as never;
-    const event = { returnValue: undefined as unknown };
-
-    handlers.get('store:save-sync')!(event, payload);
-
-    const passed = vi.mocked(store.saveStateSync).mock.calls[0][0] as unknown as { hosts: Array<typeof forgedHost> };
-    expect(passed.hosts[0]).toBe(forgedHost);
-    expect(event.returnValue).toBe(true);
-  });
-});
-
 // SA-P2-4: the store:save payload was unvalidated — gate-root validation
 // covered `projects[].path` only, so `preferences` reached disk verbatim and
 // an injected unknown key re-hydrated into every consumer on the next boot.
@@ -1462,7 +1286,7 @@ describe('pty:create provider hooks', () => {
     // Without onSessionResumed a resumed session never joins the Pi/OMP
     // sessions-tree watcher, so a later /clear is never re-adopted.
     expect(mockRegisterSync).toHaveBeenCalledWith('ui-1', 'pi', 'cli-1', '/proj', '/profiles/work', { sessionDir: expect.stringContaining('pi-sessions') });
-    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1', undefined);
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1');
     expect(calls).toEqual(['resumed']);
     expect(provider.onSessionStarted).not.toHaveBeenCalled();
   });
@@ -1472,7 +1296,7 @@ describe('pty:create provider hooks', () => {
     // Pi-Bolt owns a third launch base — the seed must name pi-bolt-sessions,
     // not the Pi/OMP dirs (launch-session-dir.ts:44-46).
     expect(mockRegisterSync).toHaveBeenCalledWith('ui-1', 'pi-bolt', 'cli-1', '/proj', '/profiles/work', { sessionDir: expect.stringContaining('pi-bolt-sessions') });
-    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1', undefined);
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1');
     expect(calls).toEqual(['resumed']);
   });
 
@@ -1483,70 +1307,15 @@ describe('pty:create provider hooks', () => {
     expect(calls).toEqual([]);
   });
 
-  // Audit row 36: the provider hook is the only place that knows a launch's
-  // transcripts live on the HOST, so the trailing hostId must reach it. A
-  // dropped argument is a silent regression: the provider creates local dirs,
-  // seeds a local transcript and registers the LOCAL watcher, and the tab
-  // stays blank for the session's whole life.
-  it('threads the registry host to onSessionStarted on a REMOTE fresh launch', async () => {
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-    } as never);
-    await handlers.get('pty:create')!(
-      {}, 'rmt-1', '/proj', null, false, '', 'pi', undefined, undefined, '',
-      undefined, 'lab',
-    );
-    expect(provider.onSessionStarted).toHaveBeenCalledWith('rmt-1', '/proj', fakeWin, undefined, 'lab');
-    expect(provider.onSessionResumed).not.toHaveBeenCalled();
-    // Audit row 36: the pinned id makes the HOST-side transcript attributable
-    // from its first append, so the host-plane mirror starts at spawn — with
-    // the host dir spelling the argv carries, never the local userData path.
-    expect(mockRegisterSync).toHaveBeenCalledWith(
-      'rmt-1', 'pi', 'pinned-cli', '/proj', undefined,
-      { sessionDir: '~/.finevibe/sessions/pi/rmt-1', hostId: 'lab' },
-    );
-  });
-
-  it('registers no fresh-session sync when the launch pins no id (OMP)', async () => {
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-    } as never);
-    vi.mocked(provider.getLaunchCliSessionId!).mockReturnValueOnce(null);
-    await handlers.get('pty:create')!(
-      {}, 'rmt-omp', '/proj', null, false, '', 'omp', undefined, undefined, '',
-      undefined, 'lab',
-    );
-    expect(provider.onSessionStarted).toHaveBeenCalled();
-    expect(mockRegisterSync).not.toHaveBeenCalled();
-  });
-
-  it('registers no fresh-session sync for a LOCAL launch (the watcher owns it)', async () => {
+  it('a fresh launch runs no transcript sync and passes no configDir (the watcher owns it)', async () => {
     await create('local-fresh', null);
-    expect(provider.onSessionStarted).toHaveBeenCalledWith('local-fresh', '/proj', fakeWin, undefined, undefined);
+    expect(provider.onSessionStarted).toHaveBeenCalledWith('local-fresh', '/proj', fakeWin, undefined);
     expect(mockRegisterSync).not.toHaveBeenCalled();
   });
 
-  it('threads the registry host to onSessionResumed on a REMOTE resume', async () => {
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-    } as never);
-    await handlers.get('pty:create')!(
-      {}, 'rmt-2', '/proj', 'cli-9', true, '', 'pi', undefined, undefined, '',
-      '/profiles/work', 'lab',
-    );
-    expect(provider.onSessionResumed).toHaveBeenCalledWith('rmt-2', '/proj', fakeWin, '/profiles/work', 'cli-9', 'lab');
-    expect(provider.onSessionStarted).not.toHaveBeenCalled();
-    // The host-plane sync is registered by this handler, not the provider, so
-    // a resume registers exactly once with the HOST dir (isSameSync dedupe).
-    expect(mockRegisterSync).toHaveBeenCalledWith(
-      'rmt-2', 'pi', 'cli-9', '/proj', '/profiles/work',
-      { sessionDir: '~/.finevibe/sessions/pi/rmt-2', hostId: 'lab' },
-    );
-  });
-
-  it('threads no host to a LOCAL resume', async () => {
+  it('passes the launch configDir through to a resume untouched', async () => {
     await create('local-1', 'cli-1', { isResume: true });
-    expect(provider.onSessionResumed).toHaveBeenCalledWith('local-1', '/proj', fakeWin, undefined, 'cli-1', undefined);
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('local-1', '/proj', fakeWin, undefined, 'cli-1');
   });
 });
 
@@ -1774,23 +1543,6 @@ describe('pty:exit crash reason', () => {
     exitCallback()(1);
     expect(provider.readSessionExitReason).toHaveBeenCalledWith('/sessions/dir-a/2026.jsonl');
     expect(fakeWin.webContents.send).toHaveBeenCalledWith('pty:exit', 'ui-1', 1, undefined, 'unhandled_rejection', undefined);
-  });
-
-  it('skips the local exit-reason read for a remote-host session (row 36 ceiling)', async () => {
-    // The transcript lives on the host; reading the mirrored/derived path on
-    // the controller fs probes a path that is not this session's file. The
-    // exit must carry the generic PTY reason instead.
-    provider.readSessionExitReason = vi.fn(() => ({ reason: 'unhandled_rejection', kind: 'fatal' }));
-    mockGetSyncedPath.mockReturnValue('/sessions/dir-a/2026.jsonl');
-    mockIsRemoteSynced.mockReturnValue(true);
-    try {
-      await create('ui-1', 'cli-1', { isResume: true });
-      exitCallback()(1);
-      expect(provider.readSessionExitReason).not.toHaveBeenCalled();
-      expect(fakeWin.webContents.send).toHaveBeenCalledWith('pty:exit', 'ui-1', 1, undefined, 'exited with code 1', undefined);
-    } finally {
-      mockIsRemoteSynced.mockReturnValue(false);
-    }
   });
 
   it('sends the spawn-rejected sentinel verbatim when no PTY ever existed', async () => {
@@ -2024,7 +1776,10 @@ describe('clipboard:readForPaste file lists', () => {
     expect((await readPaste()).files).toEqual(['/tmp/a & b.txt', '/tmp/café.md']);
   });
 
-  it('reads a single-file mac copy from public.file-url, the flavor modern senders publish', async () => {
+  // POSIX-path semantics end to end: the mock writes a `/tmp/...` file:// URL and
+  // NTFS rewrites it to a drive-qualified path, so on Windows this asserts the
+  // Windows answer. The mac runtime route stays UNVERIFIED-RUNTIME either way.
+  it.runIf(process.platform !== 'win32')('reads a single-file mac copy from public.file-url, the flavor modern senders publish', async () => {
     // Logic proof (no mac pasteboard in CI): a sender carrying ONLY
     // `public.file-url` used to match no branch, so the paste fell through to
     // the file NAME the sender echoed as clipboard text. The branch decodes the
@@ -3529,7 +3284,10 @@ describe('P2-110: the five channels the coverage map overclaimed', () => {
   // user's screenshot write then failed EACCES — and a directory a foreign user
   // owns is the write-squat target for what gets written into it. The paste
   // dir's uid-suffix rule (uidScopedTempDir) now covers both.
-  it('browser:saveScreenshot writes into the uid-suffixed dir on POSIX (audit R95)', async () => {
+  // The uid suffix and the 0700 mode are POSIX semantics: NTFS neither supports
+  // `process.getuid` nor reports those permission bits, so a Windows run would
+  // assert that a directory created without a mode is world-readable.
+  it.runIf(process.platform !== 'win32')('browser:saveScreenshot writes into the uid-suffixed dir on POSIX (audit R95)', async () => {
     platformState.os = 'linux';
     try {
       const uid = process.getuid!();
@@ -3562,309 +3320,5 @@ describe('P2-110: the five channels the coverage map overclaimed', () => {
     } finally {
       fs.rmSync(saved, { force: true });
     }
-  });
-});
-
-// Per-host providers T1 (plan §2, §9): the provider channels accept a hostId
-// and answer remote queries from the registry record — never by probing,
-// never by falling back to the local machine.
-describe('per-host provider channels (per-host providers T1)', () => {
-  const freshProbeAt = new Date().toISOString();
-  const lab = {
-    id: 'lab', name: 'Lab', user: 'dev', host: '192.168.1.50', port: 22, // pii-allow: synthetic LAN fixture
-    prerequisites: { pi: { ok: true, path: '/home/dev/.local/bin/pi' } },
-    lastProbeAt: freshProbeAt,
-  };
-
-  it('provider:checkBinary answers a registry host from its record, without probing', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    provider.validatePrerequisitesAsync = vi.fn(async () => true);
-    provider.validatePrerequisites = vi.fn(() => { throw new Error('sync probe on a remote answer'); });
-    await expect(handlers.get('provider:checkBinary')!({}, 'pi', 'lab')).resolves.toBe(true);
-    await expect(handlers.get('provider:checkBinary')!({}, 'codex', 'lab')).resolves.toBe(false);
-    expect(provider.validatePrerequisitesAsync).not.toHaveBeenCalled();
-    // Fresh record: no background refresh either.
-    expect(refreshHostTools).not.toHaveBeenCalled();
-  });
-
-  it('provider:checkBinary on a stale record answers AND fires the shared background refresh', async () => {
-    const stale = { ...lab, lastProbeAt: '2020-01-01T00:00:00.000Z' };
-    vi.mocked(getHost).mockReturnValue(stale as never);
-    vi.mocked(refreshHostTools).mockResolvedValue({} as never);
-    await expect(handlers.get('provider:checkBinary')!({}, 'pi', 'lab')).resolves.toBe(true);
-    expect(refreshHostTools).toHaveBeenCalledWith(stale);
-  });
-
-  it('provider:checkBinary answers false for an unknown host', async () => {
-    vi.mocked(getHost).mockReturnValue(null as never);
-    await expect(handlers.get('provider:checkBinary')!({}, 'pi', 'ghost')).resolves.toBe(false);
-  });
-
-  it('hosts:syncSettings gates the payload and delegates (ids only cross the bridge)', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    vi.mocked(syncSettingsToHost).mockResolvedValue({ ok: true, steps: [] });
-    await expect(handlers.get('hosts:syncSettings')!({}, 'lab', ['pi', 42, 'omp'], true)).resolves.toEqual({ ok: true, steps: [] });
-    expect(syncSettingsToHost).toHaveBeenCalledWith(lab, ['pi', 'omp'], { confirmOverwrite: true });
-    vi.mocked(getHost).mockReturnValue(null as never);
-    await expect(handlers.get('hosts:syncSettings')!({}, 'ghost', ['pi'])).resolves.toMatchObject({ ok: false });
-    await expect(handlers.get('hosts:syncSettings')!({}, 'lab', 'pi')).resolves.toMatchObject({ ok: false });
-    expect(syncSettingsToHost).toHaveBeenCalledTimes(1); // gate rejects, engine untouched
-  });
-
-  it('provider:getConfig answers a registry host through the seam (T2), host-gated', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    // Audit T2 #4: the containment roots are the project paths RECORDED FOR
-    // THIS HOST — never the local-disk gate roots.
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/home/dev/dev', hostId: 'lab' }],
-      preferences: {},
-    } as never);
-    const config = { mcpServers: [{ name: 'x', url: 'u', status: 'configured', scope: 'user', filePath: 'f' }], agents: [], skills: [], commands: [] };
-    vi.mocked(getRemoteProviderConfig).mockResolvedValue(config as never);
-    // posix containment against the host's project paths; '/home/dev/dev/x' is under it.
-    await expect(handlers.get('provider:getConfig')!({}, 'pi', '/home/dev/dev/x', undefined, 'lab')).resolves.toBe(config);
-    expect(getRemoteProviderConfig).toHaveBeenCalledWith('pi', 'lab', '/home/dev/dev/x', undefined);
-  });
-
-  it('provider:getConfig refuses a remote host that is not registered', async () => {
-    vi.mocked(getHost).mockReturnValue(null as never);
-    await expect(handlers.get('provider:getConfig')!({}, 'pi', '/proj', undefined, 'ghost'))
-      .rejects.toThrow(/Unknown host/);
-  });
-
-  it('provider:getConfig refuses a remote projectPath known only to the LOCAL disk (audit T2 #4)', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    knownPaths.push('/home/dev/dev'); // the local gate root — the exact escape the audit named
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/home/dev/dev', hostId: 'local' }],
-      preferences: {},
-    } as never);
-    // The same path string on the queried host must NOT pass: it is recorded
-    // for 'local', so reading it on 'lab' is refused (the host has no
-    // matching gate roots — the loud no-scope refusal).
-    await expect(handlers.get('provider:getConfig')!({}, 'claude', '/home/dev/dev', undefined, 'lab'))
-      .rejects.toThrow(/No projects are registered for host|not within a known project of host/);
-    // A host with no recorded projects of its own gets NO project scope.
-    vi.mocked(loadState).mockReset().mockReturnValue({ projects: [], preferences: {} } as never);
-    await expect(handlers.get('provider:getConfig')!({}, 'claude', '/home/dev/dev', undefined, 'lab'))
-      .rejects.toThrow(/No projects are registered for host/);
-  });
-
-  it('provider:getConfig gates remote configDir on that host\'s profiles (SEC-03 host scope)', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-      profiles: [{ id: 'p1', hostId: 'local', configDir: '/home/dev/.finevibe/profiles/p1', managed: true }],
-    } as never);
-    // A profile of the LOCAL host (or any host other than the queried one)
-    // must not unlock a remote read.
-    await expect(handlers.get('provider:getConfig')!({}, 'pi', '/proj', '/home/dev/.finevibe/profiles/p1', 'lab'))
-      .rejects.toThrow(/managed profile config dir/);
-    // The same configDir recorded FOR THIS HOST passes.
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-      profiles: [{ id: 'p1', hostId: 'lab', configDir: '/home/dev/.finevibe/profiles/p1', managed: true }],
-    } as never);
-    vi.mocked(getRemoteProviderConfig).mockResolvedValue({ mcpServers: [], agents: [], skills: [], commands: [] } as never);
-    await expect(handlers.get('provider:getConfig')!({}, 'pi', '/proj', '/home/dev/.finevibe/profiles/p1', 'lab')).resolves.toBeDefined();
-    expect(getRemoteProviderConfig).toHaveBeenLastCalledWith('pi', 'lab', '/proj', '/home/dev/.finevibe/profiles/p1');
-  });
-
-  it('provider:getConfig refuses a remote projectPath outside the host\'s projects', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }],
-      preferences: {},
-    } as never);
-    await expect(handlers.get('provider:getConfig')!({}, 'pi', '/etc', undefined, 'lab'))
-      .rejects.toThrow(/not within a known project of host/);
-    // Sibling-prefix escape ('/project' is not under '/proj') stays refused.
-    await expect(handlers.get('provider:getConfig')!({}, 'pi', '/project', undefined, 'lab'))
-      .rejects.toThrow(/not within a known project of host/);
-  });
-
-  it('profiles:provision routes remote managed provisioning over the exec lane helper', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    vi.mocked(provisionRemoteProfileDir).mockResolvedValue('/home/dev/.finevibe/profiles/p1');
-    const out = await handlers.get('profiles:provision')!({}, 'p1', undefined, 'pi', 'lab') as { configDir: string; managed: boolean };
-    expect(out).toEqual({ configDir: '/home/dev/.finevibe/profiles/p1', managed: true });
-    expect(provisionRemoteProfileDir).toHaveBeenCalledWith(lab, 'p1');
-    // Custom paths stay local-only: the renderer must never steer a remote mkdir.
-    await expect(handlers.get('profiles:provision')!({}, 'p1', '/custom', 'pi', 'lab')).rejects.toThrow(/local-only/);
-  });
-
-  // Audit R94: the remote containment was a raw startsWith. joinPosix +
-  // normalizeProviderPath collapse `..` lexically AFTER the compare, so a path
-  // that merely STARTS WITH a project root escaped it — the fixed config
-  // filenames (.mcp.json, tokens in) were read out of an arbitrary host dir.
-  it('provider:getConfig refuses a ..-traversal remote projectPath that prefix-matches a root', async () => {
-    vi.mocked(getHost).mockReturnValue(lab as never);
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-    } as never);
-    vi.mocked(getRemoteProviderConfig).mockClear();
-    await expect(handlers.get('provider:getConfig')!({}, 'pi', '/proj/evil/../../secret', undefined, 'lab'))
-      .rejects.toThrow(/not within a known project of host/);
-    expect(getRemoteProviderConfig).not.toHaveBeenCalled();
-  });
-
-  // Audit R96: the launch gate ran isWithinKnownProject(path.resolve(cwd)) for
-  // EVERY launch. Its roots are realpaths of existing LOCAL directories, so a
-  // remote cwd — absent on the controller, and re-anchored to a phantom
-  // `C:\srv\app` by path.resolve on a Windows controller — refused every
-  // remote provider launch. Logic proof (no Windows runtime here): the host
-  // launch passes with an EMPTY local root set.
-  it('pty:create gates a hostId launch on the HOST roots, not the local disk (win controller)', async () => {
-    platformState.os = 'win32';
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/srv/app', hostId: 'lab' }], preferences: {},
-    } as never);
-    // knownPaths stays EMPTY on purpose: deriveGateRoots keeps only existing
-    // local dirs, so a host project is never in the local gate's root set.
-    await handlers.get('pty:create')!(
-      {}, 'win-1', '/srv/app', null, false, '', 'pi', undefined, undefined, '',
-      undefined, 'lab',
-    );
-    expect(mockSpawnPty).toHaveBeenCalled();
-    expect(mockSpawnPty.mock.calls[0][1]).toBe('/srv/app');
-  });
-
-  it('pty:create still refuses a hostId launch outside that host\'s projects', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/srv/app', hostId: 'lab' }], preferences: {},
-    } as never);
-    await handlers.get('pty:create')!(
-      {}, 'win-2', '/srv/other', null, false, '', 'pi', undefined, undefined, '',
-      undefined, 'lab',
-    );
-    expect(mockSpawnPty).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('is not a known project of host'));
-    warn.mockRestore();
-  });
-
-  it('pty:create threads the trailing hostId down to spawnPty', async () => {
-    knownPaths.push('/proj');
-    // Audit R96: a host launch is gated against the host's RECORDED projects,
-    // not the controller's disk.
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-    } as never);
-    await handlers.get('pty:create')!(
-      {}, 'host-1', '/proj', null, false, '', 'pi', undefined, undefined, '',
-      undefined, 'lab',
-    );
-    expect(mockSpawnPty).toHaveBeenCalled();
-    expect(mockSpawnPty.mock.calls[0][12]).toBe('lab');
-  });
-
-  it('pty:create registers a REMOTE transcript sync with the HOST session dir (audit T2 #5)', async () => {
-    knownPaths.push('/proj');
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/proj', hostId: 'lab' }], preferences: {},
-    } as never);
-    await handlers.get('pty:create')!(
-      {}, 'host-2', '/proj', 'cli-9', true, '', 'pi', undefined, undefined, '',
-      undefined, 'lab',
-    );
-    // The mirror resolves against the same host-side spelling the spawn argv
-    // carries — never the local userData path, which cannot exist on the host.
-    expect(mockRegisterSync).toHaveBeenCalledWith(
-      'host-2', 'pi', 'cli-9', '/proj', undefined,
-      { sessionDir: '~/.finevibe/sessions/pi/host-2', hostId: 'lab' },
-    );
-    // A LOCAL launch keeps the local launch-dir grammar untouched.
-    mockRegisterSync.mockClear();
-    await handlers.get('pty:create')!(
-      {}, 'host-3', '/proj', 'cli-9', true, '', 'pi', undefined, undefined, '',
-      undefined, undefined, undefined,
-    );
-    const localOpts = mockRegisterSync.mock.calls[0][5] as { sessionDir?: string; hostId?: string };
-    expect(localOpts.hostId).toBeUndefined();
-    // Audit R110: the local registration must name the SAME dir the provider
-    // hands its sessions watcher (launchSessionDir), not merely "not the host
-    // spelling". session-transcript-sync's isSameSync compares sessionDir
-    // verbatim: any delta (a missing value, a different derivation) makes the
-    // watcher's seed re-registration look like a new conversation, and the
-    // already-resolved incumbent is torn down for the seed.
-    expect(localOpts.sessionDir).toBe(launchSessionDir('pi', 'host-3'));
-  });
-});
-
-describe('remote fs rails (per-host providers, parent plan §11)', () => {
-  const REMOTE = '/home/dev/dev/app';
-
-  // The stat rails are TREE rails (audit R93): they contain on the project
-  // roots recorded for the host, so every lane here names a path under one.
-  beforeEach(() => {
-    vi.mocked(loadState).mockReset().mockReturnValue({
-      projects: [{ id: 'p', path: '/home/dev/dev', hostId: 'h1' }], preferences: {},
-    } as never);
-  });
-
-  it('routes a registry hostId to the sftp lanes and keeps their shapes', async () => {
-    vi.mocked(listRemoteDir).mockResolvedValueOnce({
-      ok: true,
-      entries: [{ name: 'a.ts', path: `${REMOTE}/a.ts`, isDirectory: false }],
-    });
-    await expect(handlers.get('fs:listDir')!({}, REMOTE, 'h1')).resolves.toEqual([
-      { name: 'a.ts', path: `${REMOTE}/a.ts`, isDirectory: false },
-    ]);
-    expect(listRemoteDir).toHaveBeenCalledWith('h1', REMOTE);
-
-    vi.mocked(readRemoteFile).mockResolvedValueOnce({ ok: true, content: 'x' });
-    await expect(handlers.get('fs:readFile')!({}, `${REMOTE}/a.ts`, 'h1')).resolves.toEqual({ ok: true, content: 'x' });
-
-    vi.mocked(statRemotePath).mockResolvedValue({ ok: true, isDirectory: true, size: 0, mtimeMs: 5 });
-    await expect(handlers.get('fs:isDirectory')!({}, REMOTE, 'h1')).resolves.toBe(true);
-    await expect(handlers.get('fs:exists')!({}, REMOTE, 'h1')).resolves.toBe(true);
-    await expect(handlers.get('fs:stat')!({}, REMOTE, 'h1')).resolves.toEqual({ ok: true, size: 0, mtimeMs: 5 });
-    vi.mocked(statRemotePath).mockResolvedValue({ ok: false });
-    await expect(handlers.get('fs:exists')!({}, REMOTE, 'h1')).resolves.toBe(false);
-    await expect(handlers.get('fs:stat')!({}, REMOTE, 'h1')).resolves.toEqual({ ok: false });
-  });
-
-  // Audit R93: the three stat rails fed the renderer path straight to
-  // statRemotePath, which carries only the DIR-BROWSER gate (host + path
-  // safety, no project containment) — the always-on tree could probe any path
-  // on the host while the contract claimed containment, and fs:listDir /
-  // fs:readFile already refused the same path.
-  it('the stat rails refuse a remote path outside the host\'s projects, before any sftp touch', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.mocked(statRemotePath).mockClear().mockResolvedValue({ ok: true, isDirectory: true, size: 0, mtimeMs: 5 });
-    const OUTSIDE = '/home/dev/other/app';
-    await expect(handlers.get('fs:exists')!({}, OUTSIDE, 'h1')).resolves.toBe(false);
-    await expect(handlers.get('fs:stat')!({}, OUTSIDE, 'h1')).resolves.toEqual({ ok: false });
-    await expect(handlers.get('fs:isDirectory')!({}, OUTSIDE, 'h1')).resolves.toBe(false);
-    expect(statRemotePath).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fs:exists remote blocked'));
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fs:stat remote blocked'));
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fs:isDirectory remote blocked'));
-    // A path under the host's project still reaches the lane.
-    await expect(handlers.get('fs:exists')!({}, REMOTE, 'h1')).resolves.toBe(true);
-    expect(statRemotePath).toHaveBeenCalledWith('h1', REMOTE);
-    warn.mockRestore();
-  });
-
-  it('rail failures answer the local failure shapes, never a rejection', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.mocked(listRemoteDir).mockRejectedValueOnce(new Error('host down'));
-    await expect(handlers.get('fs:listDir')!({}, REMOTE, 'h1')).resolves.toEqual([]);
-    // Every swallowed rail failure must be greppable in <logs>/finevibe.log.
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fs:listDir remote failed'));
-    vi.mocked(readRemoteFile).mockResolvedValueOnce({ ok: false, reason: 'binary' });
-    await expect(handlers.get('fs:readFile')!({}, REMOTE, 'h1')).resolves.toEqual({ ok: false, reason: 'binary' });
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fs:readFile remote blocked'));
-    warn.mockRestore();
-  });
-
-  it('local and absent hostId never touch the remote lanes', async () => {
-    vi.mocked(listRemoteDir).mockClear();
-    vi.mocked(statRemotePath).mockClear();
-    await handlers.get('fs:listDir')!({}, OUTSIDE_HOME, 'local');
-    await handlers.get('fs:listDir')!({}, OUTSIDE_HOME);
-    await handlers.get('fs:exists')!({}, OUTSIDE_HOME, 'local');
-    expect(listRemoteDir).not.toHaveBeenCalled();
-    expect(statRemotePath).not.toHaveBeenCalled();
   });
 });

@@ -90,11 +90,6 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       }
       sidebarCheckboxes = checkboxes;
 
-      const boardHeading = document.createElement('div');
-      boardHeading.className = 'preferences-subheading';
-      boardHeading.textContent = t('appearance.board');
-      container.appendChild(boardHeading);
-
       container.appendChild(subheading(t('appearance.board')));
 
       const boardMetrics = toggleRow('pref-board-card-metrics', t('appearance.showMetricsOnCards'), appState.preferences.boardCardMetrics ?? true);
@@ -117,8 +112,8 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
           activeSessions: sidebarCheckboxes.activeSessions.checked,
         };
       }
-      if (bidiTextCheckbox && bidiTextCheckbox.checked !== (appState.preferences.bidiTextEnabled ?? false)) {
-        appState.setPreference('bidiTextEnabled', bidiTextCheckbox.checked);
+      if (bidiTextCheckbox) {
+        patch.bidiTextEnabled = bidiTextCheckbox.checked;
       }
       if (usageLimitsCheckbox && usageLimitsCheckbox.checked !== (appState.preferences.showUsageLimits ?? true)) {
         appState.setPreference('showUsageLimits', usageLimitsCheckbox.checked);

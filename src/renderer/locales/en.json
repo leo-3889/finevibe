@@ -109,21 +109,7 @@
       "kanbanTasksNounPlural": "tasks"
     },
     "activeSessions": {
-      "title": "Active Sessions",
-      "hostSeparator": "on {host}"
-    },
-    "hostTabs": {
-      "local": "Local",
-      "add": "Add host",
-      "scrollLeft": "Scroll hosts left",
-      "scrollRight": "Scroll hosts right",
-      "offline": "{name} is unreachable",
-      "reconnect": "Reconnect",
-      "menu": {
-        "settings": "Settings → Hosts",
-        "reenroll": "Re-enroll",
-        "remove": "Remove"
-      }
+      "title": "Active Sessions"
     },
     "discussions": {
       "tooltip": "FineVibe Discussions",
@@ -229,12 +215,7 @@
       "closeInspector": "Close Inspector",
       "inspect": "Inspect",
       "renameGroup": "Rename Group",
-      "ungroup": "Ungroup",
-      "sshHostSet": "Set SSH host…",
-      "sshHostChange": "Change SSH host…",
-      "sshHostClear": "Clear SSH host",
-      "sshHostPick": "Launch host",
-      "sshHostLocal": "Local"
+      "ungroup": "Ungroup"
     },
     "board": {
       "deleteTag": "Delete Tag"
@@ -638,7 +619,6 @@
     "addNameLabel": "Name",
     "addNamePlaceholder": "e.g. Work",
     "addProviderLabel": "Provider",
-    "hostLabel": "Host",
     "addPathLabel": "Custom config path (optional)",
     "addPathPlaceholder": "Leave blank for a managed directory",
     "nameRequired": "Name is required",
@@ -776,105 +756,12 @@
     "browser": "Browser",
     "shortcuts": "Shortcuts",
     "profiles": "Profiles",
-    "hosts": "Hosts",
     "setup": "Setup",
     "help": "Help",
     "about": "About",
     "general": "General",
     "appearance": "Appearance",
     "storage": "Storage"
-  },
-  "hosts": {
-    "heading": "Remote hosts",
-    "description": "Enroll SSH hosts to run shells (and, later, coding agents) on remote machines.",
-    "add": "Add host",
-    "addTitle": "Add host",
-    "editTitle": "Edit host",
-    "edit": "Save",
-    "remove": "Remove",
-    "test": "Test",
-    "enroll": "Enroll",
-    "reenroll": "Re-enroll",
-    "openShell": "Open shell",
-    "forgetPassword": "Forget password",
-    "forgetPasswordPrompt": "Key-based login works now. Forget the stored password?",
-    "fingerprintTitle": "Confirm host key",
-    "fingerprintPrompt": "First connection to this host. Verify the fingerprint before trusting it:\n{fingerprint}",
-    "fingerprintPromptChanged": "WARNING: this host presented a DIFFERENT key than the one pinned. This can mean a rebuilt machine - or a man-in-the-middle. Confirm the fingerprint out of band, on the server itself:\n  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\nOnly approve if it matches:\n{fingerprint}",
-    "approveKey": "Trust & continue",
-    "lastProbe": "Last check: {at}",
-    "lastSync": "Settings synced: {at}",
-    "sync": "Sync settings",
-    "driftTitle": "Remote settings changed",
-    "driftPrompt": "These files on the host no longer match the last sync:\n{files}\nOverwrite them with the local settings?",
-    "overwrite": "Overwrite",
-    "syncProvider": {
-      "pi": "Sync Pi settings",
-      "pi-bolt": "Sync Pi-Bolt extensions",
-      "omp": "Sync Oh my Pi settings"
-    },
-    "prereqs": "Remote tools",
-    "empty": "No hosts yet. Add one to get started.",
-    "hostKeyChanged": "WARNING: the host key changed — possible man-in-the-middle. Refusing to connect.",
-    "shellNeedsProject": "Open a project first — remote shell tabs live in the project terminal panel.",
-    "confirmRemove": "Remove host “{name}”?",
-    "confirmRemoveEnrolled": "Remove host “{name}”? This revokes FineVibe's access key on the remote machine.",
-    "r1Banner": "Secure storage is unavailable, so passwords can't be saved. Use key-based authentication.",
-    "status": {
-      "draft": "Draft",
-      "probing": "Connecting…",
-      "auth-ok": "Auth OK — not enrolled",
-      "enrolled": "Enrolled",
-      "partial": "Partial",
-      "failed": "Failed"
-    },
-    "hostUnreachable": "Unreachable",
-    "step": {
-      "connect": "Connect",
-      "env": "Environment",
-      "key-deploy": "Deploy key",
-      "prereqs": "Prerequisites",
-      "dirs": "Directories",
-      "shell": "Shell",
-      "action": "Action",
-      "host-key": "Host key",
-      "forget-password": "Forget password",
-      "record": "Save record",
-      "sync": "Sync settings",
-      "npm": "npm install (host)"
-    },
-    "field": {
-      "name": "Name",
-      "user": "User",
-      "host": "Host",
-      "port": "Port",
-      "authKind": "Authentication",
-      "authKey": "SSH key",
-      "authPassword": "Password",
-      "keyPath": "Private key path",
-      "keyPathPlaceholder": "Leave empty to generate a FineVibe key",
-      "browse": "Browse",
-      "secret": "Secret",
-      "secretPlaceholder": "Key passphrase or password (stored in the system keychain)",
-      "color": "Color"
-    },
-    "color": {
-      "auto": "Auto",
-      "blue": "Blue",
-      "orange": "Orange",
-      "green": "Green",
-      "purple": "Purple",
-      "amber": "Amber",
-      "red": "Red",
-      "teal": "Teal",
-      "pink": "Pink"
-    },
-    "err": {
-      "name": "Name is required",
-      "user": "User is required",
-      "host": "Host is required",
-      "port": "Port must be 1-65535"
-    }
   },
   "storage": {
     "usageHeading": "Disk usage (app data)",

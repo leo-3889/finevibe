@@ -44,19 +44,6 @@ vi.hoisted(() => {
   return {};
 });
 
-// Per-host providers T1: remote launches resolve the binary from the host
-// registry record — stub the registry, never the SSH stack.
-const mockGetHost = vi.hoisted(() => vi.fn(() => null as unknown));
-vi.mock('./hosts/host-registry', () => ({ getHost: mockGetHost }));
-
-// Row 35: the trust argv is built from the record + whether the key has a stored
-// passphrase. Stub the secret store; the option's own semantics are pinned in
-// hosts/host-trust.test.ts.
-const mockGetHostSecret = vi.hoisted(() => vi.fn((_key: string): string | null => null));
-// Existence delegates to the decrypt mock: stored-and-readable ⊃ stored here;
-// the dedicated unreadable-keychain case lives in host-trust.test.ts.
-vi.mock('./hosts/secrets', () => ({ getHostSecret: mockGetHostSecret, hasStoredHostSecret: (key: string) => mockGetHostSecret(key) !== null }));
-
 vi.mock('node-pty', () => ({
   default: { spawn: mockSpawn },
   spawn: mockSpawn,
@@ -120,7 +107,7 @@ vi.mock('./settings-guard', () => ({
 }));
 
 import * as fs from 'fs';
-import { spawnPty, spawnShellPty, writePty, resizePty, killPty, getPtyCwd, getRegistryPath, getFullPath, resetPathCache, resolveWindowsShell, withUtf8Locale, resolveLaunchSpec, resolveProviderBinary, LaunchSpecError } from './pty-manager';
+import { spawnPty, writePty, resizePty, killPty, getPtyCwd, getRegistryPath, getFullPath, resetPathCache, resolveWindowsShell, withUtf8Locale, resolveLaunchSpec, LaunchSpecError } from './pty-manager';
 import { SPAWN_REJECTED_EXIT_REASON } from '../shared/constants';
 import { getProvider, initProviders } from './providers/registry';
 
@@ -185,7 +172,9 @@ describe('spawnPty', () => {
   // Row 17: the PATH snapshot the child env carries is the same login-shell
   // PATH the sync lane computed (shared cache, same composition) — it is now
   // awaited BEFORE the spec is built, so the 0.2-1.5 s probe never blocks main.
-  it('hands the awaited PATH snapshot to the provider env builder', async () => {
+  // POSIX login-shell lane only: on Windows the snapshot comes from the registry
+  // payload instead, and that lane has its own suite below ("Row 73").
+  it.runIf(process.platform !== 'win32')('hands the awaited PATH snapshot to the provider env builder', async () => {
     resetPathCache();
     vi.stubEnv('PATH', '/usr/bin');
     mockExecFile.mockImplementation(((
@@ -204,7 +193,7 @@ describe('spawnPty', () => {
   // Row 17 + P2-26: the binary memo is keyed on the login-shell PATH. Keyed on
   // the raw process PATH, an nvm/PF user's launch resolved against a PATH the
   // CLI is not actually started with.
-  it('keys the binary memo on the resolved login PATH, not process.env.PATH', async () => {
+  it.runIf(process.platform !== 'win32')('keys the binary memo on the resolved login PATH, not process.env.PATH', async () => {
     resetPathCache();
     vi.stubEnv('PATH', '/raw/path');
     mockExecFile.mockImplementation(((
@@ -555,119 +544,6 @@ describe('resolveLaunchSpec (T2)', () => {
     expect(spec.storageMode).toBe('default');
   });
 
-  // The legacy free-text `sshHost` wrap was retired 2026-10-28 (parent §11):
-  // the registry hostId is the only remote spelling, so the two old
-  // sshHost-wrap tests are gone with the field.
-
-  // --- per-host providers T1: registry-host launches (plan §9 golden) ------
-
-  const labRecord = {
-    id: 'lab', name: 'Lab', user: 'dev', host: '192.168.1.50', port: 2222, // pii-allow: synthetic LAN fixture
-    prerequisites: { omp: { ok: true, path: '/home/dev/.local/bin/omp' } },
-  };
-
-  it('resolves the binary from the host prereq probe, never from local resolution', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    expect(resolveProviderBinary('omp', 'lab')).toBe('/home/dev/.local/bin/omp');
-    // 'local'/absent keep the existing local resolution (the mocked probe
-    // chain lands on the bare fallback name).
-    expect(resolveProviderBinary('omp')).toBe('omp');
-    expect(resolveProviderBinary('omp', 'local')).toBe('omp');
-  });
-
-  it('throws an actionable LaunchSpecError when the host lacks the tool', async () => {
-    mockGetHost.mockReturnValue({ ...labRecord, prerequisites: {} });
-    expect(() => resolveProviderBinary('omp', 'lab')).toThrow(LaunchSpecError);
-    expect(() => resolveProviderBinary('omp', 'lab')).toThrow(/no omp binary/);
-    mockGetHost.mockReturnValue(null);
-    expect(() => resolveProviderBinary('omp', 'ghost')).toThrow(/Unknown host/);
-  });
-
-  it('golden: ssh-wraps a registry launch with -p, user@host, the remote bin path and the config-dir env prefix', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    const spec = resolveLaunchSpec({ ...base, hostId: 'lab', configDir: '/home/dev/.finevibe/profiles/p1' });
-    expect(spec.executable).toBe('ssh');
-    expect(spec.argv.slice(0, 5)).toEqual(['-tt', '-p', '2222', '--', 'dev@192.168.1.50']); // pii-allow: synthetic LAN fixture
-    const cmd = spec.argv[5] as string;
-    // The remote binary is the prereq's ABSOLUTE path (used verbatim, not a
-    // basename); the profile's config dir AND the session id ride in the
-    // command string because ssh does not forward the local child env
-    // (FINEVIBE_SESSION_ID is what the enrollment-merged on-host hooks read).
-    // Audit T2 #5: the omp `--session-dir` is swapped for the HOST-side
-    // derivation ($HOME-expanded, double-quoted so the login shell expands
-    // it), pre-created by a mkdir guard — never the local userData path.
-    expect(cmd).toMatch(
-      /^mkdir -p "\$HOME\/\.finevibe\/sessions\/omp\/s1" && PI_CODING_AGENT_DIR='\/home\/dev\/\.finevibe\/profiles\/p1' FINEVIBE_SESSION_ID='s1' '\/home\/dev\/\.local\/bin\/omp' '--session-dir' "\$HOME\/\.finevibe\/sessions\/omp\/s1"$/,
-    );
-    // The legacy local env is NOT how the remote sees the profile.
-    expect(spec.env.PI_CODING_AGENT_DIR).toBe('/home/dev/.finevibe/profiles/p1');
-  });
-
-  // Audit row 97: a resume carries the provider's resolved transcript PATH, and
-  // swapping only --session-dir left that controller path in the command. The
-  // host has no such file, and Pi/OMP read a missing `--session|--resume <path>`
-  // as "start this file" — a blank transcript under the pinned id, silently.
-  it('re-anchors a path-shaped resume target under the host session dir (audit row 97)', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    const buildArgs = vi.spyOn(getProvider('omp'), 'buildArgs').mockReturnValue([
-      '--session-dir', '/home/dev/.config/finevibe/omp-sessions/s1',
-      '--resume', '/home/dev/.config/finevibe/omp-sessions/s1/2026-01-01T10-00-00_cli-1.jsonl',
-    ]);
-    try {
-      const spec = resolveLaunchSpec({ ...base, cliSessionId: 'cli-1', isResume: true, hostId: 'lab' });
-      const cmd = spec.argv[5] as string;
-      // Same spelling the transcript mirror resolves on the host, and
-      // $HOME-expanded like the session dir — single quotes would hand the CLI
-      // a literal `~` directory.
-      expect(cmd).toContain(`'--resume' "$HOME/.finevibe/sessions/omp/s1/2026-01-01T10-00-00_cli-1.jsonl"`);
-      expect(cmd).not.toContain('/home/dev/.config/finevibe');
-    } finally {
-      buildArgs.mockRestore();
-    }
-  });
-
-  it('leaves a bare-id resume token untouched (audit row 97 negative)', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    // No local transcript resolved — the usual remote resume, since the launch
-    // dir lives on the host — so the provider passes the bare id, which both
-    // CLIs look up inside the swapped --session-dir. Rewriting it would break
-    // that lookup.
-    const spec = resolveLaunchSpec({ ...base, cliSessionId: 'cli-1', isResume: true, hostId: 'lab' });
-    expect(spec.argv[5]).toContain(`'--resume' 'cli-1'`);
-  });
-
-  it('drops a hostile session-id env value from the remote command (audit T2 #3)', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    // The id is renderer-supplied and becomes a host-side file path in the
-    // merged hooks' mv target — a traversal-shaped value never forwards.
-    const spec = resolveLaunchSpec({ ...base, sessionId: '../../../../tmp/evil', hostId: 'lab' });
-    const cmd = spec.argv[5] as string;
-    expect(cmd).not.toContain('FINEVIBE_SESSION_ID');
-    // The session-dir derivation sanitizes its own segment (never traversal).
-    expect(cmd).toContain('"$HOME/.finevibe/sessions/omp/');
-    expect(cmd).not.toContain('../');
-    // A clean id forwards normally.
-    const ok = resolveLaunchSpec({ ...base, sessionId: 'good_id-1', hostId: 'lab' });
-    expect(ok.argv[5]).toContain("FINEVIBE_SESSION_ID='good_id-1'");
-  });
-
-  it('claude (no --session-dir) gets no mkdir guard and no swapped arg (audit T2 #5)', async () => {
-    mockGetHost.mockReturnValue({
-      ...labRecord,
-      prerequisites: { claude: { ok: true, path: '/home/dev/.local/bin/claude' } },
-    });
-    const spec = resolveLaunchSpec({ ...base, providerId: 'claude', hostId: 'lab' });
-    expect(spec.argv[5]).not.toContain('mkdir -p');
-    expect(spec.argv[5]).not.toContain('.finevibe/sessions');
-  });
-
-  it('golden: bracketed IPv6 registry host reaches ssh argv intact (audit T1 #2)', async () => {
-    mockGetHost.mockReturnValue({ ...labRecord, host: '[fd00::5]' });
-    const spec = resolveLaunchSpec({ ...base, hostId: 'lab' });
-    expect(spec.executable).toBe('ssh');
-    expect(spec.argv.slice(0, 5)).toEqual(['-tt', '-p', '2222', '--', 'dev@[fd00::5]']);
-  });
-
   it('resolves the default agent dir (no configDir) with storage mode default', async () => {
     const spec = resolveLaunchSpec(base);
     expect(spec.configDir).toBeUndefined();
@@ -724,134 +600,6 @@ describe('resolveLaunchSpec (T2)', () => {
     } finally {
       delete process.env.OMP_PROFILE;
     }
-  });
-});
-
-// Audit row 35: both app-spawned `ssh -tt` lanes must read FineVibe's own
-// per-host trust store (seeded at enrollment from the pin-verified handshake
-// key), not the user's ~/.ssh/known_hosts, or a pinned+approved host still
-// accepts a MITM key in the app's own terminal. Seed content is pinned in
-// hosts/host-trust.test.ts; the lanes' argv is pinned here.
-describe('per-host SSH trust store argv (audit row 35)', () => {
-  const base = { sessionId: 's1', cliSessionId: null, isResume: false, extraArgs: '', providerId: 'omp' as const, envVars: '' };
-  const labRecord = {
-    id: 'lab', name: 'Lab', user: 'dev', host: '192.168.1.50', port: 2222, // pii-allow: synthetic LAN fixture
-    hostKeyFingerprint: `SHA256:${'A'.repeat(43)}=`,
-    prerequisites: { omp: { ok: true, path: '/home/dev/.local/bin/omp' } },
-  };
-  // host-trust.ts resolves the path from app.getPath('userData') = the electron
-  // stub's '/mock/app-path' (vitest alias).
-  const trustPath = path.join('/mock/app-path', 'hosts', 'lab', 'known_hosts');
-
-  it('launch lane: points ssh at the seeded store and refuses unknown keys', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    mockExistsSync.mockImplementation((p) => String(p) === trustPath);
-    const spec = resolveLaunchSpec({ ...base, hostId: 'lab' });
-    expect(spec.argv.slice(0, 8)).toEqual([
-      '-tt',
-      '-o',
-      `UserKnownHostsFile=${trustPath}`,
-      '-o',
-      // Without the hard refuse, ssh's y/n prompt appends a MITM key to FineVibe's
-      // own store — the hole this row exists to close.
-      'StrictHostKeyChecking=yes',
-      '-p',
-      '2222',
-      '--',
-    ]);
-    expect(spec.argv[8]).toBe('dev@192.168.1.50');
-  });
-
-  it('launch lane: an unseeded host emits NO -o flags (user-store passthrough)', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    mockExistsSync.mockReturnValue(false);
-    const spec = resolveLaunchSpec({ ...base, hostId: 'lab' });
-    expect(spec.argv).not.toContain('-o');
-    expect(spec.argv.slice(0, 5)).toEqual(['-tt', '-p', '2222', '--', 'dev@192.168.1.50']);
-  });
-
-  it('shell lane: points the remote shell at the seeded store', async () => {
-    mockGetHost.mockReturnValue(labRecord);
-    mockExistsSync.mockImplementation((p) => String(p) === trustPath);
-    mockSpawn.mockReturnValue(createMockPtyProcess());
-    await spawnShellPty('sh-trust', '/project', vi.fn(), vi.fn(), { hostId: 'lab', host: '192.168.1.50', port: 2222 });
-    expect(mockSpawn.mock.calls[0][0]).toBe('ssh');
-    expect(mockSpawn.mock.calls[0][1]).toEqual([
-      '-tt',
-      '-o',
-      `UserKnownHostsFile=${trustPath}`,
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-p',
-      '2222',
-      '--',
-      '192.168.1.50', // pii-allow: synthetic LAN fixture
-    ]);
-    // The exact path, and exactly ONE trust file: -o UserKnownHostsFile
-    // REPLACES the default list, so a seeded FineVibe lane never consults
-    // ~/.ssh/known_hosts (the split-trust story this row closes).
-    const files = (mockSpawn.mock.calls[0][1] as string[]).filter((a) => a.startsWith('UserKnownHostsFile='));
-    expect(files).toEqual([`UserKnownHostsFile=${trustPath}`]);
-  });
-
-  // Row 35 follow-up: a key-auth host's pane must not sit on ssh's password
-  // prompts after a failed key auth; password-auth hosts keep the prompt.
-  it('key-auth lanes also carry NumberOfPasswordPrompts=0 (both spawn sites)', async () => {
-    mockExistsSync.mockImplementation((p) => String(p) === trustPath);
-    mockGetHost.mockReturnValue({ ...labRecord, authKind: 'key' });
-    mockSpawn.mockReturnValue(createMockPtyProcess());
-    await spawnShellPty('sh-key', '/project', vi.fn(), vi.fn(), { hostId: 'lab', host: '192.168.1.50', port: 2222 });
-    expect(mockSpawn.mock.calls[0][1]).toEqual([
-      '-tt',
-      '-o',
-      `UserKnownHostsFile=${trustPath}`,
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-o',
-      'NumberOfPasswordPrompts=0',
-      '-p',
-      '2222',
-      '--',
-      '192.168.1.50', // pii-allow: synthetic LAN fixture
-    ]);
-
-    const spec = resolveLaunchSpec({ ...base, hostId: 'lab' });
-    expect(spec.argv.slice(0, 11)).toEqual([
-      '-tt',
-      '-o',
-      `UserKnownHostsFile=${trustPath}`,
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-o',
-      'NumberOfPasswordPrompts=0',
-      '-p',
-      '2222',
-      '--',
-      'dev@192.168.1.50',
-    ]);
-
-    // Passphrase-protected key: the pane prompt is the only unlock path, so the
-    // flag is dropped (the keychain passphrase never reaches the system ssh).
-    mockGetHostSecret.mockImplementation((key: string) => (key === 'keypass:lab' ? 'hunter2' : null));
-    await spawnShellPty('sh-keypass', '/project', vi.fn(), vi.fn(), { hostId: 'lab', host: '192.168.1.50', port: 2222 });
-    expect(mockSpawn.mock.calls[1][1]).not.toContain('NumberOfPasswordPrompts=0');
-  });
-
-  it('shell lane: no seeded store, and no hostId, emit NO -o flags (passthrough)', async () => {
-    mockSpawn.mockReturnValue(createMockPtyProcess());
-    mockGetHost.mockReturnValue(labRecord);
-    mockExistsSync.mockReturnValue(false);
-    await spawnShellPty('sh-unseeded', '/project', vi.fn(), vi.fn(), { hostId: 'lab', host: '192.168.1.50', port: 2222 });
-    expect(mockSpawn.mock.calls[0][1]).not.toContain('-o');
-
-    // The pre-row-35 wire shape (no id) keeps the user's known_hosts untouched.
-    await spawnShellPty('sh-noid', '/project', vi.fn(), vi.fn(), { host: '192.168.1.50', port: 2222 });
-    expect(mockSpawn.mock.calls[1][1]).not.toContain('-o');
-
-    // A hostId whose record is gone seeds nothing either (no crash).
-    mockGetHost.mockReturnValue(null);
-    await spawnShellPty('sh-ghost', '/project', vi.fn(), vi.fn(), { hostId: 'ghost', host: '192.168.1.50', port: 2222 });
-    expect(mockSpawn.mock.calls[2][1]).not.toContain('-o');
   });
 });
 

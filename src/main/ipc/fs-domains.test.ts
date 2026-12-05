@@ -32,17 +32,8 @@ vi.mock('electron', () => ({
   shell: { trashItem: vi.fn(), openPath: vi.fn(), showItemInFolder: vi.fn() },
 }));
 // The domain reaches the store only through loadState (preferences for the
-// picker's defaultPath); everything else stays a stub so no ssh2/pty/watcher
-// module loads.
+// picker's defaultPath); everything else stays a stub.
 vi.mock('../store', () => ({ loadState: () => ({ preferences: {} }) }));
-vi.mock('../hosts/remote-fs', () => ({
-  invalidateRemoteHome: vi.fn(),
-  isRemotePathInKnownProject: vi.fn(), listRemoteDir: vi.fn(), readRemoteFile: vi.fn(),
-  statRemotePath: vi.fn(), walkRemoteFiles: vi.fn(),
-}));
-vi.mock('../hosts/remote-watch', () => ({
-  setRemoteWatchWindow: vi.fn(), unwatchRemoteDir: vi.fn(), watchRemoteDir: vi.fn(),
-}));
 vi.mock('../file-watcher', () => ({ watchDir: vi.fn(), unwatchDir: vi.fn(), setFileWatcherWindow: vi.fn() }));
 vi.mock('../main-window', () => ({ getMainWindow: () => null }));
 vi.mock('../finevibeignore', () => ({ buildFineVibeIgnoreMatcher: () => () => false }));

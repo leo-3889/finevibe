@@ -16,12 +16,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { analyzeReadiness } from '../readiness/analyzer';
 import { getAvailableProviderIdsAsync } from '../providers/registry';
-import { getHost } from '../hosts/host-registry';
-import { provisionRemoteProfileDir } from '../hosts/enrollment';
 import { provisionProfileDir } from '../profiles';
 import { loadState } from '../store';
 import { getKeychainIsolationStatus } from '../claude-keychain';
-import { LOCAL_HOST_ID, type ProviderId } from '../../shared/types';
+import { type ProviderId } from '../../shared/types';
 
 export interface SupportDomainsDeps {
   /** Git-target gate (ipc/git-domains.ts, forwarded by ipc-handlers): readiness uses the same root rule as git:*. */
@@ -66,17 +64,7 @@ export function registerSupportDomains(deps: SupportDomainsDeps): void {
 
   // Provision (create) a profile's config dir. Returns the resolved absolute
   // path and whether it is the auto-managed location.
-  ipcMain.handle('profiles:provision', async (_event, profileId: string, customPath?: string, providerId?: ProviderId, hostId?: string) => {
-    if (hostId !== undefined && hostId !== LOCAL_HOST_ID) {
-      // Remote managed provisioning (plan §2): mkdir the managed dir on the
-      // host over the exec lane; custom paths stay local-only (the renderer
-      // must never steer a remote mkdir).
-      if (customPath?.trim()) throw new Error('Custom profile dirs are local-only; remote profiles use the managed dir.');
-      const record = getHost(hostId);
-      if (!record) throw new Error(`Unknown host: ${JSON.stringify(hostId)}`);
-      const configDir = await provisionRemoteProfileDir(record, profileId);
-      return { configDir, managed: true };
-    }
+  ipcMain.handle('profiles:provision', async (_event, profileId: string, customPath?: string, providerId?: ProviderId) => {
     const configDir = provisionProfileDir(profileId, customPath, providerId, loadState().profiles ?? []);
     return { configDir, managed: !customPath?.trim() };
   });

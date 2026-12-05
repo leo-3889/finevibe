@@ -25,7 +25,6 @@ const TMP_ROOT = vi.hoisted(() => {
 
 vi.mock('os', () => ({ tmpdir: () => TMP_ROOT, homedir: () => '/home/test' }));
 vi.mock('electron', () => ({ BrowserWindow: {} }));
-vi.mock('./hosts/provider-fs', () => ({ readProviderFileWindow: vi.fn() }));
 
 const chokidarFake = vi.hoisted(() => {
   const state = {

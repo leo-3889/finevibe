@@ -1,5 +1,4 @@
 import { appState, ProjectRecord } from '../state.js';
-import { LOCAL_HOST_ID } from '../../shared/types.js';
 import { openFileReaderChecked } from '../open-file-reader.js';
 import { pathToFileURL } from '../file-url.js';
 import { showContextMenu, MenuOption } from './board/board-context-menu.js';
@@ -48,25 +47,6 @@ const inflight = new Map<string, Promise<DirEntry[]>>();
 const watchedByProject = new Map<string, Set<string>>();
 const activeTrees = new Map<string, { project: ProjectRecord; container: HTMLElement }>();
 const projectPaths = new Map<string, string>();
-// Remote projects (per-host providers, parent plan §11): the tree's listings
-// ride the fs:listDir remote rail. The host is remembered per project so
-// every per-folder read (expand, reconcile, properties) gets it without
-// re-resolving the project. Absent/'local' = the local disk, unchanged.
-const projectHosts = new Map<string, string>();
-const remoteHostOf = (projectId: string): string | undefined =>
-  projectHosts.get(projectId) ?? undefined;
-// Cache/inflight keys: a remote listing key carries its host (`h1\0/path`)
-// so the same absolute path on two hosts — or on a Linux local disk and a
-// Linux host — never shares one cache row. `keyPath` recovers the path for
-// the subtree-eviction scans, which are host-agnostic by design (they run
-// per project; a cross-host over-eviction is a benign re-read).
-const KEY_SEP = '\u0000';
-const treeKey = (hostId: string | undefined, p: string): string =>
-  hostId ? `${hostId}${KEY_SEP}${p}` : p;
-const keyPath = (key: string): string => {
-  const i = key.indexOf(KEY_SEP);
-  return i === -1 ? key : key.slice(i + 1);
-};
 let unsubFileChanged: (() => void) | null = null;
 
 function getWatchedSet(projectId: string): Set<string> {
@@ -79,15 +59,10 @@ function getWatchedSet(projectId: string): Set<string> {
 }
 
 function watchFolder(projectId: string, folderPath: string): void {
-  // Remote folders ride the poll-based remote watcher (Phase 4): fs.watch is
-  // local, so the main side polls the dir over sftp and emits the same
-  // fs:changed events. The local branch is unchanged.
-  const hostId = remoteHostOf(projectId);
   const set = getWatchedSet(projectId);
-  const key = treeKey(hostId, folderPath);
-  if (set.has(key)) return;
-  set.add(key);
-  window.finevibe.fs.watchDir(folderPath, hostId);
+  if (set.has(folderPath)) return;
+  set.add(folderPath);
+  window.finevibe.fs.watchDir(folderPath);
 }
 
 /**
@@ -98,15 +73,14 @@ function watchFolder(projectId: string, folderPath: string): void {
 function unwatchSubtree(projectId: string, folderPath: string, clearExpanded = false): void {
   const set = watchedByProject.get(projectId);
   if (set) {
-    const hostId = remoteHostOf(projectId);
     for (const p of [...set]) {
-      if (!isPathUnder(keyPath(p), folderPath)) continue;
+      if (!isPathUnder(p, folderPath)) continue;
       set.delete(p);
-      window.finevibe.fs.unwatchDir(keyPath(p), hostId);
+      window.finevibe.fs.unwatchDir(p);
     }
   }
   for (const p of [...entryCache.keys()]) {
-    if (isPathUnder(keyPath(p), folderPath)) entryCache.delete(p);
+    if (isPathUnder(p, folderPath)) entryCache.delete(p);
   }
   if (clearExpanded) {
     const exp = expandedFolders.get(projectId);
@@ -122,7 +96,7 @@ function unwatchSubtree(projectId: string, folderPath: string, clearExpanded = f
  */
 function refreshFolderCache(folderPath: string): void {
   for (const p of [...entryCache.keys(), ...inflight.keys()]) {
-    if (isPathUnder(keyPath(p), folderPath)) {
+    if (isPathUnder(p, folderPath)) {
       entryCache.delete(p);
       inflight.delete(p);
     }
@@ -147,16 +121,9 @@ function flushPendingDirs(): void {
   pendingDirs.clear();
   for (const dir of dirs) {
     for (const [projectId, paths] of watchedByProject) {
-      // The watcher's delta carries the BARE dir; remote watched-sets and the
-      // entry caches are keyed hostId\0path (treeKey), so membership and
-      // invalidation must be computed with the project's own host — a bare
-      // `dir` miss made every remote delta a no-op (review e43c639d 🔴2).
-      // Local projects have no host → treeKey collapses to the bare path, so
-      // the local behavior is byte-identical.
-      const key = treeKey(remoteHostOf(projectId), dir);
-      if (!paths.has(key)) continue;
-      entryCache.delete(key);
-      inflight.delete(key);
+      if (!paths.has(dir)) continue;
+      entryCache.delete(dir);
+      inflight.delete(dir);
       const reg = activeTrees.get(projectId);
       if (!reg) continue;
       const selector = `[data-folder-path="${CSS.escape(dir)}"]`;
@@ -223,13 +190,12 @@ export function clearProjectState(projectId: string): void {
     // fires, so the path comes from the tree's own record. Evict the cached
     // listings for its directories so a re-added project re-reads from disk.
     for (const key of [...entryCache.keys(), ...inflight.keys()]) {
-      if (isPathUnder(keyPath(key), projectPath)) {
+      if (isPathUnder(key, projectPath)) {
         entryCache.delete(key);
         inflight.delete(key);
       }
     }
   }
-  projectHosts.delete(projectId);
 }
 
 export function closeFileTree(projectId: string): void {
@@ -249,8 +215,6 @@ export const _cacheForTesting = {
   keys: () => [...entryCache.keys()],
   max: ENTRY_CACHE_MAX_DIRS,
 };
-/** @internal Test-only: cache-key formation (remote rows live under `host\0path`). */
-export const _keyForTesting = { treeKey, keyPath };
 /** @internal Test-only: clear the module-level entry cache. */
 export function _resetForTesting(): void {
   entryCache.clear();
@@ -266,14 +230,14 @@ export function _resetForTesting(): void {
   }
 }
 
-async function loadEntries(folderPath: string, hostId?: string): Promise<DirEntry[]> {
-  const key = treeKey(hostId, folderPath);
+async function loadEntries(folderPath: string): Promise<DirEntry[]> {
+  const key = folderPath;
   const cached = cacheGet(key);
   if (cached) return cached;
   const pending = inflight.get(key);
   if (pending) return pending;
 
-  const promise = window.finevibe.fs.listDir(folderPath, hostId).then((entries) => {
+  const promise = window.finevibe.fs.listDir(folderPath).then((entries) => {
     const sorted = sortEntries(entries);
     // Only cache if this promise is still the registered inflight: if the
     // entry was evicted while the read was in flight (collapse, expand-time
@@ -402,7 +366,7 @@ function createEntry(projectId: string, depth: number, entry: DirEntry): HTMLEle
       copyPathMenuOption(entry),
       {
         label: 'Properties',
-        action: () => { showFileProperties(entry, remoteHostOf(projectId)); },
+        action: () => { showFileProperties(entry); },
       },
       deleteMenuOption(entry),
     ]);
@@ -449,7 +413,7 @@ async function renderChildren(
   container.dataset.depth = String(depth);
   watchFolder(projectId, folderPath);
   const gen = beginRender(container);
-  const entries = await loadEntries(folderPath, remoteHostOf(projectId));
+  const entries = await loadEntries(folderPath);
   if (!ownsRender(container, gen)) return;
   container.innerHTML = '';
 
@@ -477,7 +441,7 @@ async function reconcileChildren(
   container: HTMLElement
 ): Promise<void> {
   const gen = beginRender(container);
-  const entries = await loadEntries(folderPath, remoteHostOf(projectId));
+  const entries = await loadEntries(folderPath);
   if (!ownsRender(container, gen)) return;
   const newByPath = new Map(entries.map((e) => [e.path, e] as const));
 
@@ -535,10 +499,10 @@ async function reconcileChildren(
   }
 }
 
-async function showFileProperties(entry: DirEntry, hostId?: string): Promise<void> {
+async function showFileProperties(entry: DirEntry): Promise<void> {
   const [statResult, readResult] = await Promise.all([
-    window.finevibe.fs.stat(entry.path, hostId),
-    window.finevibe.fs.readFile(entry.path, hostId),
+    window.finevibe.fs.stat(entry.path),
+    window.finevibe.fs.readFile(entry.path),
   ]);
 
   const rows: Array<{ label: string; value: string; mono?: boolean }> = [];
@@ -681,8 +645,6 @@ export function renderFileTree(project: ProjectRecord, container: HTMLElement): 
   ensureChangeSubscription();
   activeTrees.set(project.id, { project, container });
   projectPaths.set(project.id, project.path);
-  if (project.hostId && project.hostId !== LOCAL_HOST_ID) projectHosts.set(project.id, project.hostId);
-  else projectHosts.delete(project.id);
   container.innerHTML = '';
   // The root has no collapse gesture, so every panel re-render (reopen,
   // project switch, preferences-changed) re-reads it from disk — the only

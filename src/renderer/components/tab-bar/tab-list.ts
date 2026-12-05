@@ -1,15 +1,11 @@
 import { appState, MAX_SESSION_NAME_LENGTH, type ProjectRecord, type SessionRecord } from '../../state.js';
 import type { ProviderId, TabGroupRecord } from '../../../shared/types.js';
-import { LOCAL_HOST_ID } from '../../../shared/types.js';
-import { hostChipHtml } from '../../host-scope.js';
-import { getHostColor, getHostName, getEnrolledHosts } from '../../host-registry.js';
 import { findGroupForSession, isGroupableTab, TAB_GROUP_DWELL_MS } from '../../state/tab-group-state.js';
 import { getStatus, getBackgroundTasks, showsBackgroundWork, STATUS_GLYPH, type SessionStatus } from '../../session-activity.js';
 import { isUnread } from '../../session-unread.js';
 import { hasUnreadInProject as hasGithubUnread } from '../../github-unread.js';
 import { ICON_KANBAN, ICON_TEAM, ICON_OVERVIEW } from '../../icons.js';
 import { showShareDialog } from '../share-dialog.js';
-import { showModal } from '../modal.js';
 import { isSharing } from '../../sharing/peer-host.js';
 import { endShare } from '../../sharing/share-manager.js';
 import { openInspector, isInspectorOpen, getInspectedSessionId, closeInspector } from '../session-inspector.js';
@@ -127,18 +123,13 @@ function tabNamePrefix(session: SessionRecord, project?: ProjectRecord): string 
     case 'kanban': return `<span class="tab-kanban-badge">${ICON_KANBAN}</span> `;
     case 'team': return `<span class="tab-team-badge">${ICON_TEAM}</span> `;
     default: {
-      // Host identity chip (plan §5): the slot the removed `ssh <host> - `
-      // prefix used to occupy. Local sessions carry no chip (unchanged).
-      const chip = session.hostId && session.hostId !== LOCAL_HOST_ID
-        ? hostChipHtml(getHostColor(session.hostId), getHostName(session.hostId))
-        : '';
-      if (!hasMultipleAvailableProviders()) return chip;
+      if (!hasMultipleAvailableProviders()) return '';
       // The prefix lands in tab.innerHTML (line ~375 escapes only the name).
       // providerId comes from persisted state.json, which is user-editable,
       // so only registry-known ids may reach the img attributes.
       const rawId = session.providerId || 'claude';
       const providerId = getCachedProviderMetas().some(m => m.id === rawId) ? rawId : 'claude';
-      return `${chip}<img class="tab-provider-icon" src="assets/providers/${providerId}.png" alt="${providerId}" onerror="this.style.display='none'"> `;
+      return `<img class="tab-provider-icon" src="assets/providers/${providerId}.png" alt="${providerId}" onerror="this.style.display='none'"> `;
     }
   }
 }
@@ -313,22 +304,6 @@ function showGroupContextMenu(x: number, y: number, project: ProjectRecord, grou
   positionMenu(menu);
 }
 
-// Pick the session's launch host from the registry (context menu; the
-// retired free-text prompt accepted any string and persisted a field the
-// spawn path never read — parent §11). The write is metadata-only, exactly
-// like the old setter: it takes effect on the session's next spawn.
-function pickSessionHost(session: SessionRecord): void {
-  const options = [
-    { value: LOCAL_HOST_ID, label: t('contextMenu.tab.sshHostLocal') },
-    ...getEnrolledHosts().map((h) => ({ value: h.id, label: h.name })),
-  ];
-  showModal(
-    t('contextMenu.tab.sshHostSet'),
-    [{ id: 'host', label: t('contextMenu.tab.sshHostPick'), type: 'select', options, defaultValue: session.hostId ?? LOCAL_HOST_ID }],
-    (values) => { appState.setSessionHost(session.id, values.host === LOCAL_HOST_ID ? null : values.host); },
-  );
-}
-
 function showTabContextMenu(x: number, y: number, project: ProjectRecord, session: SessionRecord, tab: HTMLElement): void {
   hideTabContextMenu();
 
@@ -461,31 +436,7 @@ function showTabContextMenu(x: number, y: number, project: ProjectRecord, sessio
   }
 
   menu.appendChild(renameItem);
-  if (isCli) {
-    // Registry picker (parent §11): hostId is the only remote spelling — the
-    // legacy free-text sshHost is retired, stripped at load.
-    const sessionRemote = !!session.hostId && session.hostId !== LOCAL_HOST_ID;
-    const sshItem = document.createElement('div');
-    sshItem.className = 'tab-context-menu-item';
-    sshItem.textContent = t(sessionRemote ? 'contextMenu.tab.sshHostChange' : 'contextMenu.tab.sshHostSet');
-    sshItem.addEventListener('click', (e) => {
-      e.stopPropagation();
-      hideTabContextMenu();
-      pickSessionHost(session);
-    });
-    menu.appendChild(sshItem);
-    if (sessionRemote) {
-      const sshClearItem = document.createElement('div');
-      sshClearItem.className = 'tab-context-menu-item';
-      sshClearItem.textContent = t('contextMenu.tab.sshHostClear');
-      sshClearItem.addEventListener('click', (e) => {
-        e.stopPropagation();
-        hideTabContextMenu();
-        appState.setSessionHost(session.id, null);
-      });
-      menu.appendChild(sshClearItem);
-    }
-  }
+
   menu.appendChild(moveLeftItem);
   menu.appendChild(moveRightItem);
 

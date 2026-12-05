@@ -20,7 +20,7 @@ describe('bounded-map (row 29)', () => {
 
   it('onEvict sees the entry WHILE it is still in the map, then the delete follows', () => {
     // Contract flipped by review e43c639d 🔴1: the repo's stateful callbacks
-    // (file-watcher unwatchDir, remote-watch dropWatch) look the entry up to
+    // (file-watcher unwatchDir) look the entry up to
     // release its external resource; a post-delete callback no-ops and leaks
     // the interval/watch. A self-deleting callback makes the following delete
     // a no-op, so the map is never half-evicted.

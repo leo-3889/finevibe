@@ -13,9 +13,8 @@ import { collectProfileRoots, TranscriptDiscoveryScan } from './transcript-utils
 import { findTranscriptPathSync, findTranscriptPathInFlatDir, scanTranscriptSessionsRoot, scanFlatSessionDir, indexCompatibleTranscript, readTranscriptStatusSync, readSessionExitReasonSync, seedLaunchTranscript } from './pi-compatible-transcripts';
 import type { SessionExitReason } from './pi-compatible-transcripts';
 import { writeCliSessionId } from '../hook-status';
-import { launchSessionDir, launchSessionBaseDir, ensureLaunchSessionDir, remoteLaunchSessionDir, writeLaunchSessionMeta, readLaunchSessionMetaCached, listLaunchSessionDirs, profileIdForConfigDir, systemPromptArg } from '../launch-session-dir';
+import { launchSessionDir, launchSessionBaseDir, ensureLaunchSessionDir, writeLaunchSessionMeta, readLaunchSessionMetaCached, listLaunchSessionDirs, profileIdForConfigDir, systemPromptArg } from '../launch-session-dir';
 import type { LaunchSessionProvider } from '../launch-session-dir';
-import { LOCAL_HOST_ID } from '../../shared/types';
 
 /**
  * The ONE implementation of the three Pi-compatible providers — Pi, Pi-Bolt
@@ -175,7 +174,7 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
       return env;
     }
 
-    buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string; remote?: boolean }): string[] {
+    buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string }): string[] {
       const args: string[] = [];
       // Every launch stores its transcripts in its own dir — the
       // process-scoped ownership signal the sessions watcher adopts by.
@@ -198,7 +197,7 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
         args.push(...tokenizeArgs(opts.extraArgs));
       }
       if (opts.systemPrompt) {
-        args.push('--append-system-prompt', systemPromptArg(opts.systemPrompt, sessionDir, opts.remote));
+        args.push('--append-system-prompt', systemPromptArg(opts.systemPrompt, sessionDir));
       }
       if (opts.initialPrompt) {
         // All three take the initial prompt as a positional message arg.
@@ -267,37 +266,10 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
     // its id before the first write and the watcher adopts the file carrying
     // exactly that id; an unpinned one (OMP) adopts the first transcript to
     // appear there — the dir guarantees it is this process's.
-    //
-    // A REMOTE launch (audit row 36) writes its transcripts on the HOST, under
-    // `remoteLaunchSessionDir` — the same derivation the spawn argv carries.
-    // Nothing local describes that file: creating the local dir, seeding it,
-    // and registering the LOCAL watcher would make the watcher adopt the empty
-    // local seed (single-unclaimed-file rule, no header read) and register a
-    // sync on a path that can never be written — a blank title/status for the
-    // session's whole life. So a remote launch creates NO local state; the
-    // host-plane sync (sftp listing of the launch dir) is registered by the
-    // pty:create handler from getLaunchCliSessionId(), mirroring the RESUME
-    // branch that already threads the host there.
-    onSessionStarted(sessionId: string, cwd: string, _win: BrowserWindow, configDir?: string, hostId?: string): void {
-      const remote = hostId !== undefined && hostId !== LOCAL_HOST_ID;
-      const sessionDir = remote
-        ? remoteLaunchSessionDir(config.id, sessionId)
-        : launchSessionDir(config.id, sessionId);
+    onSessionStarted(sessionId: string, cwd: string, _win: BrowserWindow, configDir?: string): void {
+      const sessionDir = launchSessionDir(config.id, sessionId);
       const knownCliId = config.pinsSessionId ? randomUUID() : null;
       launchStates.set(sessionId, { sessionDir, knownCliId, resumeTarget: null });
-      if (remote) {
-        // The pinned id travels in the argv (`--session-id`), so publish it
-        // now: the history panel shows the CLI id from spawn, and the host-
-        // plane mirror can resolve `<stamp>_<id>.jsonl` on the host.
-        if (knownCliId) {
-          try {
-            writeCliSessionId(sessionId, knownCliId);
-          } catch (err) {
-            console.warn(`${config.id}: early session-id publish failed for ${sessionId}:`, err);
-          }
-        }
-        return;
-      }
       ensureLaunchSessionDir(sessionDir);
       writeLaunchSessionMeta(sessionDir, { providerId: config.id, cwd, configDir, createdAt: new Date().toISOString() });
       if (knownCliId) {
@@ -333,25 +305,12 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
     // unidentified pending entry. That is what lets a later `/clear` — a
     // brand-new transcript under a new id in the launch's own dir — be
     // re-adopted instead of the tab freezing on the pre-clear file.
-    //
-    // A REMOTE resume (audit row 36) resolves nothing locally: the transcript
-    // lives on the host, the CLI looks the bare id up in its `--session-dir`,
-    // and pushing the controller's resolved path into the host argv would leak
-    // a path that machine cannot read (sibling row 97). The host-plane title/
-    // status sync is registered by the pty:create resume branch, which uses
-    // this same dir derivation.
-    onSessionResumed(sessionId: string, cwd: string, _win: BrowserWindow, configDir: string | undefined, cliSessionId: string, hostId?: string): void {
-      const remote = hostId !== undefined && hostId !== LOCAL_HOST_ID;
-      const sessionDir = remote
-        ? remoteLaunchSessionDir(config.id, sessionId)
-        : launchSessionDir(config.id, sessionId);
+    onSessionResumed(sessionId: string, cwd: string, _win: BrowserWindow, configDir: string | undefined, cliSessionId: string): void {
+      const sessionDir = launchSessionDir(config.id, sessionId);
       // Legacy transcripts live in the default/profile trees; a post-`/clear`
       // one lives in a previous launch's dir. Resolve before seeding.
-      const adoptedFile = remote
-        ? null
-        : this.getTranscriptPath(cliSessionId, cwd, configDir, sessionDir);
+      const adoptedFile = this.getTranscriptPath(cliSessionId, cwd, configDir, sessionDir);
       launchStates.set(sessionId, { sessionDir, knownCliId: cliSessionId, resumeTarget: adoptedFile ?? cliSessionId });
-      if (remote) return;
       ensureLaunchSessionDir(sessionDir);
       writeLaunchSessionMeta(sessionDir, { providerId: config.id, cwd, configDir, createdAt: new Date().toISOString() });
       config.watcher.start();

@@ -239,36 +239,6 @@ describe('persist()', () => {
   });
 });
 
-describe('setSessionHost()', () => {
-  it('persists the registry host id (parent §11 picker write)', () => {
-    const project = addProject();
-    const session = appState.addSession(project.id, 'S1')!;
-    expect(appState.setSessionHost(session.id, 'h1')).toBe(true);
-    appState.flushPersist();
-    expect(mockSave.mock.calls.at(-1)![0].projects[0].sessions[0].hostId).toBe('h1');
-  });
-
-  it('null clears to local', () => {
-    const project = addProject();
-    const session = appState.addSession(project.id, 'S1')!;
-    session.hostId = 'h1';
-    expect(appState.setSessionHost(session.id, null)).toBe(true);
-    expect(session.hostId).toBe('local');
-  });
-
-  it('picking a host overwrites the previous hostId', () => {
-    const project = addProject();
-    const session = appState.addSession(project.id, 'S1')!;
-    session.hostId = 'h1';
-    appState.setSessionHost(session.id, 'h2');
-    expect(session.hostId).toBe('h2');
-  });
-
-  it('returns false for an unknown session id', () => {
-    expect(appState.setSessionHost('nope', 'h1')).toBe(false);
-  });
-});
-
 describe('getters', () => {
   it('projects returns empty array by default', () => {
     expect(appState.projects).toEqual([]);
@@ -1384,23 +1354,22 @@ describe('removeProfile reference cleanup (P3-4)', () => {
     expect(project.defaultProfileId).toBeUndefined();
   });
 
-  it('drops host-prefixed defaultProfiles keys of the deleted profile (Phase 1 keying)', () => {
+  it('drops the deleted profile from defaultProfiles without touching other providers', () => {
     seedProfile('prof-1');
-    appState.preferences.defaultProfiles = { claude: 'prof-1', 'host-1|claude': 'prof-1', 'host-1|pi': 'other' };
+    appState.preferences.defaultProfiles = { claude: 'prof-1', pi: 'other' };
 
     appState.removeProfile('prof-1');
 
-    expect(appState.preferences.defaultProfiles).toEqual({ 'host-1|pi': 'other' });
+    expect(appState.preferences.defaultProfiles).toEqual({ pi: 'other' });
   });
 
-  it('setProviderDefaultProfile keys by host: bare local, prefixed remote (Phase 1)', () => {
+  it('setProviderDefaultProfile sets and clears the provider key', () => {
     appState.preferences.defaultProfiles = undefined;
-    appState.setProviderDefaultProfile('claude', 'p-local');
-    appState.setProviderDefaultProfile('claude', 'p-remote', 'host-1');
-    expect(appState.preferences.defaultProfiles).toEqual({ claude: 'p-local', 'host-1|claude': 'p-remote' });
+    appState.setProviderDefaultProfile('claude', 'p-1');
+    expect(appState.preferences.defaultProfiles).toEqual({ claude: 'p-1' });
 
-    appState.setProviderDefaultProfile('claude', undefined, 'host-1');
-    expect(appState.preferences.defaultProfiles).toEqual({ claude: 'p-local' });
+    appState.setProviderDefaultProfile('claude', undefined);
+    expect(appState.preferences.defaultProfiles).toEqual({});
   });
 
   it('isProfileInUse counts live sessions only — the UI delete gate stays usable for history-only profiles', () => {

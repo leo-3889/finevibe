@@ -114,7 +114,7 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
     const providerWrapper = document.getElementById('modal-provider')?.closest('.modal-field') as HTMLElement | null;
     if (!providerWrapper) return;
     const member = memberId ? appState.getTeamMemberById(memberId) : undefined;
-    const pinned = member ? resolvePinnedTeamProfile(member, appState.profiles, project?.hostId) : undefined;
+    const pinned = member ? resolvePinnedTeamProfile(member, appState.profiles) : undefined;
     providerWrapper.title = pinned && member
       ? t('tab.newSessionModal.personaPinNote', { name: member.name, provider: getProviderDisplayName(pinned.providerId) })
       : '';
@@ -128,7 +128,7 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
   function setProfileFieldProvider(providerId: ProviderId, selected = ''): void {
     const wrapper = document.getElementById('modal-profile')?.closest('.modal-field') as HTMLElement | null;
     if (!wrapper) return;
-    const profiles = providerProfileOptions(providerId, launchHostId);
+    const profiles = providerProfileOptions(providerId);
     wrapper.style.display = profiles.length > 0 ? '' : 'none';
     profileSelect?.setOptions([
       { value: '', label: t('sidebar.defaultProfileOption') },
@@ -161,7 +161,6 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
   const effectiveProvider = (availabilityMap.get(preferred) ? preferred : providers.find(p => availabilityMap.get(p.id))?.id) ?? 'claude';
   // Sessions launch on their PROJECT's host; a profile is a directory on one
   // machine, so the pickers offer only that host's profiles (Phase 1 rule).
-  const launchHostId = project.hostId;
   const fields: FieldDef[] = [
     { label: t('tab.newSessionModal.nameLabel'), id: 'session-name', placeholder: sessionNamePlaceholder, defaultValue: sessionNamePlaceholder },
   ];
@@ -241,8 +240,8 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
   // provider suffix). Offered when any available provider has profiles; the
   // provider select's onSelectChange re-scopes the list and hides the field
   // when the tool has none.
-  const anyProviderHasProfiles = providers.some((p) => providerProfileOptions(p.id as ProviderId, launchHostId).length > 0);
-  const initialProfileValue = project.defaultProfileId ?? resolveDefaultProfileId(appState.preferences, effectiveProvider as ProviderId, launchHostId) ?? '';
+  const anyProviderHasProfiles = providers.some((p) => providerProfileOptions(p.id as ProviderId).length > 0);
+  const initialProfileValue = project.defaultProfileId ?? resolveDefaultProfileId(appState.preferences, effectiveProvider as ProviderId) ?? '';
   if (anyProviderHasProfiles) {
     fields.push({
       label: t('tab.newSessionModal.profileLabel'),
@@ -251,7 +250,7 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
       defaultValue: initialProfileValue,
       options: [
         { value: '', label: t('sidebar.defaultProfileOption') },
-        ...providerProfileOptions(effectiveProvider as ProviderId, launchHostId),
+        ...providerProfileOptions(effectiveProvider as ProviderId),
       ],
       onSelectCreated: (select) => { profileSelect = select; },
     });

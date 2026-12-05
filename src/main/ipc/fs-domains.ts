@@ -22,19 +22,16 @@ import * as os from 'os';
 import * as path from 'path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isRemotePathInKnownProject, listRemoteDir, readRemoteFile, statRemotePath, walkRemoteFiles } from '../hosts/remote-fs';
-import { setRemoteWatchWindow, unwatchRemoteDir, watchRemoteDir } from '../hosts/remote-watch';
 import { watchDir, unwatchDir, setFileWatcherWindow } from '../file-watcher';
 import { loadState } from '../store';
 import { canonicalPath, canonicalRoot, expandUserPath, resolveUserPath, isBinaryBuffer, isMacPackagePath, BINARY_SNIFF_BYTES, isWithin } from '../fs-utils';
 import { isMac, isWin } from '../platform';
 import { buildFineVibeIgnoreMatcher } from '../finevibeignore';
 import { getMainWindow } from '../main-window';
-import { isWithinKnownProject, remoteProjectOwnerOf } from '../project-gates';
+import { isWithinKnownProject } from '../project-gates';
 import { safeOn } from './safe-on';
 import { estimateTokens, TOKEN_COUNT_MAX_CHARS } from '../../shared/token-estimate';
 import { detectGitCheckoutUrl } from '../../shared/git-url';
-import { LOCAL_HOST_ID } from '../../shared/types';
 import type { ReadFileResult, FileStatResult, TopFilesResult, TopFile } from '../../shared/types';
 import { boundedSet } from '../bounded-map';
 
@@ -346,7 +343,7 @@ async function getCachedProjectFiles(resolvedCwd: string): Promise<string[]> {
   return getCachedFiles(resolvedCwd, () => enumerateProjectFiles(resolvedCwd));
 }
 
-// Query ranking shared by both fs:listFiles branches (local + R2 remote walk):
+// Query ranking shared by the fs:listFiles branch:
 // exact basename > prefix > name-substring > path-substring, capped by the
 // caller. Paths are posix-relative, so basename is a plain '/' split (the
 // previous path.basename call behaved identically on both platforms).
@@ -429,26 +426,8 @@ export function _resetEnumerateCacheForTesting(): void {
 }
 
 export function registerFsDomains(): void {
-  ipcMain.handle('fs:isDirectory', async (_event, filePath: string, hostId?: string) => {
+  ipcMain.handle('fs:isDirectory', async (_event, filePath: string) => {
     try {
-      // Remote rail (parent plan §11, per-host providers): a trailing hostId
-      // routes the probe over sftp. The gate is remote-fs' host-exists +
-      // enrolled|partial + path safety + project containment — no
-      // enumerate-confirm (council R-1), and no local consent gate: a remote
-      // path has no LOCAL spelling, so every local gate would reject it as a
-      // C:\home\... fallback (T5 lesson, replicated on every fs rail here).
-      if (hostId && hostId !== LOCAL_HOST_ID) {
-        // Audit R93: this is a TREE rail, so it takes the project containment
-        // fs:listDir / fs:readFile already ran — the dir-browser lanes
-        // (hosts:stat / hosts:listDirs) are the ones the HostRecord consents to.
-        if (!isRemotePathInKnownProject(hostId, filePath)) {
-          console.warn(`fs:isDirectory remote blocked [${hostId}] ${filePath}: not a known project path`);
-          return false;
-        }
-        const st = await statRemotePath(hostId, filePath);
-        if (st.error) console.warn(`fs:isDirectory remote failed [${hostId}] ${filePath}: ${st.error}`);
-        return st.ok && st.isDirectory === true;
-      }
       // resolveUserPath: the renderer spells this path with `/` joins on
       // Windows (`E:\AI/Acme`), and a mixed spelling must never reach
       // statSync, the gate, or the persisted project path.
@@ -571,25 +550,8 @@ export function registerFsDomains(): void {
     }
   });
 
-  ipcMain.handle('fs:listDir', async (_event, dirPath: string, hostId?: string) => {
+  ipcMain.handle('fs:listDir', async (_event, dirPath: string) => {
     try {
-      // Remote rail: the file tree's listing over sftp. Gated in remote-fs
-      // (host enrolled + path safety + project containment); failures answer
-      // [] exactly like the local catch, so the tree renders "empty" for a
-      // dead host instead of rejecting mid-expand.
-      if (hostId && hostId !== LOCAL_HOST_ID) {
-        try {
-          const res = await listRemoteDir(hostId, dirPath);
-          if (!res.ok) {
-            console.warn(`fs:listDir remote blocked [${hostId}] ${dirPath}: ${res.error}`);
-            return [];
-          }
-          return res.entries;
-        } catch (err) {
-          console.warn(`fs:listDir remote failed [${hostId}] ${dirPath}: ${err instanceof Error ? err.message : String(err)}`);
-          return [];
-        }
-      }
       const expanded = expandUserPath(dirPath);
       if (!isAllowedReadPath(expanded)) return [];
       // PA-24: async body — ipcMain.handle, so the renderer API is unchanged;
@@ -684,23 +646,9 @@ export function registerFsDomains(): void {
     return picked;
   });
 
-  ipcMain.handle('fs:listFiles', async (_event, cwd: string, query: string, hostId?: string) => {
+  ipcMain.handle('fs:listFiles', async (_event, cwd: string, query: string) => {
     try {
-      // R2 Phase 4a: a registry hostId routes to the sftp walk sibling; the
-      // local branch and its Phase 3 belt below stay untouched for 'local'.
-      if (hostId && hostId !== LOCAL_HOST_ID) {
-        const remoteFiles = await getCachedFiles(`${hostId}|${cwd}`, () => walkRemoteFiles(hostId, cwd));
-        return rankFilesByQuery(remoteFiles, cwd, query).slice(0, 50);
-      }
       const resolvedCwd = path.resolve(cwd);
-      const remoteOwner = remoteProjectOwnerOf(resolvedCwd);
-      if (remoteOwner) {
-        // Phase 3 belt: on mirror-path controllers the local gate below
-        // passes for a remote root; refuse before listing the wrong machine.
-        // A caller that names the host now reaches the sftp branch above.
-        console.warn(`fs:listFiles blocked: ${resolvedCwd} is a project on remote host ${remoteOwner}`);
-        return [];
-      }
       if (!isWithinKnownProject(resolvedCwd)) {
         return [];
       }
@@ -715,14 +663,6 @@ export function registerFsDomains(): void {
   ipcMain.handle('fs:topFilesByTokens', async (_event, cwd: string, limit: number): Promise<TopFilesResult> => {
     try {
       const resolvedCwd = path.resolve(cwd);
-      // R101: fs:listFiles' Phase 3 belt, missing here — on a mirror-path
-      // controller the local gate below passes for a remote root and the widget
-      // ranks the WRONG machine's files.
-      const remoteOwner = remoteProjectOwnerOf(resolvedCwd);
-      if (remoteOwner) {
-        console.warn(`fs:topFilesByTokens blocked: ${resolvedCwd} is a project on remote host ${remoteOwner}`);
-        return { ok: false };
-      }
       if (!isWithinKnownProject(resolvedCwd)) {
         return { ok: false };
       }
@@ -817,19 +757,8 @@ export function registerFsDomains(): void {
     return result;
   }
 
-  ipcMain.handle('fs:exists', async (_event, filePath: string, hostId?: string): Promise<boolean> => {
+  ipcMain.handle('fs:exists', async (_event, filePath: string): Promise<boolean> => {
     try {
-      if (hostId && hostId !== LOCAL_HOST_ID) {
-        // Audit R93: TREE rail — project containment, like fs:listDir (the
-        // remote existence oracle must not probe arbitrary host paths).
-        if (!isRemotePathInKnownProject(hostId, filePath)) {
-          console.warn(`fs:exists remote blocked [${hostId}] ${filePath}: not a known project path`);
-          return false;
-        }
-        const st = await statRemotePath(hostId, filePath);
-        if (st.error) console.warn(`fs:exists remote failed [${hostId}] ${filePath}: ${st.error}`);
-        return st.ok;
-      }
       const resolved = path.resolve(filePath);
       if (!isAllowedReadPath(resolved)) return false;
       return fs.existsSync(resolved);
@@ -838,20 +767,8 @@ export function registerFsDomains(): void {
     }
   });
 
-  ipcMain.handle('fs:stat', async (_event, filePath: string, hostId?: string): Promise<FileStatResult> => {
+  ipcMain.handle('fs:stat', async (_event, filePath: string): Promise<FileStatResult> => {
     try {
-      if (hostId && hostId !== LOCAL_HOST_ID) {
-        // Audit R93: TREE rail — project containment, like fs:readFile.
-        if (!isRemotePathInKnownProject(hostId, filePath)) {
-          console.warn(`fs:stat remote blocked [${hostId}] ${filePath}: not a known project path`);
-          return { ok: false };
-        }
-        const st = await statRemotePath(hostId, filePath);
-        if (st.error) console.warn(`fs:stat remote failed [${hostId}] ${filePath}: ${st.error}`);
-        return st.ok && st.size !== undefined && st.mtimeMs !== undefined
-          ? { ok: true, size: st.size, mtimeMs: st.mtimeMs }
-          : { ok: false };
-      }
       const resolved = path.resolve(filePath);
       if (!isAllowedReadPath(resolved)) {
         return { ok: false };
@@ -863,15 +780,8 @@ export function registerFsDomains(): void {
     }
   });
 
-  ipcMain.handle('fs:readFile', async (_event, filePath: string, hostId?: string): Promise<ReadFileResult> => {
+  ipcMain.handle('fs:readFile', async (_event, filePath: string): Promise<ReadFileResult> => {
     try {
-      // Remote rail: the file preview over sftp (size-capped, head-sniffed
-      // for binary — the same ReadFileResult shape as the local lane).
-      if (hostId && hostId !== LOCAL_HOST_ID) {
-        const res = await readRemoteFile(hostId, filePath);
-        if (!res.ok) console.warn(`fs:readFile remote blocked [${hostId}] ${filePath}: ${res.reason}${res.reason === 'binary' ? ' (size/sniff)' : ''}`);
-        return res;
-      }
       // Security: resolve to absolute and check it's within a known project directory
       const resolved = path.resolve(filePath);
       if (!isAllowedReadPath(resolved)) {
@@ -964,27 +874,15 @@ export function registerFsDomains(): void {
       shell.showItemInFolder(resolved);
     }));
 
-  ipcMain.on('fs:watchDir', safeOn('fs:watchDir', (event, dirPath: string, hostId?: string) => {
+  ipcMain.on('fs:watchDir', safeOn('fs:watchDir', (event, dirPath: string) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    // Remote rail (Phase 4 watcher): path.resolve would mangle a POSIX path
-    // on this Windows controller, so the host branch skips the local gate —
-    // remote-watch validates via normalizeRemotePath and the poll fails safe.
-    if (hostId && hostId !== LOCAL_HOST_ID) {
-      if (win) setRemoteWatchWindow(win);
-      watchRemoteDir(hostId, dirPath);
-      return;
-    }
     const resolved = path.resolve(dirPath);
     if (!isAllowedReadPath(resolved)) return;
     if (win) setFileWatcherWindow(win);
     watchDir(resolved);
   }));
 
-  ipcMain.on('fs:unwatchDir', safeOn('fs:unwatchDir', (_event, dirPath: string, hostId?: string) => {
-    if (hostId && hostId !== LOCAL_HOST_ID) {
-      unwatchRemoteDir(hostId, dirPath);
-      return;
-    }
+  ipcMain.on('fs:unwatchDir', safeOn('fs:unwatchDir', (_event, dirPath: string) => {
     const resolved = path.resolve(dirPath);
     // P2-30: mirror fs:watchDir's gate. Unwatch is destructive — the watcher
     // refcounts by path alone, so any frame naming a watched dir silently

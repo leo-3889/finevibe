@@ -1,39 +1,25 @@
-// Host-scoped profile identity (coherence plan Phase 1, host-integration
-// audit). Lives in shared/ because BOTH the pickers (profile-utils) and the
-// spawn-time resolver chain (state/specialized-sessions) need it, and
-// neither may import the other for it.
+// Profile identity keys (coherence plan Phase 1). Lives in shared/ because BOTH
+// the pickers (profile-utils) and the spawn-time resolver chain
+// (state/specialized-sessions) need it, and neither may import the other for it.
 //
-// Key rule for `Preferences.defaultProfiles`: the map is keyed
-// `<providerId>` for the LOCAL host (the legacy, untouched spelling —
-// pre-existing values migrate by being already correct) and
-// `<hostId>|<providerId>` for a registry host. No migration step exists;
-// a remote host with no key of its own has NO inherited default — a remote
-// session launches bare rather than silently booting under a local
-// profile's config dir (the "never silently lie" rule, docs/hosts.md).
+// Key rule for `Preferences.defaultProfiles`: the map is keyed `<providerId>`.
+// The multi-host SSH feature (branch `extract/hosts-standalone`) also wrote
+// `<hostId>|<providerId>` keys; with the feature out of the app those keys are
+// simply never read again, so no migration runs and an old state.json still
+// loads. A provider with no key has no default: the session launches bare
+// (the "never silently lie" rule).
 
-import { LOCAL_HOST_ID } from './types.js';
-import type { Profile, ProviderId } from './types.js';
+import type { ProviderId } from './types.js';
 
-/** The host a profile lives on — 'local' for every pre-Phase-2 profile. */
-export function profileHost(profile: Pick<Profile, 'hostId'>): string {
-  return profile.hostId ?? LOCAL_HOST_ID;
-}
-
-/** `defaultProfiles` map key: bare providerId locally, `<hostId>|<providerId>` remote. */
-export function defaultProfileKey(hostId: string | undefined, providerId: ProviderId): string {
-  return !hostId || hostId === LOCAL_HOST_ID ? providerId : `${hostId}|${providerId}`;
-}
-
-/** True when `key` names `providerId` on any host (profile-delete cleanup). */
+/** True when `key` names `providerId` (profile-delete cleanup). */
 export function keyMatchesProvider(key: string, providerId: ProviderId): boolean {
-  return key === providerId || key.endsWith(`|${providerId}`);
+  return key === providerId;
 }
 
-/** The default profile id configured for a provider ON A HOST (undefined = launch bare). */
+/** The default profile id configured for a provider (undefined = launch bare). */
 export function resolveDefaultProfileId(
   prefs: { defaultProfiles?: Record<string, string> },
   providerId: ProviderId,
-  hostId?: string,
 ): string | undefined {
-  return prefs.defaultProfiles?.[defaultProfileKey(hostId, providerId)];
+  return prefs.defaultProfiles?.[providerId];
 }

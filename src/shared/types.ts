@@ -6,11 +6,6 @@ import type { ShareMode } from './sharing-types.js';
 export const ZOOM_MIN = 0.75;
 export const ZOOM_MAX = 2.0;
 
-/** The implicit localhost host id. Every `hostId` param defaults to this
- * (per-host providers plan §2): channels and loaders are full-back-compat —
- * pre-existing records normalize to 'local' at load, never at call sites. */
-export const LOCAL_HOST_ID = 'local';
-
 // --- Provider ---
 
 export type ProviderId = 'claude' | 'codex' | 'copilot' | 'gemini' | 'pi' | 'omp' | 'pi-bolt';
@@ -133,9 +128,6 @@ export interface SessionRecord {
   name: string;
   type?: SessionType;
   providerId?: ProviderId;
-  /** Persisted: host this session's provider runs on; absent means 'local'
-   * (normalized at load, per-host providers plan §2). */
-  hostId?: string;
   args?: string;
   /** Custom environment variables (raw `KEY=VALUE` lines) injected into the PTY on spawn. */
   envVars?: string;
@@ -218,63 +210,6 @@ export interface Profile {
   /** True when configDir is the auto-managed path; false when the user supplied a custom path. */
   managed: boolean;
   createdAt: number;
-  /** Persisted: host whose filesystem `configDir` lives on; absent means 'local'
-   * (normalized at load, per-host providers plan §2). */
-  hostId?: string;
-}
-
-// --- Multi-host (Phase 1: Hosts registry) ---
-
-export type HostAuthKind = 'key' | 'password';
-
-export type HostEnrollmentStatus = 'draft' | 'probing' | 'auth-ok' | 'enrolled' | 'partial' | 'failed';
-
-/**
- * A named SSH host from the registry (multi-host Phase 1). Zero secret
- * material: passwords/passphrases live in the safeStorage-backed
- * `host-secrets.json`, managed keys in `<userData>/hosts/<id>/` — this record
- * is safe to log (redacted) and to send over IPC both ways.
- */
-export interface HostRecord {
-  /** crypto.randomUUID(); the only handle the renderer ever sends. */
-  id: string;
-  /** Display name, 1..64 chars (escaped at render; never injected raw). */
-  name: string;
-  user: string;
-  /** RFC-1123 hostname or bracketed IPv6 literal (grammar in ssh-host.ts). */
-  host: string;
-  /** 1..65535; default 22. */
-  port: number;
-  authKind: HostAuthKind;
-  /** Managed keys: finevibe-generated, path derived from id. User keys: absolute path picked by the user. */
-  privateKeyPath?: string;
-  /** True → finevibe owns <userData>/hosts/<id>/id_ed25519. */
-  managedKey: boolean;
-  enrollmentStatus: HostEnrollmentStatus;
-  /** Last failure reason / partial summary (e.g. "provider X missing"). */
-  enrollmentDetail?: string;
-  enrolledAt?: string;
-  lastProbeAt?: string;
-  lastProbeOk?: boolean;
-  /** SHA256 fingerprint pinned at first successful connect (TOFU). Mismatch = hard refuse. */
-  hostKeyFingerprint?: string;
-  /** Prerequisite probe results from enrollment (Phase 2 consumers: provider CLIs, node, git). */
-  prerequisites?: Record<string, { ok: boolean; version?: string; path?: string }>;
-  /** Default folder for new projects on this host (remote-shell cwd, new-project prefill); absent = remote `~`. */
-  defaultFolder?: string;
-  /** True for the fleet memory server (UR-3): the daemon + forwards role, not a new type. */
-  memoryServer?: boolean;
-  /** Identity color (validated `#rrggbb`, shared/host-colors.ts): auto-assigned
-   * round-robin from HOST_PALETTE at creation, editable per host (plan §5). */
-  color?: string;
-  /** Settings-sync bookkeeping (per-host providers plan §4): the providers
-   * pushed, the last push time, and the sha256 of every pushed file keyed by
-   * its `~/`-anchored relPath (drift = remote hash ≠ stored hash). */
-  settingsSync?: {
-    providers: ProviderId[];
-    lastSyncAt?: string;
-    lastSyncHashes?: Record<string, string>;
-  };
 }
 
 export interface ArchivedSession {
@@ -468,10 +403,6 @@ export interface ProjectRecord {
   id: string;
   name: string;
   path: string;
-  /** Persisted: host whose filesystem `path` lives on; absent means 'local'
-   * (normalized at load, per-host providers plan §2/audit T2 #4 — remote
-   * project-scope gates only accept roots recorded for the queried host). */
-  hostId?: string;
   sessions: SessionRecord[];
   activeSessionId: string | null;
   layout: {
@@ -609,10 +540,7 @@ export interface Preferences {
   locale?: Locale;
   /**
    * Per-provider fallback profile, applied when neither the session nor the
-   * project specifies one. Host-scoped keys (shared/profile-keys.ts): the
-   * bare `providerId` is the LOCAL host, `"<hostId>|<providerId>"` a remote
-   * host. A remote host with no key launches bare — it never inherits the
-   * local default, whose config dir does not exist on that machine.
+   * project specifies one.
    */
   defaultProfiles?: Record<string, string>;
   /**
@@ -654,12 +582,6 @@ export interface Preferences {
   showUsageLimits?: boolean;
   keybindings?: Record<string, string>;
   theme?: 'dark' | 'light';
-  /**
-   * Active sidebar host tab (multi-host Phase 2, parent §11 UR-1): scopes the
-   * project list (Active Sessions stays cross-host, per-host plan §5).
-   * Absent = `LOCAL_HOST_ID`; a removed host falls back to Local at render.
-   */
-  activeHostId?: string;
   readinessExcludedProviders?: ProviderId[];
   sidebarViews?: SidebarViews;
   boardCardMetrics?: boolean;
@@ -789,14 +711,6 @@ export interface PersistedState {
   team?: TeamData;
   /** Global, provider-scoped CLI profiles (e.g. Claude work/personal config dirs). */
   profiles?: Profile[];
-  /**
-   * Named SSH hosts (multi-host Phase 1). Optional at the persistence
-   * boundary like `preferences`: normalized once by each loader
-   * (`store.ts` on the main side, `hydrateLoadedState` on the renderer side)
-   * via `validateHostRecordShape`; invalid entries are dropped with a log.
-   * Carries zero secret material (see `src/main/hosts/secrets.ts`).
-   */
-  hosts?: HostRecord[];
 }
 
 // --- AI Readiness ---

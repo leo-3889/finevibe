@@ -89,9 +89,6 @@ const ALLOWLIST: Record<string, string> = {
   'statusTailCache@providers/pi-compatible-transcripts.ts': 'capped:MAX_STATUS_TAIL_CACHE (FIFO evict oldest tail)',
   'textCache@session-deep-search.ts': 'capped:MAX_CACHE_ENTRIES + MAX_CACHE_CHARS (LRU evict oldest)',
   'gateRootCanonicalByPath@store.ts': 'capped:GATE_ROOT_CANONICAL_MAX (FIFO, PA-08 memo)',
-  'connections@hosts/ssh-client.ts': 'capped:MAX_CACHED_CONNECTIONS (FIFO evict oldest ssh2 client; closeConnection drops per host)',
-  'remoteHomeCache@hosts/remote-fs.ts': 'capped:MAX_REMOTE_HOME_CACHE (LRU re-insert on hit; keys are host ids, row 129 home probe memo)',
-  'cache@hosts/secrets.ts': 'capped:MAX_CACHED_SECRETS (LRU; audit row 46 — the ciphertext file is the source, every mutation is a read-modify-write of it)',
   'reviewedSessions@lead-review.ts': 'capped:LEAD_REVIEWED_SESSIONS_MAX (FIFO evict oldest reviewed-session id; one review per session, keys are UI session ids)',
 
   // teardown: cleared on watcher/file stop, session exit, store invalidate,
@@ -108,8 +105,6 @@ const ALLOWLIST: Record<string, string> = {
   'eventReaders@hook-status.ts': 'teardown: cleared on stopHookStatus',
   'eventContinuations@hook-status.ts': 'teardown: cleared on stopHookStatus',
   'knownSessionIds@hook-status.ts': 'teardown: unregisterSession deletes; stop clears',
-  'remoteStatuses@hook-status.ts': 'teardown: unregisterSession deletes; cleanupAll clears (keyed by session, bounded by knownSessionIds)',
-  'remoteHostCooldown@hook-status.ts': 'capped:32 FIFO (REMOTE_HOST_COOLDOWN_MAX); cleanupAll clears',
   'outsideHomeConsent@ipc/fs-domains.ts': 'capped:OUTSIDE_HOME_CONSENT_MAX (FIFO evict oldest consent answer)',
   'enumerateCache@ipc/fs-domains.ts': 'capped:ENUMERATE_CACHE_MAX (LRU + TTL; cleared by invalidateEnumerations)',
   'topFilesCache@ipc/fs-domains.ts': 'capped:TOP_FILES_CACHE_MAX (LRU + TTL; cleared by invalidateEnumerations)',
@@ -121,20 +116,16 @@ const ALLOWLIST: Record<string, string> = {
   'profileInstallMemo@settings-guard.ts': 'teardown: per-profile mtime memo; cleared on consent/settings reset',
 
   // transient: keys mark work in flight and are deleted by the work itself.
-  'REMOTE_WALK_IGNORE@hosts/remote-fs.ts': 'bounded-by-construction: const walk ignore-set, never mutated',
-  'watches@hosts/remote-watch.ts': 'capped:MAX_REMOTE_WATCHES (FIFO evict oldest poll) + MAX_REMOTE_WATCHED_HOSTS (whole oldest host); every interval cleared in stopAllRemoteWatchers',
   'fullDecodes@codex-session-watcher.ts': 'transient: decode in flight; deleted in finally',
   'outsideHomeConsentInFlight@ipc/fs-domains.ts': 'transient: shared dialog promise; deleted on settle',
   'enumerateInFlight@ipc/fs-domains.ts': 'transient: shared walk promise; deleted by its owner run',
   'topFilesScans@ipc/fs-domains.ts': 'transient: shared scan promise; deleted on settle',
   'pendingKills@pty-manager.ts': 'transient: spawn-completion marker; consumed on spawn (inline 100 safety cap)',
   'inFlight@session-deep-search.ts': 'transient: shared read promise; deleted on settle',
-  'toolRefreshInFlight@hosts/enrollment.ts': 'transient: shared host tool-refresh promise; key deleted when the probe settles',
 
   // bounded-by-construction: keys can only come from a small fixed set.
   'MAC_PACKAGE_EXTENSIONS@fs-utils.ts': 'bounded-by-construction: fixed extension list',
   'IGNORE_SEGMENTS@git-watcher.ts': 'bounded-by-construction: fixed segment list',
-  'SESSION_ID_ENV_KEYS@pty-manager.ts': 'bounded-by-construction: two literal env key names',
   'GIT_DIR_FILES@git-watcher.ts': 'bounded-by-construction: fixed file list',
   'prunedBases@launch-session-dir.ts': 'bounded-by-construction: one add per project base, sweep-once marker',
   'states@log-throttle.ts': 'bounded-by-construction: keyed by the 4-member ConsoleMethodName union',

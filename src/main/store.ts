@@ -1,13 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { app } from 'electron';
-import type { PersistedState, Preferences, ProjectRecord, Profile, HostRecord } from '../shared/types';
-import { LOCAL_HOST_ID } from '../shared/types';
-import { validateHostRecordShape, migrateLegacySessionSshHosts } from '../shared/ssh-host';
+import type { PersistedState, Preferences, ProjectRecord } from '../shared/types';
 import { DEFAULT_PREFERENCES } from '../shared/default-preferences';
 import { boundedSet } from './bounded-map';
-import { isManagedKeyPath, isRendererKeyPathAllowed } from './hosts/keys';
 
 export type { SessionRecord, ProjectRecord, Preferences, PersistedState } from '../shared/types';
 
@@ -42,7 +38,6 @@ export function invalidateStateCache(): void {
   gateRootMemo = null;
   gateRootRawPaths = null;
   cliConfigRootsCanonical = null;
-  remoteProjectRoots = null;
   // The write-backoff machine (see writeStateAtomically) is module state
   // too: a forced-failure case must not leave an outage armed that would
   // suppress the next case's leading-edge write.
@@ -93,7 +88,7 @@ function cloneDefaultPreferences(): Preferences {
 /** State returned by {@link loadState}: `preferences` is guaranteed present
  * by the loader's single normalization step, so main-side consumers never
  * need to guard it. */
-export type LoadedState = PersistedState & { preferences: Preferences; hosts: HostRecord[] };
+export type LoadedState = PersistedState & { preferences: Preferences };
 
 function defaultState(): LoadedState {
   return {
@@ -107,7 +102,6 @@ function defaultState(): LoadedState {
     // deepEqual failures under shuffled tests; in production it meant two
     // default-loads sharing mutated nested state).
     preferences: cloneDefaultPreferences(),
-    hosts: [],
   };
 }
 
@@ -210,39 +204,13 @@ export function loadState(): LoadedState {
       }
       projects.push(project);
     }
-    // Hosts normalize once here too (multi-host Phase 1): entries the shared
-    // validator rejects are dropped with a log, never trusted.
-    const hosts: HostRecord[] = [];
-    for (const host of picked.hosts ?? []) {
-      const validated = validateHostRecordShape(host);
-      if (!validated) {
-        console.warn(`Dropped persisted host ${JSON.stringify((host as { id?: string })?.id)}: failed validateHostRecordShape`);
-        continue;
-      }
-      hosts.push(validated);
-    }
-    // Per-host providers plan §2: pre-existing records carry no hostId —
-    // normalize once at load, exactly once (mirrored in the renderer's
-    // hydrateLoadedState), never at call sites.
-    // Legacy sshHost adoption runs FIRST (parent §11 retire tail): a session
-    // tagged with a registry hostname adopts the host id, and every legacy
-    // sshHost key is stripped here — the field is gone from SessionRecord, so
-    // old state.json loads safely and the retired spelling never reaches the
-    // renderer or a later save. Unregistered/ambiguous targets get no hostId;
-    // the normalization below pins them to LOCAL_HOST_ID.
-    migrateLegacySessionSshHosts(projects, hosts);
-    for (const project of projects) {
-      if (!project.hostId) project.hostId = LOCAL_HOST_ID;
-      project.sessions = project.sessions.map((s) => (s.hostId ? s : { ...s, hostId: LOCAL_HOST_ID }));
-    }
-    const profiles: Profile[] | undefined = picked.profiles?.map((p) => (p.hostId ? p : { ...p, hostId: LOCAL_HOST_ID }));
+    // Any pre-existing shape these loaders used to default has its own
+    // normalizer above; there is no host normalization anymore.
     // Single documented default (P2-84): normalize once here, never at call
     // sites. Spread (not a cast) so the type system checks the result.
     const normalized: LoadedState = {
       ...picked,
       projects,
-      hosts,
-      ...(profiles ? { profiles } : {}),
       preferences: picked.preferences ?? cloneDefaultPreferences(),
     };
     stateCache = normalized;
@@ -276,8 +244,6 @@ function stateFileIsNewer(candidate: string, reference: string): boolean {
 // renderer's `beforeunload` `store:save-sync`; that flush serializes the whole
 // state including the geometry loaded at boot, so ungrafted it rewrote the
 // previous launch's bounds over the fresh ones on every quit.
-// Rows 31/34: `hosts` joins it too — same whole-state write, but the payload is
-// untrusted input there, not just a stale copy (see graftMainOwnedHosts).
 function graftMainOwnedState(state: PersistedState): void {
   if (!stateCache) {
     // SA-P1-1: only reload when there IS a persisted state. With no cache and
@@ -286,10 +252,6 @@ function graftMainOwnedState(state: PersistedState): void {
     // never overwritten by the defaults loadState would return.
     if (fs.existsSync(STATE_FILE) || fs.existsSync(`${STATE_FILE}.tmp`)) loadState();
   }
-  // Rows 31/34: hosts need the same treatment even on a fresh install, where
-  // "no authoritative record" is itself the answer (see graftMainOwnedHosts),
-  // so this runs before the preferences guard below.
-  graftMainOwnedHosts(state);
   if (!state.preferences) return;
   const authoritative = stateCache?.preferences;
   if (!authoritative) return;
@@ -305,85 +267,6 @@ function graftMainOwnedState(state: PersistedState): void {
   else delete state.windowBounds;
 }
 
-/**
- * Rows 31/34 bypass (found in the `9801edb6` review): the renderer persists the
- * WHOLE state — `hosts` included (`serializeForSave` spreads `...state`) — and
- * `sanitizePersistedState` (ipc-handlers) filters only `preferences`, so a
- * compromised frame could rewrite a host record wholesale. Two of its fields
- * cost more than a stale display name: `managedKey: true` on a record whose
- * `privateKeyPath` is `~/.ssh/id_ed25519` makes `deleteHost` unlink a foreign
- * key, and `enrollmentStatus: 'enrolled'` skips the enrollment machine that
- * `hosts:openShell` / remote-fs gate on.
- *
- * So, per host matched by id, main re-asserts what main owns — the complement of
- * `HOST_EDITABLE_FIELDS` (ipc/hosts-domains.ts) that actually matters here.
- * `managedKey` is DERIVED from the path exactly like `gateKeyPatch` does (row 31:
- * it is a property of the path, never of the payload), and a `privateKeyPath`
- * that CHANGED must pass the same containment gate `hosts:update` applies (row
- * 34); one that fails keeps the stored value instead of steering main's key read.
- *
- * A host id main never created cannot have come from the add-host wizard (that
- * flow calls `hosts:create`, which persists main-side), so it is kept — the two
- * rules above already make its read and its unlink safe — but it starts as a
- * fresh `createHost` record does: `draft`, unpinned, unprobed.
- *
- * Registry MEMBERSHIP is main-owned too (phantom-host bug, remote1): the renderer
- * persists the whole state from its boot-time `store:load` snapshot, and a host
- * added later (Settings → Hosts, `hosts:create`) never enters that snapshot, so
- * the next renderer persist carried `hosts: []` (or the pre-add list). The old
- * empty-list early return treated that as "nothing to graft" and wrote the
- * shortened list through `stateCache` + disk: main's registry — and the record
- * `gateHost`/`hosts:openShell` read — disappeared while the sidebar's tab (fed
- * by the separate `hosts:list` cache, refreshed only on `hosts:status`) stayed
- * on screen, giving a tab whose every verb answers `Unknown host <id>`.
- * Hosts are added and removed only through `hosts:create` / `hosts:delete`, both
- * main-side, so a payload listing fewer hosts than main has is a stale copy,
- * never a deletion: every record main has and the payload lacks goes back in.
- */
-function graftMainOwnedHosts(state: PersistedState): void {
-  const authoritative = stateCache?.hosts ?? [];
-  const hosts = state.hosts ?? [];
-  const userData = app.getPath('userData');
-  const known = new Map(authoritative.map((host) => [host.id, host]));
-  const listed = new Set<string>();
-  for (const host of hosts) {
-    // Garbage entries (a payload is not the store grammar) are left alone here;
-    // `loadState`'s `validateHostRecordShape` is what drops them.
-    if (!host || typeof host !== 'object') continue;
-    listed.add(host.id);
-    const stored = known.get(host.id);
-    const storedPath = stored?.privateKeyPath;
-    if (host.privateKeyPath !== storedPath
-      && !isRendererKeyPathAllowed(userData, typeof host.privateKeyPath === 'string' ? host.privateKeyPath : '')) {
-      if (storedPath === undefined) delete host.privateKeyPath;
-      else host.privateKeyPath = storedPath;
-    }
-    host.managedKey = typeof host.privateKeyPath === 'string' && isManagedKeyPath(userData, host.privateKeyPath);
-    if (!stored) {
-      host.enrollmentStatus = 'draft';
-      delete host.enrollmentDetail;
-      delete host.enrolledAt;
-      delete host.lastProbeAt;
-      delete host.lastProbeOk;
-      delete host.hostKeyFingerprint;
-      delete host.prerequisites;
-      continue;
-    }
-    host.enrollmentStatus = stored.enrollmentStatus;
-    host.enrollmentDetail = stored.enrollmentDetail;
-    host.enrolledAt = stored.enrolledAt;
-    host.lastProbeAt = stored.lastProbeAt;
-    host.lastProbeOk = stored.lastProbeOk;
-    host.hostKeyFingerprint = stored.hostKeyFingerprint;
-    host.prerequisites = stored.prerequisites;
-  }
-  // Re-assert membership: main's records the payload never mentioned.
-  for (const host of authoritative) {
-    if (!listed.has(host.id)) hosts.push(host);
-  }
-  state.hosts = hosts;
-}
-
 export function saveState(state: PersistedState): void {
   // S1-02: main is the ONLY writer of the main-owned keys (see
   // graftMainOwnedState). The renderer serializes its WHOLE state -
@@ -395,7 +278,7 @@ export function saveState(state: PersistedState): void {
   lastState = state;
   // P2-84: the cache is LoadedState; a writer's raw state normalizes to
   // the loader's single documented default on the way in.
-  stateCache = { ...state, hosts: state.hosts ?? [], preferences: state.preferences ?? cloneDefaultPreferences() };
+  stateCache = { ...state, preferences: state.preferences ?? cloneDefaultPreferences() };
   knownProjectPaths = deriveGateRoots(state.projects);
   // ENOSPC storm guard (workstation, 2026-10-23): the disk is failing, so
   // the single backoff timer (see writeStateAtomically) owns retries — no
@@ -617,22 +500,6 @@ function deriveGateRoots(projects: ProjectRecord[]): string[] {
 }
 let knownProjectPaths: string[] | null = null;
 
-// Coherence Phase 3 (docs/hosts.md): remote project roots, for the main-side
-// belt that refuses local git/fs sinks on paths that belong to a host.
-function deriveRemoteProjectRoots(projects: PersistedState['projects']): Array<{ path: string; hostId: string }> {
-  return projects
-    .filter((p) => typeof p.hostId === 'string' && p.hostId && p.hostId !== 'local')
-    .map((p) => ({ path: p.path, hostId: p.hostId as string }));
-}
-let remoteProjectRoots: Array<{ path: string; hostId: string }> | null = null;
-
-export function getRemoteProjectRoots(): Array<{ path: string; hostId: string }> {
-  if (remoteProjectRoots === null) {
-    remoteProjectRoots = deriveRemoteProjectRoots(loadState().projects);
-  }
-  return remoteProjectRoots;
-}
-
 export function getKnownProjectPaths(): string[] {
   if (knownProjectPaths === null) {
     knownProjectPaths = deriveGateRoots(loadState().projects);
@@ -666,9 +533,8 @@ export function saveStateSync(state: PersistedState): void {
   // S1-02: same graft as saveState via the shared helper (SA-P2-7) — the
   // renderer's beforeunload flush is a whole-state write too.
   graftMainOwnedState(state);
-  stateCache = { ...state, hosts: state.hosts ?? [], preferences: state.preferences ?? cloneDefaultPreferences() };
+  stateCache = { ...state, preferences: state.preferences ?? cloneDefaultPreferences() };
   knownProjectPaths = deriveGateRoots(state.projects);
-  remoteProjectRoots = deriveRemoteProjectRoots(state.projects);
   // A synchronous write is a disk write: it opens the throttle window for
   // the leading-edge check in saveState.
   lastSaveAt = Date.now();
