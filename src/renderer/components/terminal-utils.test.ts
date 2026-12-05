@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockMatchesAnyShortcut, mockMatchEvent, mockPlatform, mockPreferences, mockActiveSession, webglState } = vi.hoisted(() => ({
@@ -1658,4 +1659,25 @@ describe('createResizeCoalescer() (row 121)', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+});
+
+
+// The registry maps each live Terminal to its WebglAddon; a dispose without a
+// release leaks the addon and its GPU context for the whole app lifetime, and
+// no runtime test can see it (the map is module state, the leak is silent).
+describe('renderer registry release order', () => {
+  it.each(['./project-terminal.ts', './remote-terminal-pane.ts', './terminal-pane.ts'])(
+    'releases every terminal before disposing it in %s', (file) => {
+      const src = readFileSync(new URL(file, import.meta.url), 'utf8');
+      let prevDispose = -1;
+      let seen = 0;
+      for (const m of src.matchAll(/instance\.terminal\.dispose\(\)/g)) {
+        const release = src.lastIndexOf('releaseTerminalRenderer(', m.index);
+        expect(release, `dispose at offset ${m.index} has no releaseTerminalRenderer before it`).toBeGreaterThan(prevDispose);
+        prevDispose = m.index;
+        seen++;
+      }
+      expect(seen).toBeGreaterThan(0);
+    },
+  );
 });
