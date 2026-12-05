@@ -2,7 +2,7 @@
  * Row 26 slice 5: the fs IPC domain — 17 registrations plus the gate, consent
  * and enumeration machinery that only they use.
  *
- * Seam contract (leaf-domains.ts / hosts-domains.ts): channels stay STRING
+ * Seam contract (leaf-domains.ts / support-domains.ts): channels stay STRING
  * LITERALS so ipc-channel-parity.test.ts keeps pinning both ends, bodies are a
  * verbatim move, and nothing imports back into `ipc-handlers.ts`.
  *
@@ -11,9 +11,9 @@
  * them is fs-private — the read/enumerate gates, the home-outside consent
  * cache, the project-file enumeration caches and the top-files scan — so they
  * MOVE with the handlers instead of arriving as injected getters (a Map passed
- * in as a "getter" is the same coupling with an extra hop). The two gates the
- * git/pty side shares, `isWithinKnownProject` and `remoteProjectOwnerOf`, live
- * in project-gates.ts; `safeOn` lives in ./safe-on.ts. `invalidateEnumerations`
+ * in as a "getter" is the same coupling with an extra hop). The gate the
+ * git/pty side shares, `isWithinKnownProject`, lives in project-gates.ts;
+ * `safeOn` lives in ./safe-on.ts. `invalidateEnumerations`
  * is exported for the git:changed subscription that stays in ipc-handlers.ts.
  */
 import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
@@ -364,12 +364,7 @@ function rankFilesByQuery(files: string[], _cwd: string, query: string): string[
   return [...exact, ...startsWith, ...nameContains, ...pathContains];
 }
 
-// R2 Phase 4a: the same cache serves remote enumerations under the key
-// `${hostId}|${cwd}` (a remote cwd must never share a key with the local
-// mirror-path string). The generation counter is local-git-driven; a local
-// git:changed bump merely costs a remote project one extra re-walk after its
-// TTL — cheaper than a second cache family, and remote trees have no watcher
-// anyway (docs/hosts.md).
+// The cache key is the project's resolved cwd (see getCachedProjectFiles).
 async function getCachedFiles(key: string, loader: () => Promise<string[]>): Promise<string[]> {
   const hit = enumerateCache.get(key);
   if (hit && Date.now() - hit.at < ENUMERATE_TTL_MS) {

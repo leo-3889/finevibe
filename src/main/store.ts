@@ -129,7 +129,12 @@ function parseStateJson(raw: string): PersistedState {
  * the recovery chain below (never silently: the reset is the warn). A future
  * version bump adds its step HERE (`if (parsed.version === 2) return
  * migrateV2(parsed)`), not in loadState's control flow. Refusing, not
- * booting on a shape this build cannot interpret, is the current contract. */
+ * booting on a shape this build cannot interpret, is the current contract.
+ *
+ * VERSION migration only. A pre-extraction `version: 1` file (one written
+ * while the multi-host feature existed) is the CURRENT version and needs no
+ * step here; its retired keys are stripped in `loadState` — see
+ * {@link dropLegacyHostKeys}. */
 function migrateState(parsed: PersistedState): PersistedState | null {
   if (parsed.version === 1) return parsed;
   console.warn(
@@ -147,6 +152,42 @@ function readGoodState(): PersistedState | undefined {
     return parsed.version === 1 ? parsed : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** View a persisted record as the string-keyed object it came off JSON.parse
+ * as. SAFETY: these records are plain objects, so string keys are exactly what
+ * they can contain; the keys reached through here are only ever deleted, never
+ * read or written, and deleting an absent key is a no-op. The double cast is
+ * needed because the record types no longer declare those keys (no index
+ * signature, so a direct assertion is not comparable). */
+const legacyView = <T,>(record: T): Record<string, unknown> =>
+  record as unknown as Record<string, unknown>;
+
+/** OPEN-14: delete the keys the retired multi-host feature wrote — `hosts`,
+ * `preferences.activeHostId`, and `hostId`/`sshHost` on profiles, projects and
+ * sessions. The types no longer declare them, and every main-side writer
+ * serializes the load cache, so a pre-extraction state.json read and re-saved
+ * by this process used to put them back on disk.
+ *
+ * Tolerant by design: such a file is a VALID file, nothing here can fail, and
+ * NO record is ever dropped. A former remote project or profile is kept and
+ * reinterpreted as local — which is exactly what deleting its host key means.
+ * The files the feature left on disk are separate and stay: the
+ * `host-secrets.json` in `~/.finevibe` and `<userData>/hosts/<id>/id_ed25519`
+ * (documented in docs/session-lifecycle.md; deleting user key material is not a
+ * load path's job). */
+function dropLegacyHostKeys(state: LoadedState): void {
+  const strip = (record: Record<string, unknown>): void => {
+    delete record.hostId;
+    delete record.sshHost;
+  };
+  delete legacyView(state).hosts;
+  delete legacyView(state.preferences).activeHostId;
+  for (const profile of state.profiles ?? []) strip(legacyView(profile));
+  for (const project of state.projects) {
+    strip(legacyView(project));
+    for (const session of project.sessions) strip(legacyView(session));
   }
 }
 
@@ -204,15 +245,18 @@ export function loadState(): LoadedState {
       }
       projects.push(project);
     }
-    // Any pre-existing shape these loaders used to default has its own
-    // normalizer above; there is no host normalization anymore.
-    // Single documented default (P2-84): normalize once here, never at call
-    // sites. Spread (not a cast) so the type system checks the result.
+    // Single documented preferences default (P2-84): normalize once here, never
+    // at call sites. Spread (not a cast) so the type system checks the result.
     const normalized: LoadedState = {
       ...picked,
       projects,
       preferences: picked.preferences ?? cloneDefaultPreferences(),
     };
+    // OPEN-14: after the shape is complete (preferences present, projects a real
+    // array) and BEFORE the cache write, so no main-side save can re-persist
+    // the retired host keys. Takes the whole merged state: record-level keys
+    // survive the project loop above verbatim.
+    dropLegacyHostKeys(normalized);
     stateCache = normalized;
     return normalized;
   }

@@ -177,6 +177,48 @@ describe('loadState', () => {
     mockReadFileSync.mockReturnValue('\uFEFF');
     expect(loadState()).toEqual(makeDefaultState());
   });
+
+  it('drops the retired multi-host keys from a pre-extraction state.json (OPEN-14)', () => {
+    // The multi-host feature is gone and the types no longer declare its keys.
+    // Such a file is a VALID file: every record is kept and reinterpreted as
+    // local, only the keys are deleted. The bug was the SECOND half — main
+    // serialized the load cache, so a read + re-save wrote the keys back.
+    const legacy = {
+      version: 1,
+      hosts: [{ id: 'h1', name: 'lab' }],
+      profiles: [{ id: 'pr1', name: 'work', providerId: 'claude', configDir: '/c', managed: true, createdAt: 1, hostId: 'h1', sshHost: 'lab@10.0.0.5' }],
+      projects: [{
+        id: 'p1',
+        name: 'Lab box',
+        path: '/test',
+        hostId: 'h1',
+        sessions: [{ id: 's1', name: 'remote', hostId: 'h1', sshHost: 'lab@10.0.0.5' }],
+        activeSessionId: 's1',
+        layout: { mode: 'tabs', splitPanes: [], splitDirection: 'horizontal' },
+      }],
+      activeProjectId: 'p1',
+      preferences: { ...DEFAULT_PREFERENCES, activeHostId: 'h1' },
+    };
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify(legacy));
+
+    const loaded = loadState();
+    // Nothing dropped: the former remote project survives, path and session and
+    // profile ids and all, as an ordinary local record.
+    expect(loaded.projects.map((p) => [p.id, p.path])).toEqual([['p1', '/test']]);
+    expect(loaded.projects[0].sessions.map((s) => s.id)).toEqual(['s1']);
+    expect(loaded.activeProjectId).toBe('p1');
+    expect(loaded.profiles?.map((p) => p.id)).toEqual(['pr1']);
+    // The keys are gone at every level. Asserted on the serialized form because
+    // the types declare none of them, so a property assertion will not compile.
+    const serialized = JSON.stringify(loaded);
+    for (const key of ['"hosts"', '"activeHostId"', '"hostId"', '"sshHost"']) {
+      expect(serialized).not.toContain(key);
+    }
+    // The re-save: every main-side writer goes through this same cache object.
+    saveState(loaded);
+    expect(String(mockWriteSync.mock.calls[0][1])).not.toContain('hostId');
+  });
 });
 
 describe('saveState', () => {
