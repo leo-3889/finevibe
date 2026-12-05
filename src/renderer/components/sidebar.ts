@@ -407,6 +407,17 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
     showProjectContextMenu(e.clientX, e.clientY, project);
   });
 
+  // Reorder stays inside one favorite group (OPEN-15): the render order pins favorited
+  // projects above the rest, so a row from the other group has no position the stored
+  // array could be reordered into — the drop would be a no-op or a mutation with no
+  // visual result. DataTransfer payloads are not readable during dragover, so the
+  // dragged row is taken from the .dragging element dragstart marks.
+  const crossesFavoriteGroup = (draggedId: string | undefined): boolean => {
+    if (!draggedId) return false;
+    const dragged = appState.projects.find((p) => p.id === draggedId);
+    return !!dragged && (dragged.favorite === true) !== (project.favorite === true);
+  };
+
   el.addEventListener('dragstart', (e) => {
     if (renamingProjectId === project.id) {
       e.preventDefault();
@@ -419,6 +430,9 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
 
   el.addEventListener('dragover', (e) => {
     if (el.classList.contains('dragging')) return;
+    if (crossesFavoriteGroup(
+      projectListEl.querySelector<HTMLElement>('.project-item.dragging')?.dataset.projectId,
+    )) return;
     e.preventDefault();
     e.dataTransfer!.dropEffect = 'move';
     const rect = el.getBoundingClientRect();
@@ -440,6 +454,7 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
     el.classList.remove('drag-over-top', 'drag-over-bottom');
     const draggedId = e.dataTransfer!.getData('text/plain');
     if (!draggedId || draggedId === project.id) return;
+    if (crossesFavoriteGroup(draggedId)) return;
 
     const fromIndex = appState.projects.findIndex(p => p.id === draggedId);
     if (fromIndex === -1) return;

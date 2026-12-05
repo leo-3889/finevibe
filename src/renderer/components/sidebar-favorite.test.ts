@@ -50,6 +50,27 @@ function rowFor(projectId: string): HTMLElement {
   return document.querySelector(`.project-item[data-project-id="${projectId}"]`) as HTMLElement;
 }
 
+// jsdom has no DragEvent, and the handlers only need the two DataTransfer methods
+// they call plus clientY. Rects are all-zero in jsdom, so clientY 0 lands on the
+// bottom half of a row: the indicator under test is always drag-over-bottom.
+function createTransfer() {
+  let payload = '';
+  return {
+    effectAllowed: '',
+    dropEffect: '',
+    setData: (_type: string, value: string) => { payload = value; },
+    getData: () => payload,
+  };
+}
+
+function fireDrag(el: HTMLElement, type: string, dataTransfer: ReturnType<typeof createTransfer>) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'dataTransfer', { value: dataTransfer });
+  Object.defineProperty(event, 'clientY', { value: 0 });
+  el.dispatchEvent(event);
+  return event;
+}
+
 function stubShell() {
   document.body.innerHTML = '';
   for (const id of IDS) {
@@ -154,5 +175,45 @@ describe('project favorite toggle', () => {
       projects: Array<{ id: string; favorite?: boolean }>;
     };
     expect(payload.projects.find((proj) => proj.id === p.id)!.favorite).toBe(true);
+  });
+
+  it('offers no drop target on a row from the other favorite group', async () => {
+    const { appState } = await setup();
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    appState.setActiveProject(null);
+    (rowFor(b.id).querySelector('.project-favorite') as HTMLButtonElement).click();
+    // Stored [A, B] renders [B, A]: dragging A above B has nowhere to land.
+    const stored = () => appState.projects.map((p) => p.id);
+    expect(stored()).toEqual([a.id, b.id]);
+
+    const transfer = createTransfer();
+    fireDrag(rowFor(a.id), 'dragstart', transfer);
+    const target = rowFor(b.id);
+    const over = fireDrag(target, 'dragover', transfer);
+
+    expect(over.defaultPrevented).toBe(false);
+    expect(target.classList.contains('drag-over-bottom')).toBe(false);
+    expect(target.classList.contains('drag-over-top')).toBe(false);
+    fireDrag(target, 'drop', transfer);
+    expect(stored()).toEqual([a.id, b.id]);
+  });
+
+  it('still reorders inside the same favorite group', async () => {
+    const { appState } = await setup();
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    appState.setActiveProject(null);
+
+    const transfer = createTransfer();
+    fireDrag(rowFor(a.id), 'dragstart', transfer);
+    const target = rowFor(c.id);
+    const over = fireDrag(target, 'dragover', transfer);
+
+    expect(over.defaultPrevented).toBe(true);
+    expect(target.classList.contains('drag-over-bottom')).toBe(true);
+    fireDrag(target, 'drop', transfer);
+    expect(appState.projects.map((p) => p.id)).toEqual([b.id, c.id, a.id]);
   });
 });
