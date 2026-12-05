@@ -88,6 +88,7 @@
 #sidebar.collapsed .project-row:not(.active),
 #sidebar.collapsed .project-main,
 #sidebar.collapsed .project-session-count,
+#sidebar.collapsed .project-favorite,
 #sidebar.collapsed .project-profile-badge,
 #sidebar.collapsed .project-delete,
 #sidebar.collapsed .project-panel,
@@ -509,6 +510,36 @@
   font-size: 11px;
   font-weight: 600;
   text-align: center;
+}
+
+/* Favorite toggle left of the count. Star glyph idiom from the session
+   bookmark (★/☆); hidden until hover/focus like .project-delete, but a set
+   favorite stays visible; --bookmark is the existing gold favorite state. */
+.project-item .project-favorite {
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: color 0.15s, opacity 0.15s;
+}
+
+.project-item:hover .project-favorite,
+.project-item .project-favorite:focus-visible,
+.project-item .project-favorite.on {
+  opacity: 1;
+}
+
+.project-item .project-favorite.on {
+  color: var(--bookmark);
+}
+
+.project-item .project-favorite:hover {
+  color: var(--accent);
 }
 
 .project-item.active .project-session-count {

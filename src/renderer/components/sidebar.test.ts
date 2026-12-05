@@ -213,8 +213,8 @@ describe('projectRenderOrder', () => {
     return sidebar.projectRenderOrder;
   }
 
-  function proj(id: string) {
-    return { id } as any;
+  function proj(id: string, favorite = false) {
+    return { id, favorite } as any;
   }
 
   it('preserves project order — the active project is not pinned to the top', async () => {
@@ -242,5 +242,27 @@ describe('projectRenderOrder', () => {
   it('returns an empty plan for no projects', async () => {
     const projectRenderOrder = await load();
     expect(projectRenderOrder([], null)).toEqual([]);
+  });
+
+  it('sorts favorited projects above the rest; stored order is preserved inside each group', async () => {
+    const projectRenderOrder = await load();
+    const projects = [proj('a'), proj('b', true), proj('c'), proj('d', true)];
+    const plan = projectRenderOrder(projects, 'c');
+    // Stable on the favorite flag alone: b before d, a before c — no other rule.
+    expect(plan.map((e) => e.project.id)).toEqual(['b', 'd', 'a', 'c']);
+    expect(plan.map((e) => e.isActive)).toEqual([false, false, false, true]);
+  });
+
+  it('treats an absent favorite field as not favorited (old records)', async () => {
+    const projectRenderOrder = await load();
+    const plan = projectRenderOrder([{ id: 'a' }, { id: 'b', favorite: true }] as any, null);
+    expect(plan.map((e) => e.project.id)).toEqual(['b', 'a']);
+  });
+
+  it('does not mutate the caller\'s array — stored order stays the drag-and-drop truth', async () => {
+    const projectRenderOrder = await load();
+    const projects = [proj('a', true), proj('b')];
+    projectRenderOrder(projects, null);
+    expect(projects.map((p) => p.id)).toEqual(['a', 'b']);
   });
 });

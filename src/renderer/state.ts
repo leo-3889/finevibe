@@ -505,6 +505,22 @@ class AppState {
     this.emit('project-changed');
   }
 
+  /**
+   * Flip the project's sidebar favorite flag. Clearing deletes the key so an
+   * unfavorited project keeps the exact pre-feature record shape. Persistence
+   * rides the whole-state `store:save` path, which allowlists `preferences`
+   * keys only — an additive project field flows through with no main-side
+   * change (the setProjectLead contract).
+   */
+  toggleProjectFavorite(projectId: string): void {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) return;
+    if (project.favorite) delete project.favorite;
+    else project.favorite = true;
+    this.persist();
+    this.emit('project-changed');
+  }
+
   addPlanSession(
     projectId: string,
     name: string,

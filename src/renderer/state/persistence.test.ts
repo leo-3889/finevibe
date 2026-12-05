@@ -78,6 +78,23 @@ describe('serializeForSave', () => {
     const out = serializeForSave(state);
     expect(out.profiles).toEqual(state.profiles);
   });
+
+  it('round-trips project.favorite through serialize → JSON → hydrate', () => {
+    // The whole favorite contract: the field must survive the persist path
+    // (serializeForSave spreads projects, sanitizePersistedState filters only
+    // preferences) and the load path (hydrate normalizes, never strips).
+    const state = baseState({});
+    state.projects[0].favorite = true;
+    const round = JSON.parse(JSON.stringify(serializeForSave(state))) as PersistedState;
+    hydrateLoadedState(round, {} as Preferences);
+    expect(round.projects[0].favorite).toBe(true);
+  });
+
+  it('leaves a project record without `favorite` key-free (old state.json loads unchanged)', () => {
+    const round = JSON.parse(JSON.stringify(serializeForSave(baseState({})))) as PersistedState;
+    hydrateLoadedState(round, {} as Preferences);
+    expect('favorite' in round.projects[0]).toBe(false);
+  });
 });
 
 describe('serializeForSave predefined-cache eviction (C4TM-07)', () => {

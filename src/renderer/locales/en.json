@@ -54,6 +54,8 @@
     "defaultProfileOption": "Default",
     "profileTooltip": "Coding tool and default profile",
     "removeProjectTooltip": "Remove project",
+    "addFavoriteTooltip": "Mark project as favorite",
+    "removeFavoriteTooltip": "Remove project from favorites",
     "overview": "Overview",
     "kanban": "Kanban",
     "sessions": "Sessions",

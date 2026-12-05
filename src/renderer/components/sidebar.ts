@@ -223,16 +223,21 @@ function render(): void {
 }
 
 /**
- * Render plan for the project list: every project in its stored
- * (user-reorderable) order, each flagged `isActive` when it is the current
- * project. The active project is marked **in place** — it is never pinned to
- * the top, so selecting a project does not reorder the list.
+ * Render plan for the project list: favorited projects first, then every
+ * project in its stored (user-reorderable) order. The sort is stable on the
+ * favorite flag alone — the favorites group and the rest each keep their
+ * exact stored order, and the active project is marked **in place** (never
+ * pinned to the top), so selecting a project does not reorder the list and
+ * drag-and-drop indices (which address the stored array) stay valid.
  */
 export function projectRenderOrder(
   projects: ProjectRecord[],
   activeProjectId: string | null,
 ): Array<{ project: ProjectRecord; isActive: boolean }> {
-  return projects.map((project) => ({ project, isActive: project.id === activeProjectId }));
+  // Stable sort on one boolean (V8's Array#sort preserves relative order).
+  return [...projects]
+    .sort((a, b) => Number(b.favorite === true) - Number(a.favorite === true))
+    .map((project) => ({ project, isActive: project.id === activeProjectId }));
 }
 
 /**
@@ -369,6 +374,14 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
   const countPill = project.sessions.length
     ? `<span class="project-session-count">${project.sessions.length}</span>`
     : '';
+  // Favorite toggle, immediately left of the count. Star glyph + fill swap
+  // follow the session-bookmark idiom (sessions-widget); aria-pressed carries
+  // the state for assistive tech since the glyph is decorative.
+  const favLabel = t(project.favorite ? 'sidebar.removeFavoriteTooltip' : 'sidebar.addFavoriteTooltip');
+  const favoriteBtn =
+    `<button type="button" class="project-favorite${project.favorite ? ' on' : ''}"` +
+    ` aria-pressed="${project.favorite ? 'true' : 'false'}"` +
+    ` title="${esc(favLabel)}" aria-label="${esc(favLabel)}">${project.favorite ? '★' : '☆'}</button>`;
   // The badge node is rendered on every row, empty ones hidden by `:empty`, so
   // activating a project without a list rebuild still leaves a node to repaint.
   // Content is filled in below from DOM nodes, never interpolated here.
@@ -383,6 +396,7 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
       <div class="project-path">${esc(project.path)}</div>
     </div>
     ${profileBadge}
+    ${favoriteBtn}
     ${countPill}
     <span class="project-delete" title="${esc(t('sidebar.removeProjectTooltip'))}">&times;</span>
   `;
@@ -400,6 +414,14 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
 
   el.querySelector('.project-delete')!.addEventListener('click', () => {
     confirmRemoveProject(project);
+  });
+
+  // stopPropagation like the neighbouring action buttons: favoriting a row
+  // must not activate it (the full re-render from project-changed repaints
+  // the star and the new list order).
+  el.querySelector('.project-favorite')!.addEventListener('click', (e) => {
+    e.stopPropagation();
+    appState.toggleProjectFavorite(project.id);
   });
 
   el.addEventListener('contextmenu', (e) => {

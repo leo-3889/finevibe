@@ -496,6 +496,9 @@ export interface ProjectRecord {
   githubLastSeen?: Record<string, string>;
   /** Hover-to-group tab clusters; absent on projects that never grouped anything (no migration needed). */
   tabGroups?: TabGroupRecord[];
+  /** Sidebar favorite: sorts above non-favorited projects. Absent = not
+   * favorited (old state.json files load unchanged); truthiness of the star, never a tri-state. */
+  favorite?: boolean;
   /** Team-lead persona (team-lead-persona-plan M1); absent = feature off. */
   lead?: ProjectLead;
   /** Lead verdicts for sessions with no board card (team-lead-persona-plan M2/I2) —

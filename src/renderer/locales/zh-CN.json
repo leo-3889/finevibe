@@ -54,6 +54,8 @@
     "defaultProfileOption": "默认",
     "profileTooltip": "编码工具与默认配置文件",
     "removeProjectTooltip": "移除项目",
+    "addFavoriteTooltip": "收藏项目",
+    "removeFavoriteTooltip": "取消收藏项目",
     "overview": "概览",
     "kanban": "看板",
     "sessions": "会话",
