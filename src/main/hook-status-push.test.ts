@@ -82,17 +82,55 @@ function flushPushWindow(): void {
 }
 
 /**
- * Run the safety-net sweep. It is async (`fs.promises` readdir, then the
- * bounded stat batch), so a delivery lands several microtasks after the tick —
- * hence the trailing 0 ms pumps. The push lane is fully synchronous, so
- * `flushPushWindow` needs no pump at all: that asymmetry is the proof the push
- * tests are built on.
+ * One REAL event-loop turn. The hoisted block runs at module load — before any
+ * `vi.useFakeTimers()` — so it captures the un-patched `setImmediate` (the file
+ * never fakes it, but binding it directly is cheaper than trusting that).
+ *
+ * Fake timers cannot yield to the libuv poll phase, and that is exactly where
+ * the sweep's `fs.promises` completions land; this is the only drive that can
+ * observe them.
  */
+const realTurn = vi.hoisted(() => {
+  const immediate = globalThis.setImmediate;
+  return (): Promise<void> => new Promise<void>((resolve) => { immediate(resolve); });
+});
+
+/**
+ * Ceiling on the real-I/O wait, in REAL milliseconds (`process.hrtime`, not the
+ * faked `Date`). Bound by elapsed time, never by turn count: a turn is not a
+ * fixed cost — `setTimeout(…, 1)` measured ~10 ms/turn here (Windows clock
+ * granularity), which turned a "1.5 s" budget into a 15 s hang. A `setImmediate`
+ * turn is sub-millisecond, so the loop costs what the fs takes, not the OS timer
+ * quantum.
+ */
+const REAL_IO_BUDGET_MS = 2000;
+
+/** Fire the safety-net sweep's tick. Async because that tick starts real fs
+ * work — asserting on its result needs `settle()` as well. */
 async function runSweep(ms: number): Promise<void> {
-  // Drain generously: one sweep chains readdir → batched stats → per-file
-  // reads; a short drain leaves pollInFlight=true and the NEXT test's tick is
-  // swallowed by the in-flight guard (PA-09 flake, review a922ffa0).
-  for (let i = 0; i < 25; i++) await vi.advanceTimersByTimeAsync(i === 0 ? ms : 0);
+  await vi.advanceTimersByTimeAsync(ms);
+}
+
+/**
+ * Wait for the fs work the tick started.
+ *
+ * A sweep is `await fs.promises.readdir` → batched `await fs.promises.stat`, and
+ * those completions are real I/O events, not microtasks. The drive this replaces
+ * — one `advanceTimersByTimeAsync(ms)` then 25 pumps of 0 ms — handed the event
+ * loop only a few hundred ms of real time, so on a loaded machine the readdir
+ * was still in flight when the assertion ran: "expected [] to deeply equal
+ * [Array(1)]" at the pre-fix :231 and :260 (PA-09), red single-shot, green on
+ * re-run. That is a test-side observation race, not a production race: the sweep
+ * is correct, only its drive was racing. Machine load now changes how long the fs
+ * takes, never the outcome.
+ *
+ * No extra fake time is advanced while waiting, so "the push window delivered
+ * nothing" stays exactly as provable as before: `flushPushWindow` still needs no
+ * pump at all, and that asymmetry is what the push tests are built on.
+ */
+async function settle(delivered: () => boolean): Promise<void> {
+  const deadline = process.hrtime.bigint() + BigInt(REAL_IO_BUDGET_MS) * 1_000_000n;
+  while (!delivered() && process.hrtime.bigint() < deadline) await realTurn();
 }
 
 function sendsFor(channel: string): unknown[][] {
@@ -228,6 +266,7 @@ describe('hook-status push lane (row 18)', () => {
     expect(sent).toEqual([]);
 
     await runSweep(SAFETY_NET_POLL_MS);
+    await settle(() => sent.length > 0);
     expect(sendsFor('session:hookStatus')).toEqual([[sid, 'completed', 'Stop']]);
   });
 
@@ -241,6 +280,8 @@ describe('hook-status push lane (row 18)', () => {
 
     expect(chokidarState.closeCalls).toBeGreaterThan(0);
 
+    // No settle() here: cleanupAll() cleared the interval and the push lane, so
+    // no sweep can start at all — this assertion has no real fs work to wait for.
     await runSweep(SAFETY_NET_POLL_MS * 2);
     expect(sent).toEqual([]);
   });
@@ -257,9 +298,13 @@ describe('hook-status push lane (row 18)', () => {
     expect(sent).toEqual([]);
     // …the 2 s sweep does, and the watch is re-armed five seconds later.
     await runSweep(WATCHER_DOWN_POLL_MS);
+    await settle(() => sent.length > 0);
     expect(sendsFor('session:hookStatus')).toEqual([[sid, 'completed', 'Stop']]);
 
+    // The re-arm is a synchronous `new FSWatcher().on('all', …)` on a fake
+    // timer, so it needs no real-I/O wait — settle() only returns early.
     await runSweep(5_000);
+    await settle(() => chokidarState.all !== null);
     expect(chokidarState.all).not.toBeNull();
   });
 
