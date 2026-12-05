@@ -63,3 +63,14 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      # OPEN-5: the coverage floor in vitest.config.ts `thresholds` was
+      # documented (CLAUDE.md "Build and checks") but nothing enforced it.
+      # This is the only step that reads those thresholds, so the floor is
+      # checked here. Runs after `Run tests` in the same job: it reuses the
+      # better-sqlite3 Node-ABI rebuild above (the sqlite-backed suites would
+      # self-skip otherwise) and adds no parallel job to the matrix. Expect
+      # roughly a second full-suite wall time per leg; the floor is a ratchet,
+      # so a red here means coverage dropped below the documented minimum.
+      - name: Coverage floor
+        run: npm run test:coverage

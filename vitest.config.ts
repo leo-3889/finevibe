@@ -63,9 +63,9 @@ export default defineConfig({
       ],
       // Row 19 floor, measured 2026-10-28 over the full suite (`npm run test:coverage`).
       // A ratchet: raise these as coverage grows, never lower them. `test:coverage` is
-      // the only gate that reads them (no CI job runs coverage today), so this bites
-      // locally first; wiring it into CI is an owner call alongside the red-on-`main`
-      // win32 suite (queue row 3).
+      // the only gate that reads them; ci.yml's final `Coverage floor` step runs it on
+      // every PR, so a breach is red in CI too. The flaky win32 suite (queue OPEN-4)
+      // can redden that same job without the floor being the cause.
       thresholds: {
         // Measured 2026-10-28 over the full suite with the map above, rounded
         // DOWN, so this is a floor and not an aspiration: raise it as coverage
