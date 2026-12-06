@@ -732,7 +732,7 @@ jobs:
     # `!cancelled()` + an explicit result check is what lets this run when the mac
     # job was deliberately SKIPPED (inputs.apple false) while still refusing to
     # publish a half-built release when that job FAILED.
-    if: ${{ inputs.artifacts_only != true && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.artifacts_only != true && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -788,7 +788,7 @@ jobs:
 
   publish-npm:
     needs: [prepare, build, build-linux, build-windows]
-    if: ${{ inputs.artifacts_only != true && inputs.publish_npm && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.artifacts_only != true && inputs.publish_npm && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     # P2-6: npm provenance mints a signed attestation from the runner's
     # OIDC identity — the registry publishes who built the tarball, so
