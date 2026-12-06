@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.0.0] - 2026-12-06
+
+### Features
+
+- Star projects, pinning them above the rest in the sidebar
+- A build-number segment for the Windows artifacts, and a changelog-base override for releases
+- Release opt-out gates (`artifacts_only`, `apple`, `publish_npm`) so a run cannot half-publish
+- Session status is now six states with documented glyphs, and the aggregate order is owner-set: input > waiting > working > completed > idle > stopped
+
+### Fixes
+
+- The session status icons: `input` has its own `??` glyph, `completed` no longer renders `DON`, and the sidebar and active-sessions panels now update when a status changes
+- The `/clear` status reset, which was dead code - the renderer sent a channel nothing listened to
+- Cached DOM nodes are guarded against reuse and modal focus returns to the opener
+- The publish jobs no longer skip when the macOS job is skipped, which on a default dispatch was every run
+- Stale Windows artifacts are removed before electron-builder runs, so a failed build cannot republish yesterday's binaries
+- Retired multi-host keys are no longer read on the main load path
+- The deb recommends `libasound2t64`, so a bare 24.04 image resolves audio instead of failing at exec
+- Timing-dependent hook-status sweep tests, and the Windows failures from the python3 Store stub and a locale-dependent assertion
+
+### Changes
+
+- **Breaking:** multi-host SSH is extracted out of the product. It is preserved on the `extract/hosts-standalone` branch, and pre-extraction `state.json` files stay loadable
+- Every build is gated on documentation health: `docs:check` resolves every doc reference, code pointer and line citation, and fails on an orphan
+- The file tree sorts 38-44x faster on large folders, with the ordering proven unchanged
+- The privacy gate runs one `git grep` for all nine patterns instead of nine spawns, at least 7.5x faster
+- Performance work is now gated on A/B validation: interleave, discard warmup, report median and spread, and a difference that does not exceed the spread does not count
+- Agent team rules: no lane may lose its work, a cut-off lane is resumed rather than discarded, and a maximum of four lanes run at once
+
 ## [0.3.11] - 2026-11-21
 
 ### Features
