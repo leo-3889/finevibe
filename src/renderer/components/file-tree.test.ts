@@ -13,11 +13,40 @@ vi.mock('./board/board-context-menu.js', () => ({ showContextMenu: vi.fn() }));
 vi.mock('./modal.js', () => ({ showConfirmModal: vi.fn(), showPropertiesDialog: vi.fn() }));
 vi.mock('../platform.js', () => ({ isMac: false, isWin: true, isLinux: false }));
 
-import { _cacheForTesting, _resetForTesting, type DirEntry } from './file-tree.js';
+import { _cacheForTesting, _resetForTesting, sortEntries, type DirEntry } from './file-tree.js';
 
 function entry(name: string): DirEntry {
   return { name, path: `/p/${name}`, isDirectory: false };
 }
+
+function dirEntry(name: string): DirEntry {
+  return { name, path: `/p/${name}`, isDirectory: true };
+}
+
+// Pins the collator semantics sortEntries relies on. The comparator used to build a
+// fresh Intl.Collator per comparison (44x slower); hoisting it is order-identical, but
+// a plain < / > comparison is NOT, and this is the test that catches that refactor.
+describe('sortEntries ordering', () => {
+  it('sorts directories first, then names base-alphabetically rather than by code unit', () => {
+    const sorted = sortEntries([
+      entry('note.md'),
+      dirEntry('beta'),
+      entry('apple.ts'),
+      dirEntry('alpha'),
+      entry('Äger.ts'),
+      entry('Zebra.ts'),
+    ]).map((e) => e.name);
+    // 'Äger' base-compares as 'ager', which sorts before 'apple'. A plain < would
+    // put 'Zebra.ts' first ('Z' is 0x5A, below 'a' at 0x61) and 'Äger.ts' last
+    // ('Ä' is 0xC4), reordering the tree users see.
+    expect(sorted).toEqual(['alpha', 'beta', 'Äger.ts', 'apple.ts', 'note.md', 'Zebra.ts']);
+  });
+
+  it('keeps directories ahead of files regardless of name', () => {
+    const sorted = sortEntries([entry('aaa.txt'), dirEntry('zzz'), entry('bbb.txt')]).map((e) => e.name);
+    expect(sorted).toEqual(['zzz', 'aaa.txt', 'bbb.txt']);
+  });
+});
 
 describe('entryCache LRU cap (PA-30)', () => {
   beforeEach(() => {
