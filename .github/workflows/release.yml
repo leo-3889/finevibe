@@ -468,7 +468,7 @@ jobs:
       - name: Build
         # P1-8: `--publish never` — builds must not race the shared tag;
         # the single `publish` job below uploads every artifact.
-        run: npm run build && npm run icons
+        run: npm run build && npm run icons && npm run docs:check
           && npx electron-builder --linux --publish never --x64
 
       - name: Verify package integrity
@@ -586,7 +586,7 @@ jobs:
         # names are fetched by bin/finevibe.js verbatim.
         env:
           FB_BUILD: ${{ inputs.build_number || github.run_number }}
-        run: npm run build && npm run icons
+        run: npm run build && npm run icons && npm run docs:check
           && npx electron-builder --win --publish never --x64 --config.buildVersion="$(node -p 'require("./package.json").version').$env:FB_BUILD"
 
       - name: Verify packed native modules target the Electron ABI

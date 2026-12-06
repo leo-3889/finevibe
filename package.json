@@ -43,6 +43,7 @@
   },
   "main": "./dist/main/main/main.js",
   "scripts": {
+    "docs:check": "node dev/audit/pointer-check.js docs",
     "build": "npm run build:core && npm run build:renderer && npm run copy-assets",
     "build:core": "tsc -p tsconfig.main.json && tsc -p tsconfig.preload.json",
     "build:renderer": "node scripts/build-renderer.mjs",

@@ -53,7 +53,7 @@ function resolve(cand, docDir) {
   let hits = INDEX.get(base) || [];
   if (cand.includes('/')) {
     const tail = cand.split('/').slice(0, -1).join('/');
-    hits = hits.filter(p => p.includes('/' + tail + '/' + base) || p.startsWith(tail + '/' + base));
+    hits = hits.filter(p => p.includes(`/${tail}/${base}`) || p.startsWith(`${tail}/${base}`));
   }
   if (hits.length === 1) return { file: hits[0] };
   if (hits.length > 1) return { ambiguous: hits };
@@ -98,8 +98,25 @@ function walkDocs(dir) {
 
 walkDocs(docsDir);
 const uniq = a => [...new Set(a)];
-console.log(`refs: ${total}  code-range checks: ${code}  unresolvable code pointers: ${uniq(missing).length}  past EOF: ${uniq(stale).length}  ambiguous: ${uniq(ambiguous).length}  non-code refs: ${dataOnly.size}`);
+
+// Entry-point check: a doc nobody navigates to is a doc that rots. Every markdown
+// file in the folder must be named by the index (docs/README.md), or it is an
+// orphan. This is the mechanical half of "the documentation has a clear entry
+// point"; the other half is the rule in docs/README.md's own header.
+const orphans = [];
+const indexFile = path.join(docsDir, 'README.md');
+if (fs.existsSync(indexFile)) {
+  const index = fs.readFileSync(indexFile, 'utf8');
+  for (const name of fs.readdirSync(docsDir).filter((n) => n.endsWith('.md') && n !== 'README.md')) {
+    if (!index.includes(name)) orphans.push(`${path.relative(root, docsDir)}/${name} -- not linked from the index`);
+  }
+} else {
+  orphans.push(`${path.relative(root, docsDir)}/README.md -- the index itself is missing`);
+}
+
+console.log(`refs: ${total}  code-range checks: ${code}  unresolvable code pointers: ${uniq(missing).length}  past EOF: ${uniq(stale).length}  ambiguous: ${uniq(ambiguous).length}  orphans: ${orphans.length}  non-code refs: ${dataOnly.size}`);
 for (const m of uniq(missing)) console.log(`MISSING    ${m}`);
 for (const s of uniq(stale)) console.log(`STALE      ${s}`);
 for (const a of uniq(ambiguous)) console.log(`AMBIGUOUS  ${a}`);
-process.exit(uniq(missing).length + uniq(stale).length ? 1 : 0);
+for (const o of orphans) console.log(`ORPHAN     ${o}`);
+process.exit(uniq(missing).length + uniq(stale).length + orphans.length ? 1 : 0);
