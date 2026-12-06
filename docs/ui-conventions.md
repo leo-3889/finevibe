@@ -33,7 +33,7 @@ Sources: [tab list](../src/renderer/components/tab-bar/tab-list.ts), [alert bann
 
 ## Session status glyphs
 
-Every session-status surface renders one of six typographic glyphs from `STATUS_GLYPH` (`src/renderer/session-activity.ts:11-20`): the sidebar project dot, the active-sessions row, the tab strip, the Kanban card dot and the Preferences help legend. The glyphs are simple punctuation, not emoji, so they are themeable via CSS color and identical across platforms.
+Every session-status surface renders one of six typographic glyphs from `STATUS_GLYPH` (`src/renderer/session-activity.ts:11-21`): the sidebar project dot, the active-sessions row, the tab strip, the Kanban card dot and the Preferences help legend. The glyphs are simple punctuation, not emoji, so they are themeable via CSS color and identical across platforms.
 
 | State | Glyph | Color variable (resolved) | Set by |
 |---|---|---|---|
@@ -41,16 +41,16 @@ Every session-status surface renders one of six typographic glyphs from `STATUS_
 | `waiting` | `?` | `--status-waiting` = `#f4b400` (`styles/base.css:52,101,138`) | Spawn seed `initSession` (`session-activity.ts:246-250`), `SessionStart`/`StopFailure` hooks (`claude-cli.ts:563,572`), and Esc/`Interrupted` via `notifyInterrupt` (`session-activity.ts:253-261`, `src/renderer/index.ts:171-190`) |
 | `working` | `…` | `--status-working` = `var(--accent)` = `#8588f2` dark / `#5a5ee6` light (`styles/base.css:51,100,137` + `39,92,129`) | `UserPromptSubmit`/`PostToolUse`/`PostToolUseFailure`/`ElicitationResult` hooks (`claude-cli.ts:564-565,570,577`), transcript-tail polling for hookless CLIs (`src/main/hook-status.ts:142-147`), and a held `completed` while subagents are in flight (`session-activity.ts:181-188`) |
 | `completed` | `✓` | `--status-completed` = `#34a853` (`styles/base.css:54,103,140`) | `Stop` hook (`claude-cli.ts:571`); held as `working` while children are in flight (`session-activity.ts:181-188`) |
-| `idle` | `·` | `--text-muted` = `#5d6172` dark / `#9498aa` light (`styles/base.css:36,91,128`) | Reserved for PTY exit: `setIdle` (`session-activity.ts:263-270`). Caveat: at tip `1eaf0ff4` no production code calls `setIdle` - the PTY-exit path auto-closes the session instead (`src/renderer/index.ts:292-316` -> `destroyTerminal`/`removeSession`, `src/renderer/components/terminal-pane.ts:560-588`). `idle` is reachable today only through the `getProjectStatus` fallback for a project with zero sessions (`src/renderer/project-status.ts:12`) |
-| `stopped` | `○` | `--text-muted` = `#5d6172` dark / `#9498aa` light (`styles/base.css:36,91,128`) | Absence of a state entry: a session restored from state whose pane was never opened, or one removed (`session-activity.ts:272-277,279-285`) |
+| `idle` | `·` | `--text-muted` = `#5d6172` dark / `#9498aa` light (`styles/base.css:36,91,128`) | Reserved - no production caller. `setIdle` (`session-activity.ts:266-273`) is test-only, and PTY exit does not pass through it: it removes the session instead (`src/renderer/index.ts:292-316` -> `destroyTerminal`/`removeSession`). Reachable today only through the `getProjectStatus` fallback for a project with zero sessions (`src/renderer/project-status.ts:12`) |
+| `stopped` | `○` | `--text-muted` = `#5d6172` dark / `#9498aa` light (`styles/base.css:36,91,128`) | Absence of a state entry: a session restored from state whose pane was never opened, or one removed (`removeSession` at `session-activity.ts:275`, the `getStatus` default at `:282`) |
 
 Two things the glyph alone does not tell you:
 
 - `waiting` and `input` are a color-first pair: yellow `#f4b400` vs orange `#e67e22`. They shared the `?` glyph until 2026-12-06, when commit `1eaf0ff4` gave `input` its own `??` because at 12px the yellow/orange pair was the one most likely to be misread. The color split remains the fast discriminator.
-- `idle` (`·`, middle dot) and `stopped` (`○`, open circle) are both `--text-muted` and are told apart by dot shape only: `idle` means the PTY exited, `stopped` means the session never started in this app run.
+- `idle` (`·`, middle dot) and `stopped` (`○`, open circle) are both `--text-muted` and are told apart by dot shape only: `stopped` means the session never started in this app run, while `idle` is reserved - no production path sets it, because PTY exit removes the session record instead of marking it idle. An exited session renders no glyph at all; its tab disappears.
 
 The aggregate order is `input > waiting > working > completed > idle > stopped`, owner-set 2026-12-06 (`src/renderer/project-status.ts:3-9`). One list, `STATUS_PRIORITY` (`project-status.ts:9`), drives both the active-sessions row order (`src/renderer/components/active-sessions-panel.ts:40-52`) and the project dot via `getProjectStatus` (`project-status.ts:11-18`, rendered at `src/renderer/components/sidebar.ts:164-165,356`), so changing the array re-orders and re-tints both surfaces together. The tab strip shows the per-session status, not the aggregate (`src/renderer/components/tab-bar/tab-list.ts:619,623`).
 
-Per-surface color rules: `styles/tabs.css:88-112` (tab strip, `working`/`input` also pulse), `styles/kanban.css:314-325` (card dot), `styles/sidebar.css:435-464` (project row). The help legend (`src/renderer/components/preferences/help-section.ts:13-17`) lists five of the six states; `stopped` is not in the legend.
+Per-surface color rules: `styles/tabs.css:88-112` (tab strip, `working`/`input` also pulse), `styles/kanban.css:314-325` (card dot), `styles/sidebar.css:435-464` (project row). The help legend (`src/renderer/components/preferences/help-section.ts:12-19`) lists all six states.
 
 Sources: [session activity](../src/renderer/session-activity.ts), [project status](../src/renderer/project-status.ts), [status colors](../src/renderer/styles/base.css).

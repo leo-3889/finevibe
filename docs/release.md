@@ -22,11 +22,13 @@ opened **Actions → Release → Run workflow** and pressed the button.
 | Input | Meaning |
 |---|---|
 | `version` | `patch` \| `minor` \| `major`, or an explicit `X.Y.Z`. Validated against a semver pattern inside the runner before it reaches `npm version` (P2-4); anything else fails the job. |
+| `build_number` | Build segment for the Windows artifacts: the 4th version part plus the Setup and portable file names. Empty = this run's number. |
 | `artifacts_only` | Build the matrix from `ref` with **no** bump, tag, push, changelog, GitHub Release, or npm publish. The gate/dry-run leg. |
 | `ref` | Branch, tag, or SHA to build when `artifacts_only` is checked (default `main`). |
 | `apple` | Build the macOS leg. Default **false** (owner scope cut 2026-12-05: no Apple build until asked). `publish` and `publish-npm` accept that job being skipped and refuse only when it fails. |
 | `publish_npm` | Run the npm publish leg. Default **false**. Needs `NPM_TOKEN`; provenance attestation rides the runner's OIDC identity. |
 | `changelog` | Let the runner generate `CHANGELOG.md` with Claude Code. Default **false**: it needs `CLAUDE_KEY`, and without it the step's own grep gate fails. Author the `## [version]` section locally and commit it with the release instead. |
+| `changelog_base` | Base ref for the changelog commit range, instead of the previous `v*` tag. Empty = previous tag. Needed because the carried-over upstream tag `v0.3.11` points at `bdb10414`, not at this fork's replayed `release: v0.3.11` (`29379c1e`), so the default base narrates ~98 commits (OPEN-17). |
 
 ## 2. Job sequence (`version` run)
 
@@ -63,8 +65,10 @@ actually exercised by the tests) and then clears
 `npx electron-builder install-app-deps`, so the packaged bundle carries the Electron ABI
 binding.
 
-`artifacts_only` skips steps 1, 5 and 6 entirely and builds the mac leg unsigned
-(`CSC_IDENTITY_AUTO_DISCOVERY=false`, `-c.mac.identity=null -c.mac.notarize=false
+`artifacts_only` skips steps 1, 5 and 6 entirely. It does **not** build the mac leg on its
+own: that job is gated solely by `apple` (`release.yml:210`, default false), so at default
+settings no mac artifact is produced at all. When `apple` is also checked, the mac leg builds
+unsigned (`CSC_IDENTITY_AUTO_DISCOVERY=false`, `-c.mac.identity=null -c.mac.notarize=false
 -c.mac.forceCodeSigning=false`), which is the documented manual exception to the
 notarization gate.
 
