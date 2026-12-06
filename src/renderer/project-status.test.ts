@@ -30,7 +30,16 @@ describe('getProjectStatus', () => {
     expect(getProjectStatus(project('ghost'))).toBe('stopped');
   });
 
-  it('prioritises input > working > waiting > completed > idle', () => {
+  it('ranks idle above stopped', () => {
+    initSession('idle');
+    setIdle('idle');
+    // "stopped" is the absence of an entry: a restored session whose pane was never
+    // opened. It ranks below idle (a session that ran) and below everything else.
+    expect(getProjectStatus(project('idle', 'never-started'))).toBe('idle');
+    expect(getProjectStatus(project('never-started'))).toBe('stopped');
+  });
+
+  it('prioritises input > waiting > working > completed > idle > stopped', () => {
     initSession('input');
     setHookStatus('input', 'input');
     initSession('working');
@@ -43,10 +52,10 @@ describe('getProjectStatus', () => {
 
     // All present → highest priority wins.
     expect(getProjectStatus(project('idle', 'completed', 'waiting', 'working', 'input'))).toBe('input');
-    // Drop input → working wins.
-    expect(getProjectStatus(project('idle', 'completed', 'waiting', 'working'))).toBe('working');
-    // Drop working → waiting wins.
-    expect(getProjectStatus(project('idle', 'completed', 'waiting'))).toBe('waiting');
+    // Drop input -> waiting wins: blocked-on-you outranks a turn still running.
+    expect(getProjectStatus(project('idle', 'completed', 'waiting', 'working'))).toBe('waiting');
+    // Drop waiting -> working wins.
+    expect(getProjectStatus(project('idle', 'completed', 'working'))).toBe('working');
     // Drop waiting → completed wins.
     expect(getProjectStatus(project('idle', 'completed'))).toBe('completed');
     // Only idle remains.

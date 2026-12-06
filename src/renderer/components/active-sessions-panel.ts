@@ -38,7 +38,8 @@ export function selectActiveSessions(
     }
   }
   rows.sort((a, b) => {
-    // idle is not in STATUS_PRIORITY — rank it after completed, not before input.
+    // Every state is in STATUS_PRIORITY now; the -1 fallback only covers a state
+    // added to SessionStatus without being added there.
     const rank = (s: SessionStatus) => {
       const i = STATUS_PRIORITY.indexOf(s);
       return i === -1 ? STATUS_PRIORITY.length : i;

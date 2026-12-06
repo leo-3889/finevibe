@@ -77,29 +77,41 @@ describe('selectActiveSessions', () => {
     ]);
   });
 
-  it('orders by status priority (input > working > waiting > completed > idle), then project name, then session name', () => {
+  it('orders by status priority (input > waiting > working > completed > idle > stopped), then project name, then session name', () => {
     const projects = [
       project('p1', 'Alpha', [
         { id: 'idle-a', name: 'zeta' },
         { id: 'input-a', name: 'alpha' },
         { id: 'working-a', name: 'mid' },
+        { id: 'waiting-a', name: 'beta' },
       ]),
       project('p2', 'Beta', [
         { id: 'input-b', name: 'beta' },
         { id: 'completed-b', name: 'omega' },
+        { id: 'stopped-b', name: 'aaa' },
       ]),
     ];
     const statusOf = statusMap({
       'idle-a': 'idle',
       'input-a': 'input',
       'working-a': 'working',
+      'waiting-a': 'waiting',
       'input-b': 'input',
       'completed-b': 'completed',
+      'stopped-b': 'stopped',
     });
 
     const rows = selectActiveSessions(projects, statusOf);
 
-    expect(rows.map((r) => r.sessionId)).toEqual(['input-a', 'input-b', 'working-a', 'completed-b', 'idle-a']);
+    expect(rows.map((r) => r.sessionId)).toEqual([
+      'input-a',
+      'input-b',
+      'waiting-a',
+      'working-a',
+      'completed-b',
+      'idle-a',
+      'stopped-b',
+    ]);
   });
 
   it('returns empty for no projects or no sessions', () => {

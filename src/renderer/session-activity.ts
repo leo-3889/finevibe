@@ -11,7 +11,7 @@ export type SessionStatus = 'working' | 'waiting' | 'idle' | 'completed' | 'inpu
 export const STATUS_GLYPH: Record<SessionStatus, string> = {
   working: '…',
   waiting: '?',
-  input: '?',
+  input: '??',
   completed: '✓',
   idle: '·',
   // Never started in this app run: a session restored from state whose pane was
