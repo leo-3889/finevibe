@@ -69,6 +69,14 @@ interface TranscriptSyncEntry {
   transcriptPath: string | null;
   lastTitle: string | null;
   lastStatus: CliSessionStatus | null;
+  /**
+   * True once this entry has written a status at least once. The field exists
+   * because `lastStatus` cannot answer "have we ever emitted?": it is typed
+   * `CliSessionStatus | null` and constructed as `null`, so an
+   * `=== undefined` test is dead and a `=== null` test cannot tell a fresh
+   * registration from one that already emitted and went quiet.
+   */
+  statusEmitted: boolean;
   /** Consecutive failed path resolutions; drives the retry backoff. */
   resolveFailures: number;
   /** Timestamp before which a re-resolution is skipped (backoff window). */
@@ -169,6 +177,7 @@ export function registerTranscriptSync(
     transcriptPath: null,
     lastTitle: null,
     lastStatus: null,
+    statusEmitted: false,
     resolveFailures: 0,
     nextResolveAt: 0,
     backoffLogged: false,
@@ -389,14 +398,17 @@ function syncEntry(sessionId: string, e: TranscriptSyncEntry): void {
       // A freshly registered entry that derives null is a conversation that has not
       // written its first turn yet: the `/clear` case, and a brand-new launch.
       // Emitting nothing there left the PREVIOUS conversation's glyph painted
-      // (usually 'completed') until the first message arrived. `lastStatus`
-      // undefined means "never emitted for this entry", so this fires once and
-      // cannot resurrect an exited session, whose entry already carries a value.
-      const effective: CliSessionStatus | null =
-        status ?? (e.lastStatus === undefined ? 'waiting' : null);
+      // (usually 'completed') until the first message arrived. `statusEmitted` is
+      // false until this entry has written once, so the reset fires exactly once
+      // per registration - a `/clear` re-adoption replaces the entry, so it gets
+      // its own reset - and cannot resurrect an exited session, whose entry
+      // already emitted. The first version of this gate read
+      // `e.lastStatus === undefined`, which can never be true.
+      const effective: CliSessionStatus | null = status ?? (e.statusEmitted ? null : 'waiting');
       if (effective) {
         try {
           writeStatus(sessionId, effective);
+          e.statusEmitted = true;
           // Review 7c3238b9-2: EDGE trigger — registering a RESUMED session
           // whose transcript already reads `completed` must not re-bill a
           // review (the durable claim in lead-review is the second lock).

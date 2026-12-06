@@ -257,11 +257,17 @@ describe('status mirroring', () => {
     expect(mockWriteStatus).toHaveBeenLastCalledWith('ui-1', 'working');
   });
 
-  it('writes nothing while the provider has no status yet', () => {
+  it('emits waiting once while the provider has no status yet, then stays quiet', () => {
     provider = makeProvider({ polledStatus: true, status: { value: null }, path: '/t.jsonl' });
     registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
     vi.advanceTimersByTime(2000);
-    expect(mockWriteStatus).not.toHaveBeenCalled();
+    // A header-only transcript means "the CLI is up and has not written a turn
+    // yet": a fresh launch, and a /clear that re-adopted a new file. Emitting
+    // nothing there left the previous conversation's glyph painted. The entry's
+    // statusEmitted flag makes the reset fire once, so the quiet ticks after it
+    // write nothing.
+    expect(mockWriteStatus).toHaveBeenCalledWith('ui-1', 'waiting');
+    expect(mockWriteStatus).toHaveBeenCalledTimes(1);
   });
 });
 
