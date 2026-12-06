@@ -268,6 +268,12 @@ describe('status mirroring', () => {
     // write nothing.
     expect(mockWriteStatus).toHaveBeenCalledWith('ui-1', 'waiting');
     expect(mockWriteStatus).toHaveBeenCalledTimes(1);
+    // The quiet half of the name. One tick cannot show it: the latch only
+    // matters from tick 2 onward, so without these the test would still pass if
+    // `statusEmitted` were never set - which is exactly the regression 295941c1
+    // fixed (re-emitting 'waiting' on every quiet tick).
+    vi.advanceTimersByTime(6000);
+    expect(mockWriteStatus).toHaveBeenCalledTimes(1);
   });
 });
 
