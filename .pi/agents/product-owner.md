@@ -65,3 +65,14 @@ one-line entry to the #Ledger# at the bottom. Keep it ≤ 30 lines, newest first
 - 2026-11-05: convention — `multi-host-support-plan.md` retires on owner Strix pass (header carries the trigger).
 - 2026-11-05: role created (owner directive: "add product owner to the agent
   team, he should take care of having a clean and organized plan").
+
+## Losing work is not an option
+
+Write your findings to your output file **as you finish each section**, never all at the end.
+A run cut off by its timeout keeps whatever is already on disk and loses everything that is
+not - a whole audit wave was lost this way on 2026-12-06, six of eight lanes returning nothing.
+One big report at the end is a report that can vanish.
+
+If you approach your budget, stop early, write what you have, and report it. Say which parts
+you did not reach. **A partial report beats a lost one**, and the parent would rather resume
+you than start over.

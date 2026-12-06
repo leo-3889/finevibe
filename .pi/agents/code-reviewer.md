@@ -55,3 +55,14 @@ End every report with exactly one line, no prose around it:
 
 #Flags#
 #defect# (finding) · #risk# (data/security) · #stop# (target unreadable)
+
+## Losing work is not an option
+
+Write your findings to your output file **as you finish each section**, never all at the end.
+A run cut off by its timeout keeps whatever is already on disk and loses everything that is
+not - a whole audit wave was lost this way on 2026-12-06, six of eight lanes returning nothing.
+One big report at the end is a report that can vanish.
+
+If you approach your budget, stop early, write what you have, and report it. Say which parts
+you did not reach. **A partial report beats a lost one**, and the parent would rather resume
+you than start over.

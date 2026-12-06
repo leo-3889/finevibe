@@ -19,38 +19,38 @@ git diff --check
 
 `todos/` is never committed. Its shape is fixed:
 
-- `todos/AUDIT_STATUS.md` — the ONLY audit result file: open bugs + open improvements, always consolidated. Never create a second live audit, agenda, or owner file — merge into it.
-- `todos/features/` — ALL feature plans (plus their runbooks/checklists).
-- `todos/archives/` — everything closed. The moment any part of an audit (a row, a phase, a whole audit doc) is done, it moves here in the same session, as a dated copy; the live file keeps only open items. A closed feature plan moves here too.
+- `todos/AUDIT_STATUS.md` - the ONLY audit result file: open bugs + open improvements, always consolidated. Never create a second live audit, agenda, or owner file - merge into it.
+- `todos/features/` - ALL feature plans (plus their runbooks/checklists).
+- `todos/archives/` - everything closed. The moment any part of an audit (a row, a phase, a whole audit doc) is done, it moves here in the same session, as a dated copy; the live file keeps only open items. A closed feature plan moves here too.
 
 When work is complete, propose an audit of the work done to the user (what changed, evidence, risks) and run it on their go-ahead. The audit's findings then follow this layout: open items stay in `AUDIT_STATUS.md`, closed phases move to `archives/`.
 
 ## Current contracts
 
-- [Provider contracts](docs/provider-contracts.md) — registry, profiles, spawn arguments, transcripts and status sources.
-- [Session lifecycle](docs/session-lifecycle.md) — PTY exit, title adoption, Kanban sync, persistence and watchers.
-- [Security boundaries](docs/security-boundaries.md) — renderer/main boundary, paths, sharing and browser data.
-- [Performance and resource limits](docs/performance.md) — search cancellation/cache storage, preview paging, event retention and remaining measurements.
-- [UI conventions](docs/ui-conventions.md) — components, widgets, i18n and project layout.
-- [Claude hook compatibility](HOOKS.md) — version-specific event payloads and status mapping.
-- [Packaging and releases](docs/packaging.md) — artifact matrix, deb build requirements and verification.
-- [Feature reference](docs/FEATURES.md) — every feature with behavior, owning module, test mapping, numeric limits and coverage gaps.
-- [Git history and remotes](docs/git-history.md) — the standing fork-rebuild constraint: rebase recipe, the never-force-push branch, which remote pushes.
-- Module-level `Map`/`Set` in `src/main` MUST be capped (exported cap constant + LRU/FIFO eviction per the `fs-utils.ts` idiom), teardown-bound, or transient — enforced by `src/main/module-map-governance.test.ts`; a new collection requires an allowlist entry naming its bound class.
+- [Provider contracts](docs/provider-contracts.md) - registry, profiles, spawn arguments, transcripts and status sources.
+- [Session lifecycle](docs/session-lifecycle.md) - PTY exit, title adoption, Kanban sync, persistence and watchers.
+- [Security boundaries](docs/security-boundaries.md) - renderer/main boundary, paths, sharing and browser data.
+- [Performance and resource limits](docs/performance.md) - search cancellation/cache storage, preview paging, event retention and remaining measurements.
+- [UI conventions](docs/ui-conventions.md) - components, widgets, i18n and project layout.
+- [Claude hook compatibility](HOOKS.md) - version-specific event payloads and status mapping.
+- [Packaging and releases](docs/packaging.md) - artifact matrix, deb build requirements and verification.
+- [Feature reference](docs/FEATURES.md) - every feature with behavior, owning module, test mapping, numeric limits and coverage gaps.
+- [Git history and remotes](docs/git-history.md) - the standing fork-rebuild constraint: rebase recipe, the never-force-push branch, which remote pushes.
+- Module-level `Map`/`Set` in `src/main` MUST be capped (exported cap constant + LRU/FIFO eviction per the `fs-utils.ts` idiom), teardown-bound, or transient - enforced by `src/main/module-map-governance.test.ts`; a new collection requires an allowlist entry naming its bound class.
 
 Use `src/main/platform.ts` for OS checks and platform path helpers. Build path expectations with `path.join` or `path.resolve` in tests, including on Windows.
 
-After implementation, review changed code for correctness and unnecessary complexity, run the relevant tests, and update the linked contracts. A change that invalidates a claim in `.claude/skills/*/SKILL.md` updates that skill in the same commit — the skills are executable instructions for future sessions, and a stale one is worse than none (e.g. `add-npm-dependency`'s build gate, `ui-dev`'s component/CSS inventory, `import-legacy-settings`' migration premise). When you add a renderer component, CSS file, provider capability, or packaging step, check whether a skill documents it. `/code-review` and `/simplify` have no definitions in this repository; perform those checks directly when the commands are unavailable. Do not commit, push or create a PR unless requested. `CHANGELOG.md` is generated by the release workflow — edit `.claude/commands/release-notes.md` output only when preparing a local release, and never hand-edit `CHANGELOG.md` by hand on a feature branch.
+After implementation, review changed code for correctness and unnecessary complexity, run the relevant tests, and update the linked contracts. A change that invalidates a claim in `.claude/skills/*/SKILL.md` updates that skill in the same commit - the skills are executable instructions for future sessions, and a stale one is worse than none (e.g. `add-npm-dependency`'s build gate, `ui-dev`'s component/CSS inventory, `import-legacy-settings`' migration premise). When you add a renderer component, CSS file, provider capability, or packaging step, check whether a skill documents it. `/code-review` and `/simplify` have no definitions in this repository; perform those checks directly when the commands are unavailable. Do not commit, push or create a PR unless requested. `CHANGELOG.md` is generated by the release workflow - edit `.claude/commands/release-notes.md` output only when preparing a local release, and never hand-edit `CHANGELOG.md` by hand on a feature branch.
 
 ## Git history constraint (standing)
 
-The fork `leo-3889/finevibe` MUST stay able to rebuild/rebase onto `origin` (`elirantutia/vibeyard` main). NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` (it backs open upstream PR #167 — its published history is not ours to change) and never rewrite pre-rename commits. Keep `origin` fetchable: do not prune the remote, its refs, or fetched objects the fork descends from. Rebuild recipe: temp branch off `main` → `git fetch origin && git rebase origin/main` on it → full gate at the rebased tip → fast-forward `main` (no merge commit, no force) → push. If the recipe ever needs a force-push, merge commit, or rewrite to finish, the constraint is already broken — fix the history first, never the recipe. (Full text: [docs/git-history.md](docs/git-history.md).)
+The fork `leo-3889/finevibe` MUST stay able to rebuild/rebase onto `origin` (`elirantutia/vibeyard` main). NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` (it backs open upstream PR #167 - its published history is not ours to change) and never rewrite pre-rename commits. Keep `origin` fetchable: do not prune the remote, its refs, or fetched objects the fork descends from. Rebuild recipe: temp branch off `main` -> `git fetch origin && git rebase origin/main` on it -> full gate at the rebased tip -> fast-forward `main` (no merge commit, no force) -> push. If the recipe ever needs a force-push, merge commit, or rewrite to finish, the constraint is already broken - fix the history first, never the recipe. (Full text: [docs/git-history.md](docs/git-history.md).)
 
 ## Skills
 
 `.claude/skills/` is the single source of repo-maintenance knowledge: `add-npm-dependency`, `import-legacy-settings`, `commit`, `plan-status-audit`, `ui-dev`, `windows-packaging` (plus the `/release-notes`, `/release` commands in `.claude/commands/`).
 
-Claude Code discovers `.claude/skills/` automatically. Pi and Pi-Bolt do not: `.pi/settings.json` maps the same directory via `"skills": ["../.claude/skills"]`, and project settings load **only after project trust** is granted — an untrusted project loads nothing (`pi-bolt doctor` prints `not trusted (not loaded)`). Verified 2026-10-24: without trust the project skills are absent; with `pi-bolt -a` (trust for one run) all six load. One-off loading, no trust needed: `pi-bolt --skill .claude/skills/<name>`. Do not copy skills into `.pi/skills/` — duplicates drift.
+Claude Code discovers `.claude/skills/` automatically. Pi and Pi-Bolt do not: `.pi/settings.json` maps the same directory via `"skills": ["../.claude/skills"]`, and project settings load **only after project trust** is granted - an untrusted project loads nothing (`pi-bolt doctor` prints `not trusted (not loaded)`). Verified 2026-10-24: without trust the project skills are absent; with `pi-bolt -a` (trust for one run) all six load. One-off loading, no trust needed: `pi-bolt --skill .claude/skills/<name>`. Do not copy skills into `.pi/skills/` - duplicates drift.
 
 `todos/` (the work queue that `plan-status-audit` reads) is gitignored: on a fresh clone the skill's subject matter does not exist.
 
@@ -61,13 +61,39 @@ commits, and verifying every child's claim against the tree before acting on it.
 whenever the work splits; a lane is worth it when it can finish on its own.
 
 - One writer per working tree at a time; read-only lanes fan out freely.
+- **The team works to completion.** Do not stop with items left and do not hand back a partial
+  result unless you are blocked on a question only the owner can answer, or on an action only
+  they can take - a credential, a push approval, a smoke test on a real profile. If work remains,
+  keep going. If a lane died, resume it or re-shard it rather than dropping its subject. If a
+  finding is unfixed, fix it or record why it cannot be fixed yet. "Waiting for review" is not a
+  stopping condition when the review is yours to do, and "I can report this" is not a reason to
+  leave it unreported. Ask early, ask once, and keep working on everything that is not blocked.
 - Every child gets an explicit file list, at most one targeted test command, and
-  "report, don't decide". Never hand a child an open-ended "audit all of X" — shard it
+  "report, don't decide". Never hand a child an open-ended "audit all of X" - shard it
   into file lists. Open-ended reasoning that needs accumulated context stays with the lead.
+- **No lane may lose its work.** A timeout is a kill, not a budget: when it fires the child is
+  gone and everything it had not written down is lost. Two mandatory rules follow. **(a) A lane
+  writes its findings to its output file as it goes**, appending each finished section and never
+  saving the whole report for the end - a child cut off at minute 20 must still leave minutes 1-20
+  on disk. A brief that ends with one big report is a brief that loses work. **(b) A cut-off or
+  failed lane is resumed, not discarded.** `subagent({ action: "resume", id, message })`
+  continues a child that finished or paused and its transcript survives, so the lead's first move
+  on a dead lane is to read its partial output and resume it, not to re-run it from scratch.
+- **Budget inside the fuse.** Every brief states a deadline below the persona's `timeoutMs` cap
+  and tells the child to stop and report partials as it approaches. Raising the cap is the
+  weakest available fix: it only lets a stuck child burn more wall clock before dying.
+- **Maximum 4 concurrent lanes.** Eight on one box slowed each child enough to blow caps that a
+  solo run met comfortably, which is how a whole audit wave was lost to timeouts rather than to
+  findings. Parallelism is a budget, not a free multiplier.
+- **The lead does what one tool call answers.** Spawning a lane for a question a grep or a single
+  command settles is slower and less reliable than doing it directly.
+- **One builder at a time.** Only one lane may run a build or the test suite. Two concurrent
+  builds race on the renderer output directory and fail; under load the suite also starts failing
+  on timing, which then looks like a defect.
 - Personas live in `.pi/agents/`: `code-scout` (bounded probe, ~10 min), `code-auditor`
   (one named area, ~20 min, read-only), and the writer personas (`renderer-eng`,
   `main-eng`, `qa-eng`, `code-reviewer`, ~30 min). A read-only lane uses a read-only
-  persona — `acceptanceRole: read-only` and no `edit`/`write` tools — never a writer plus
+  persona - `acceptanceRole: read-only` and no `edit`/`write` tools - never a writer plus
   a promise in the prompt.
 - Children never touch the index; the lead stages and commits (see each persona's
   operating rules). Full-suite, build and coverage runs are the lead's lane unless the
