@@ -91,6 +91,11 @@ export function showMcpAddModal(onAdded: () => void, configDir?: string): void {
     r.addEventListener('change', () => rebuildTypeFields(overlay)),
   );
 
+  // A modal that never returns focus leaves the PTY holding the keyboard, which
+  // is the failure the createModalShell rule exists to prevent. Capture the
+  // opener and hand focus back on close.
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
   overlay.style.display = '';
   requestAnimationFrame(() => (overlay.querySelector('#mcp-add-name') as HTMLInputElement).focus());
 
@@ -114,6 +119,7 @@ export function showMcpAddModal(onAdded: () => void, configDir?: string): void {
     cancel.removeEventListener('click', handleCancel);
     confirm.removeEventListener('click', handleConfirm);
     overlay.removeEventListener('keydown', handleKeydown);
+    if (opener?.isConnected) opener.focus();
   };
 }
 

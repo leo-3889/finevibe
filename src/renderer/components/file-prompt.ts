@@ -127,7 +127,10 @@ function getSelectionRect(): DOMRect | null {
 }
 
 function ensureBubble(): HTMLButtonElement {
-  if (askBubble) return askBubble;
+  // `isConnected`, not just non-null: a detached bubble (document.body wiped)
+  // would otherwise be returned forever and the "Ask AI" entry point would
+  // silently stop rendering.
+  if (askBubble?.isConnected) return askBubble;
   const b = document.createElement('button');
   b.className = 'file-prompt-bubble';
   b.type = 'button';
@@ -146,7 +149,9 @@ function ensureBubble(): HTMLButtonElement {
 }
 
 function ensureComposer(): HTMLDivElement {
-  if (popover) return popover;
+  // Same rule as ensureBubble: a detached popover opens invisibly and its
+  // `popoverTextarea.focus()` then targets nothing.
+  if (popover?.isConnected) return popover;
   const p = document.createElement('div');
   p.className = 'browser-inspect-panel';
   p.style.display = 'none';

@@ -19,7 +19,15 @@ function parseQuery(raw: string): { fileQuery: string; lineNumber?: number } {
 }
 
 function createOverlay(): void {
-  if (overlay) return;
+  // The cache must not outlive the node: anything that wipes `document.body`
+  // (a test teardown, a full re-render) detaches it while `overlay` still holds
+  // it, and returning a detached node here made `showQuickOpen()` set `display`
+  // on an element nobody can see - a silent no-op. Reset the trio so the
+  // rebuild below replaces all three.
+  if (overlay?.isConnected) return;
+  overlay = null;
+  input = null;
+  resultsList = null;
 
   overlay = document.createElement('div');
   overlay.className = 'quick-open-overlay';
