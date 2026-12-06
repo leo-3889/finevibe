@@ -1000,6 +1000,29 @@ export function resizePty(sessionId: string, cols: number, rows: number): void {
   }
 }
 
+/**
+ * OPEN-24 producer gate: pause/resume a session's PTY on the renderer's
+ * backpressure signal. node-pty 1.1.0 `pause()` suspends the pseudoconsole's
+ * output delivery (validated against ConPTY: 0 B/s while paused vs
+ * 150-240 kB/s unpaused), which stops the firehose before xterm's write
+ * buffer can cross its 5e7-char discard threshold. Unknown sessions are a
+ * no-op; a PTY that already exited throws synchronously on Windows
+ * (microsoft/node-pty#887) - log and prune, same convention as writePty.
+ */
+export function setPtyFlow(sessionId: string, paused: boolean): void {
+  const instance = ptys.get(sessionId);
+  if (!instance) return;
+  try {
+    if (paused) instance.process.pause();
+    else instance.process.resume();
+  } catch (err) {
+    console.warn(`[pty-manager] setPtyFlow(${formatSessionIdForLog(sessionId)}, ${paused}) failed: ${(err as Error).message}`);
+    if (isPtyExitedError(err)) {
+      ptys.delete(sessionId);
+    }
+  }
+}
+
 export function killPty(sessionId: string): boolean {
   const instance = ptys.get(sessionId);
   if (!instance) {

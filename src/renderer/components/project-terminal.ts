@@ -7,7 +7,7 @@ import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-sha
 import { fitAllVisible } from './terminal-pane.js';
 import { destroySearchBar, hideSearchBar } from './search-bar.js';
 import { shortcutManager, displayKeys } from '../shortcuts.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer , releaseTerminalRenderer} from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer , releaseTerminalRenderer, writeWithBackpressure} from './terminal-utils.js';
 import { attachAltScreenWheelScroll } from './terminal-wheel-scroll.js';
 import { attachWin32TerminalKeys, unlatchWin32Key } from './win32-terminal-keys.js';
 import { isWin } from '../platform.js';
@@ -388,7 +388,8 @@ export function toggleProjectTerminal(): void {
 
 export function handleShellPtyData(sessionId: string, data: string): void {
   const instance = findShellBySessionId(sessionId);
-  if (instance) instance.terminal.write(data);
+  // OPEN-24: backpressure-gated write (see terminal-utils.writeWithBackpressure).
+  if (instance) writeWithBackpressure(instance.terminal, sessionId, data);
 }
 
 export function handleShellPtyExit(sessionId: string, exitCode: number): void {

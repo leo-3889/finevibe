@@ -8,6 +8,8 @@ export interface FinevibeApi {
     create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string): Promise<void>;
     createShell(sessionId: string, cwd: string): Promise<void>;
     write(sessionId: string, data: string): void;
+    /** OPEN-24 producer gate: ask main to pause (true) / resume (false) the session's PTY output. */
+    setFlowControl(sessionId: string, paused: boolean): void;
     resize(sessionId: string, cols: number, rows: number): void;
     kill(sessionId: string): Promise<void>;
     getCwd(sessionId: string): Promise<string | null>;

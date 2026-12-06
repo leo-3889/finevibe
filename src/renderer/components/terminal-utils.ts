@@ -92,6 +92,121 @@ export function createResizeCoalescer(run: () => void, delayMs = RESIZE_COALESCE
 
 // Wraps text in bracketed-paste escapes when the shell has the mode enabled,
 // so it's delivered as a paste rather than character-by-character input.
+// ---- OPEN-24: PTY write backpressure ---------------------------------------
+//
+// xterm v6's WriteBuffer throws synchronously once pending data crosses 5e7
+// chars ("write data discarded, use flow control to avoid losing data"); the
+// throw escaped handlePtyData as an uncaught renderer error and the pane's
+// output died silently. Two layers:
+//
+//   producer gate - pending chars crossing FLOW_PAUSE_CHARS ask main to
+//     pause() the PTY (node-pty 1.1.0; owner-validated against ConPTY:
+//     0 B/s paused vs 150-240 kB/s unpaused). onWriteParsed - the drain
+//     signal - sends resume() once the buffer falls under FLOW_RESUME_CHARS.
+//   consumer guard - try/catch around terminal.write so a throw can never
+//     escape as an uncaught error. xterm discards the data either way, so
+//     the gate is the real fix; this only makes the loss visible.
+//
+// Thresholds: pause at 8 MiB of chars = ~1/6 of xterm's 50 M-char discard
+// limit, ~0.5 s of the coalescer's maximum output (64 KiB / 4 ms = 16 MiB/s),
+// and small enough that the post-pause drain finishes in ~1-2 s. Resume at
+// 1 MiB gives 8:1 hysteresis so the gate cannot flap on a steady stream.
+//
+// Deadlock guarantee: a pause is only ever sent when the terminal exposes
+// onWriteParsed and the drain subscription was installed - the event that
+// sends the resume. ipcRenderer.send preserves order, so pause-then-resume
+// arrives in order. If the drain listener cannot be installed the gate stays
+// OFF (today's behaviour) and only the consumer guard applies. A pane that is
+// destroyed while paused has its PTY killed with it (destroyTerminal /
+// closeShell), so no orphan stays paused.
+
+export const FLOW_PAUSE_CHARS = 8 * 1024 * 1024;
+export const FLOW_RESUME_CHARS = 1 * 1024 * 1024;
+
+interface WriteFlowState {
+  paused: boolean;
+  parsedSub: { dispose(): void } | null;
+}
+
+// Keyed by Terminal: entries die with their terminal, so no cap is needed
+// (a module-level Map would owe one to module-map-governance).
+const writeFlowStates = new WeakMap<Terminal, WriteFlowState>();
+
+/**
+ * Pending chars in xterm's write buffer - the exact counter the 5e7 discard
+ * throw compares (`WriteBuffer._pendingData`, reset on every full drain).
+ * SAFETY: probe of xterm's private shape; every hop is optional-chained and
+ * the typeof guard returns -1 on any drift, so a wrong-shape guess can never
+ * dereference garbage. -1 means "unmeasurable" - callers must not gate on it.
+ */
+export function pendingWriteChars(terminal: Terminal): number {
+  const wb = (terminal as unknown as {
+    _core?: { _writeBuffer?: { _pendingData?: unknown } };
+  })._core?._writeBuffer;
+  return wb && typeof wb._pendingData === 'number' ? wb._pendingData : -1;
+}
+
+function sendFlow(sessionId: string | null, paused: boolean): void {
+  // Remote (P2P guest) panes have no local PTY to gate - the peer cannot be
+  // paused from here, so the consumer guard is their only layer.
+  if (sessionId === null) return;
+  // Optional call: test stubs (and any pre-setFlowControl bridge) lack it.
+  window.finevibe.pty?.setFlowControl?.(sessionId, paused);
+}
+
+function requestFlow(terminal: Terminal, sessionId: string | null, paused: boolean): void {
+  const state = writeFlowStates.get(terminal);
+  if (!state) return;
+  if (state.paused === paused) return;
+  if (paused) {
+    // Deadlock guarantee: never pause without an installed drain listener
+    // that will send the resume. Missing onWriteParsed => gate stays off.
+    if (!terminal.onWriteParsed) return;
+    state.paused = true;
+    state.parsedSub = terminal.onWriteParsed(() => {
+      const chars = pendingWriteChars(terminal);
+      // -1 (shape drift) must not resume-on-unknown; the drain listener is
+      // re-armed on the next measurable write instead.
+      if (chars >= 0 && chars < FLOW_RESUME_CHARS) {
+        state.paused = false;
+        state.parsedSub?.dispose();
+        state.parsedSub = null;
+        sendFlow(sessionId, false);
+      }
+    });
+    sendFlow(sessionId, true);
+  } else {
+    state.paused = false;
+    state.parsedSub?.dispose();
+    state.parsedSub = null;
+    sendFlow(sessionId, false);
+  }
+}
+
+/**
+ * The single write path for PTY-fed terminals (OPEN-24). Writes `data`, then
+ * gates the producer on pending chars and survives an xterm throw: logged
+ * through rlog (the existing renderer error path), never rethrown.
+ */
+export function writeWithBackpressure(terminal: Terminal, sessionId: string | null, data: string): void {
+  let state = writeFlowStates.get(terminal);
+  if (!state) {
+    state = { paused: false, parsedSub: null };
+    writeFlowStates.set(terminal, state);
+  }
+  try {
+    terminal.write(data);
+  } catch (err) {
+    // xterm discards the data either way; log loudly so the pane's output
+    // never dies silently, and force the producer gate on.
+    rlog('error', `[terminal] xterm write discarded (backpressure overflow), session ${sessionId ?? 'remote'}:`, err);
+    requestFlow(terminal, sessionId, true);
+    return;
+  }
+  const chars = pendingWriteChars(terminal);
+  if (chars >= FLOW_PAUSE_CHARS) requestFlow(terminal, sessionId, true);
+}
+
 export function wrapBracketedPaste(terminal: Terminal, text: string): string {
   // `modes` is public API in @xterm/xterm 6.0.0 (xterm.d.ts:863, same read as
   // terminal-wheel-scroll.ts): the live SM/DECSET flags, no cast needed.

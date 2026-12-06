@@ -18,7 +18,7 @@ import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-sha
 import { openExternal } from '../open-external.js';
 import { FilePathLinkProvider, GithubLinkProvider } from './terminal-link-provider.js';
 import { attachAltScreenWheelScroll } from './terminal-wheel-scroll.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer, wrapBracketedPaste , releaseTerminalRenderer} from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer, wrapBracketedPaste , releaseTerminalRenderer, writeWithBackpressure} from './terminal-utils.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
 import { attachHoverCard } from './hover-card.js';
 import { forwardResize } from '../sharing/share-manager.js';
@@ -553,7 +553,9 @@ export function handlePtyData(sessionId: string, data: string): void {
     if (resizeTraceOn()) {
       console.log(`[fv-resize] ${JSON.stringify({ ev: 'data', sid: sessionId, bytes: data.length, cols: instance.terminal.cols, rows: instance.terminal.rows, buf: instance.terminal.buffer.active.type, queue: writeQueueDepth(instance.terminal), t: Date.now() })}`);
     }
-    instance.terminal.write(data);
+    // OPEN-24: backpressure-gated write - survives xterm's 5e7-char discard
+    // throw and asks main to pause the PTY when the queue runs deep.
+    writeWithBackpressure(instance.terminal, sessionId, data);
   }
 }
 

@@ -35,6 +35,8 @@ const mockGetProvider = vi.hoisted(() => vi.fn());
 const mockGetAvailableAsync = vi.hoisted(() => vi.fn(async () => [] as string[]));
 const mockGetSyncedPath = vi.hoisted(() => vi.fn((): string | null => null));
 const mockRegisterSession = vi.hoisted(() => vi.fn());
+// OPEN-24 producer gate: the pty:flow channel's delegate, asserted below.
+const mockSetPtyFlow = vi.hoisted(() => vi.fn());
 
 // Modules the handler-under-test imports but this suite never exercises: a
 // Proxy of vi.fn()s keeps the module loadable without hand-listing exports.
@@ -123,6 +125,7 @@ vi.mock('./pty-manager', () => ({
   killPty: vi.fn(),
   getPtyCwd: vi.fn(),
   getFullPath: vi.fn(() => '/usr/bin'),
+  setPtyFlow: mockSetPtyFlow,
 }));
 
 vi.mock('./session-transcript-sync', () => ({
@@ -3320,5 +3323,25 @@ describe('P2-110: the five channels the coverage map overclaimed', () => {
     } finally {
       fs.rmSync(saved, { force: true });
     }
+  });
+});
+
+// OPEN-24 producer gate: the renderer's backpressure signal reaches
+// pty-manager's setPtyFlow, which pauses/resumes the session's PTY so a
+// firehose cannot cross xterm's 5e7-char write-buffer discard threshold.
+describe('pty:flow backpressure channel', () => {
+  it('is registered and dispatches pause/resume to setPtyFlow', () => {
+    expect(handlers.get('pty:flow')).toBeDefined();
+    handlers.get('pty:flow')!({}, 'sess-1', true);
+    expect(mockSetPtyFlow).toHaveBeenCalledWith('sess-1', true);
+    handlers.get('pty:flow')!({}, 'sess-1', false);
+    expect(mockSetPtyFlow).toHaveBeenCalledWith('sess-1', false);
+  });
+
+  it('coerces a non-boolean payload to false instead of throwing', () => {
+    // safeOn would swallow a throw, but the gate's contract is explicit:
+    // only a real `true` pauses; anything else resumes (fail-open).
+    expect(() => handlers.get('pty:flow')!({}, 'sess-2', 'yes')).not.toThrow();
+    expect(mockSetPtyFlow).toHaveBeenCalledWith('sess-2', false);
   });
 });

@@ -4,11 +4,14 @@ import * as path from 'path';
 import type * as PlatformModule from './platform';
 import { isLinux, isMac, isWin } from './platform';
 
-const { mockSpawn, mockWrite, mockResize, mockKill, mockExecSync, mockExecFile, mockNvmDefaultNodeBinDir, mockKeychainIsolation, mockKeychainIsolationAsync } = vi.hoisted(() => ({
+const { mockSpawn, mockWrite, mockResize, mockKill, mockPause, mockResume, mockExecSync, mockExecFile, mockNvmDefaultNodeBinDir, mockKeychainIsolation, mockKeychainIsolationAsync } = vi.hoisted(() => ({
   mockSpawn: vi.fn(),
   mockWrite: vi.fn(),
   mockResize: vi.fn(),
   mockKill: vi.fn(),
+  // OPEN-24 producer gate: node-pty 1.1.0 pause()/resume() on the PTY handle.
+  mockPause: vi.fn(),
+  mockResume: vi.fn(),
   // Loosely typed on purpose: suites program it with both `()` and `(cmd)`
   // implementations, the way the real execSync overloads allow.
   mockExecSync: vi.fn((..._args: any[]): string => { throw new Error('not found'); }),
@@ -107,7 +110,7 @@ vi.mock('./settings-guard', () => ({
 }));
 
 import * as fs from 'fs';
-import { spawnPty, writePty, resizePty, killPty, getPtyCwd, getRegistryPath, getFullPath, resetPathCache, resolveWindowsShell, withUtf8Locale, resolveLaunchSpec, LaunchSpecError } from './pty-manager';
+import { spawnPty, writePty, resizePty, killPty, getPtyCwd, getRegistryPath, getFullPath, resetPathCache, resolveWindowsShell, withUtf8Locale, resolveLaunchSpec, setPtyFlow, LaunchSpecError } from './pty-manager';
 import { SPAWN_REJECTED_EXIT_REASON } from '../shared/constants';
 import { getProvider, initProviders } from './providers/registry';
 
@@ -124,6 +127,8 @@ function createMockPtyProcess() {
     write: mockWrite,
     resize: mockResize,
     kill: mockKill,
+    pause: mockPause,
+    resume: mockResume,
     _emitData: (data: string) => dataCallbacks.forEach(cb => cb(data)),
     _emitExit: (exitCode: number, signal?: number) => exitCallbacks.forEach(cb => cb({ exitCode, signal })),
   };
@@ -1866,5 +1871,61 @@ describe('withUtf8Locale (issues #157, #160)', () => {
     withUtf8Locale(env);
 
     expect(env).toEqual({ PATH: '/usr/bin' });
+  });
+});
+
+// OPEN-24 producer gate: the renderer's backpressure signal pauses/resumes
+// the session's PTY (node-pty 1.1.0). Without pause(), a high-output command
+// fills xterm's write buffer past its 5e7-char discard threshold and the pane
+// dies silently. These pin the delegation, the unknown-session no-op, and the
+// Windows "already exited" sync-throw survival (microsoft/node-pty#887).
+describe('setPtyFlow', () => {
+  it('pauses and resumes the registered PTY', async () => {
+    const proc = createMockPtyProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    await spawnPty('flow-1', '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
+
+    setPtyFlow('flow-1', true);
+    expect(proc.pause).toHaveBeenCalledTimes(1);
+    expect(proc.resume).not.toHaveBeenCalled();
+
+    setPtyFlow('flow-1', false);
+    expect(proc.resume).toHaveBeenCalledTimes(1);
+    expect(proc.pause).toHaveBeenCalledTimes(1);
+  });
+
+  it('is a no-op for an unknown session', () => {
+    expect(() => setPtyFlow('ghost-session', true)).not.toThrow();
+    expect(() => setPtyFlow('ghost-session', false)).not.toThrow();
+    expect(proc0PauseNotCalled());
+    function proc0PauseNotCalled() {
+      // No PTY was ever registered for this id in this case, so nothing may
+      // have been paused: mockPause keeps its call count from prior cases via
+      // clearAllMocks, and this case never spawned.
+      expect(mockPause).not.toHaveBeenCalled();
+    }
+  });
+
+  it('survives an exited-PTY sync throw and prunes the handle', async () => {
+    const proc = createMockPtyProcess();
+    proc.pause.mockImplementationOnce(() => {
+      throw new Error('Cannot write to a pty that has already exited');
+    });
+    mockSpawn.mockReturnValue(proc);
+
+    await spawnPty('flow-2', '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(() => setPtyFlow('flow-2', true)).not.toThrow();
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+    // Pruned: the dead handle must not keep answering flow signals.
+    mockPause.mockClear();
+    setPtyFlow('flow-2', true);
+    expect(mockPause).not.toHaveBeenCalled();
   });
 });

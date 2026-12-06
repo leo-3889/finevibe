@@ -6,7 +6,7 @@ import { getTerminalTheme } from '../terminal-theme.js';
 import { FitAddon } from '@xterm/addon-fit';
 import type { ShareMode } from '../../shared/sharing-types.js';
 import { appState } from '../state.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachMouseForwardingGate, initTerminalRenderer , releaseTerminalRenderer} from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachMouseForwardingGate, initTerminalRenderer , releaseTerminalRenderer, writeWithBackpressure} from './terminal-utils.js';
 import { attachWin32TerminalKeys, unlatchWin32Key } from './win32-terminal-keys.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
 import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-shared.js';
@@ -179,7 +179,10 @@ export function hideAllRemotePanes(): void {
 export function writeRemoteData(sessionId: string, data: string): void {
   const instance = instances.get(sessionId);
   if (instance) {
-    instance.terminal.write(data);
+    // OPEN-24 consumer guard. sessionId is null on purpose: a P2P guest pane
+    // has no local PTY for main to pause - the peer is the producer and is
+    // not gateable from here.
+    writeWithBackpressure(instance.terminal, null, data);
   }
 }
 /**

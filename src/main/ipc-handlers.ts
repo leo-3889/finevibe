@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { randomBytes } from 'node:crypto';
-import { spawnPty, spawnShellPty, writePty, resizePty, killPty, getPtyCwd } from './pty-manager';
+import { spawnPty, spawnShellPty, writePty, resizePty, killPty, getPtyCwd, setPtyFlow } from './pty-manager';
 import { isManagedMcpConfigDir } from './claude-cli';
 import { fileURLToPath } from 'node:url';
 import { loadState, saveState, saveStateSync, getKnownProjectPaths, invalidateStateCache, PersistedState } from './store';
@@ -713,6 +713,14 @@ export function registerIpcHandlers(): void {
 
   ipcMain.on('pty:write', safeOn('pty:write', (_event, sessionId: string, data: string) => {
     writePty(sessionId, data);
+  }));
+
+  // OPEN-24 producer gate: the renderer reports its xterm write-queue state
+  // and main pauses/resumes the PTY accordingly (pause validated against
+  // ConPTY: 0 B/s while paused). Renderer->main only; a stale or duplicated
+  // signal is a no-op in setPtyFlow.
+  ipcMain.on('pty:flow', safeOn('pty:flow', (_event, sessionId: string, paused: boolean) => {
+    setPtyFlow(sessionId, paused === true);
   }));
 
   ipcMain.on('pty:resize', safeOn('pty:resize', (_event, sessionId: string, cols: number, rows: number) => {

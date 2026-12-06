@@ -47,7 +47,26 @@ class FakeTerminal {
   onKey(cb: (e: { key: string; domEvent: KeyboardEvent }) => void): void { this.keyHandlers.push(cb); }
   onSelectionChange(): void {}
   open(): void {}
-  write(): void {}
+  // OPEN-24 backpressure probe shape: mirrors xterm's private WriteBuffer so
+  // pendingWriteChars() can measure it, and write() can be told to throw the
+  // real xterm discard error once pending data crosses a test-set limit.
+  _core = { _writeBuffer: { _pendingData: 0, _writeBuffer: [] as string[] } };
+  writeCount = 0;
+  overflowAfter = Number.POSITIVE_INFINITY;
+  private parsedCbs: Array<() => void> = [];
+  write(data: string): void {
+    this.writeCount++;
+    this._core._writeBuffer._pendingData += data.length;
+    if (this._core._writeBuffer._pendingData > this.overflowAfter) {
+      throw new Error('write data discarded, use flow control to avoid losing data');
+    }
+  }
+  onWriteParsed(cb: () => void): { dispose(): void } {
+    this.parsedCbs.push(cb);
+    return { dispose: () => { this.parsedCbs = this.parsedCbs.filter((f) => f !== cb); } };
+  }
+  /** Test helper: fire the drain event xterm raises after parsing. */
+  emitWriteParsed(): void { for (const cb of this.parsedCbs.slice()) cb(); }
   focus(): void { this.focusCount++; }
   dispose(): void {}
 }
@@ -1393,5 +1412,124 @@ describe('spawn lead charter injection', () => {
       systemPromptInjection: false,
       initialPrompt: instance.pendingPrompt ?? undefined,
     })).toEqual({ systemPrompt: undefined, initialPrompt: undefined });
+  });
+});
+
+// OPEN-24: the producer gate (pause the PTY when xterm's write buffer runs
+// deep) and the consumer guard (a discard throw must never escape as an
+// uncaught renderer error). The gate is only installed when the terminal
+// exposes onWriteParsed - that drain event is what guarantees the resume, so
+// a paused pane can never freeze (no ack that never arrives).
+describe('OPEN-24 write backpressure', () => {
+  const mockSetFlow = vi.fn();
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.stubGlobal('document', new FakeDocument());
+    vi.stubGlobal('window', {
+      finevibe: {
+        pty: { write: mockPtyWrite, kill: mockPtyKill, resize: vi.fn(), create: vi.fn(), setFlowControl: mockSetFlow },
+        git: { getRemoteUrl: vi.fn(async () => null) },
+        clipboard: { write: mockFineVibeClipboardWrite },
+        app: { openExternal: vi.fn() },
+      },
+    });
+    vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText: mockClipboardWrite } });
+  });
+
+  it('pauses the PTY once pending chars cross FLOW_PAUSE_CHARS', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-pause', '/project', null, false, '', 'claude');
+    expect(getTerminalInstance('flow-pause')).toBeDefined();
+
+    // One write of exactly the pause threshold: the coalescer ships <=64 KiB
+    // chunks, so reaching this in the renderer means the producer outpaced
+    // the pane - the gate must fire on the same chunk that crossed it.
+    handlePtyData('flow-pause', 'x'.repeat(FLOW_PAUSE_CHARS));
+
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-pause', true);
+    expect(mockSetFlow).not.toHaveBeenCalledWith('flow-pause', false);
+  });
+
+  it('resumes when the buffer drains below FLOW_RESUME_CHARS (no deadlock)', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS, FLOW_RESUME_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-resume', '/project', null, false, '', 'claude');
+    const terminal = getTerminalInstance('flow-resume')!.terminal as unknown as FakeTerminal;
+
+    handlePtyData('flow-resume', 'x'.repeat(FLOW_PAUSE_CHARS));
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-resume', true);
+
+    // The drain event xterm fires after parsing, with the buffer under the
+    // resume threshold: the resume MUST go out on this event alone.
+    terminal._core._writeBuffer._pendingData = Math.floor(FLOW_RESUME_CHARS / 2);
+    terminal.emitWriteParsed();
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-resume', false);
+  });
+
+  it('stays paused while the drain event fires above the resume threshold', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS, FLOW_RESUME_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-hold', '/project', null, false, '', 'claude');
+    const terminal = getTerminalInstance('flow-hold')!.terminal as unknown as FakeTerminal;
+
+    handlePtyData('flow-hold', 'x'.repeat(FLOW_PAUSE_CHARS));
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-hold', true);
+
+    // Drain fired but still deep (hysteresis band): no resume yet.
+    terminal._core._writeBuffer._pendingData = FLOW_RESUME_CHARS;
+    terminal.emitWriteParsed();
+    expect(mockSetFlow).not.toHaveBeenCalledWith('flow-hold', false);
+
+    // Now under the threshold: resume.
+    terminal._core._writeBuffer._pendingData = 0;
+    terminal.emitWriteParsed();
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-hold', false);
+  });
+
+  it('survives the xterm discard throw: logs it, never rethrows, forces the gate', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+
+    createTerminalPane('flow-throw', '/project', null, false, '', 'claude');
+    const terminal = getTerminalInstance('flow-throw')!.terminal as unknown as FakeTerminal;
+    terminal.overflowAfter = 100;
+
+    // mockRestore() resets call history in vitest, so latch the observation.
+    let logged = false;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => { logged = true; });
+    try {
+      // The real xterm failure: WriteBuffer.write throws once pending data
+      // crosses 5e7 chars. handlePtyData must not let it escape.
+      expect(() => handlePtyData('flow-throw', 'x'.repeat(500))).not.toThrow();
+    } finally {
+      errorSpy.mockRestore();
+    }
+    // Not swallowed silently: the existing renderer error path logged it.
+    expect(logged).toBe(true);
+    // And the producer gate was forced on for this session.
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-throw', true);
+  });
+
+  it('does not gate when the bridge lacks setFlowControl (old preload)', async () => {
+    vi.stubGlobal('window', {
+      finevibe: {
+        pty: { write: mockPtyWrite, kill: mockPtyKill, resize: vi.fn(), create: vi.fn() },
+        git: { getRemoteUrl: vi.fn(async () => null) },
+        clipboard: { write: mockFineVibeClipboardWrite },
+        app: { openExternal: vi.fn() },
+      },
+    });
+    const { createTerminalPane, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-nobridge', '/project', null, false, '', 'claude');
+    // The optional-call bridge must not throw on a payload-less stub.
+    expect(() => handlePtyData('flow-nobridge', 'x'.repeat(FLOW_PAUSE_CHARS))).not.toThrow();
   });
 });
