@@ -12,11 +12,14 @@ vi.mock('../../provider-availability.js', () => ({
   hasMultipleAvailableProviders: vi.fn(() => false),
 }));
 const mockGetStatus = vi.hoisted(() => vi.fn((): string | null => null));
-vi.mock('../../session-activity.js', () => ({
-  getStatus: mockGetStatus,
-  onChange: vi.fn(() => () => {}),
-  STATUS_GLYPH: { working: '\u25C6', idle: '\u25C7', error: '\u25CF' },
-}));
+// Spreads the real module so STATUS_GLYPH cannot drift from the six-state
+// machine. A hand-copied map here once carried a phantom `error` key and
+// omitted waiting, completed, input and stopped, so a test seeding any of those
+// would read `undefined` as its glyph and still pass a title-only assertion.
+vi.mock('../../session-activity.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../session-activity.js')>();
+  return { ...actual, getStatus: mockGetStatus, onChange: vi.fn(() => () => {}) };
+});
 vi.mock('../../session-cost.js', () => ({
   getCost: vi.fn(() => null),
   onChange: vi.fn(() => () => {}),

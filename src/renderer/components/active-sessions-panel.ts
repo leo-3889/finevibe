@@ -122,8 +122,8 @@ function renderActiveSessions(): void {
 
 /** One panel row: status glyph, session, project. Exported for tests. */
 export function rowHtml(row: ActiveSessionRow): string {
-  // The host suffix rides the title only for remote rows — local-only titles
-  // stay byte-identical to pre-Phase-2 (audit T4 #3).
+  // The bare project name. There is no host or remote branch here: multi-host
+  // SSH was extracted out of the product, and this row never carried a suffix.
   const title = row.projectName;
   return `
     <div class="active-session-row" data-project-id="${esc(row.projectId)}" data-session-id="${esc(row.sessionId)}" title="${esc(title)}">

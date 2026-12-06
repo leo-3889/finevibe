@@ -41,10 +41,12 @@ vi.mock('../provider-availability.js', () => ({
   getProviderDisplayName: (id: string) => id,
 }));
 vi.mock('../session-unread.js', () => ({ hasUnreadInProject: () => false, onChange: vi.fn() }));
-vi.mock('../session-activity.js', () => ({
-  onChange: vi.fn(),
-  STATUS_GLYPH: { working: '…', waiting: '?', input: '?', completed: '✓', idle: '·' },
-}));
+// Spreads the real module so STATUS_GLYPH cannot drift from the six-state
+// machine; a hand-copied map here was missing `stopped`.
+vi.mock('../session-activity.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../session-activity.js')>();
+  return { ...actual, onChange: vi.fn() };
+});
 vi.mock('../project-status.js', () => ({
   getProjectStatus: () => 'idle',
   projectInitial: (name: string) => name.charAt(0),
@@ -98,7 +100,7 @@ function openProjectMenu(): void {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  document.body.querySelectorAll('.tab-context-menu').forEach((m) => m.remove());
+  for (const m of document.body.querySelectorAll('.tab-context-menu')) m.remove();
   setActiveContextMenu(null);
   const p1 = { id: 'p1', name: 'Alpha', path: '/repo/alpha', sessions: [], activeSessionId: null };
   appStateMock.projects = [p1];

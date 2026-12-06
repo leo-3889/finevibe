@@ -35,8 +35,6 @@ const statusMap = (m: Record<string, SessionStatus>) => (id: string): SessionSta
 // `SessionStatus` union, so all six are listable and this set is all of them.
 const ALL = new Set<SessionStatus>(ACTIVE_STATUS_KEYS);
 
-// Host-meta stub for the pure selector: Local is neutral, hosts carry colors.
-
 describe('selectActiveSessions', () => {
   it('lists only the sessions whose live status is in the configured set', () => {
     const projects = [
@@ -244,8 +242,7 @@ describe('active session row attribute safety', () => {
     expect(container.querySelectorAll('.active-session-row')).toHaveLength(1);
     const row = container.querySelector('.active-session-row')!;
     // Pre-fix the payload closed title="..." and parsed as a live attribute.
-    // Local rows carry the bare project name (audit T4 #3: no `· Local`
-    // churn for local-only users); the host suffix rides remote rows only.
+    // The title is the bare project name: rowHtml has no host or remote branch.
     expect(row.getAttribute('title')).toBe(name);
     expect(row.getAttribute('onmouseover')).toBeNull();
     expect(container.querySelector('[onmouseover]')).toBeNull();
