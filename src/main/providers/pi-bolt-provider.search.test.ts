@@ -115,13 +115,29 @@ describe('PiBoltProvider.getTranscriptPath()', () => {
     expect(mockReaddirSync).toHaveBeenCalledTimes(1);
   });
 
-  it('a cwd-mismatched flat-dir file resolves to null, never the shared tree by accident', () => {
+  it('resolves a cwd-mismatched file in the exclusive launch dir (a moved project keeps working)', () => {
     const sessionDir = path.join(BASE, 'ui-pb2');
-    mockReaddirSync
-      .mockReturnValueOnce([FILE_NAME] as any) // flat launch dir
-      .mockReturnValueOnce([] as any); // shared ~/.pi/agent/sessions: no project dirs
+    mockReaddirSync.mockReturnValueOnce([FILE_NAME] as any); // flat launch dir
     mockSyncHeader(header(SID, 'C:\\Users\\elsewhere'));
 
+    // The launch dir is named after the FineVibe session id, so only that session
+    // ever wrote into it: the id in the filename is the ownership proof, and a cwd
+    // check on top could only freeze a project that was moved or renamed (icon AND
+    // title stalled behind a 2 s-to-60 s resolve backoff).
+    const p = new PiBoltProvider().getTranscriptPath(SID, 'C:\\Users\\me', undefined, sessionDir);
+    expect(p).toContain(FILE_NAME);
+  });
+
+  it('still refuses a cwd-mismatched file in the SHARED tree', () => {
+    const sessionDir = path.join(BASE, 'ui-pb2b');
+    mockExistsSync.mockReturnValueOnce(false); // no launch dir
+    mockReaddirSync
+      .mockReturnValueOnce(['--C--Users-elsewhere--'] as any) // shared sessions/
+      .mockReturnValueOnce([FILE_NAME] as any); // a project dir that is not ours
+    mockSyncHeader(header(SID, 'C:\\Users\\elsewhere'));
+
+    // The shared ~/.pi/agent tree has no exclusivity, so the cwd rule still guards
+    // it: another project's transcript is never adopted by id alone.
     expect(new PiBoltProvider().getTranscriptPath(SID, 'C:\\Users\\me', undefined, sessionDir)).toBeNull();
   });
 

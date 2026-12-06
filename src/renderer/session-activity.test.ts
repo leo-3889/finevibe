@@ -124,7 +124,7 @@ describe('notifyInterrupt', () => {
 
   it('does nothing for unknown session', () => {
     notifyInterrupt('unknown'); // should not throw
-    expect(getStatus('unknown')).toBe('idle');
+    expect(getStatus('unknown')).toBe('stopped');
   });
 
   it('ignores stale working hooks after interrupt', () => {
@@ -197,7 +197,7 @@ describe('setIdle', () => {
     setIdle('unknown'); // must not throw
     // No entry is created for the unknown id: it keeps resolving to the
     // default idle status.
-    expect(getStatus('unknown')).toBe('idle');
+    expect(getStatus('unknown')).toBe('stopped');
     // Surviving state untouched: a stray setIdle must not sweep live rows.
     expect(getStatus('s1')).toBe('working');
     // No spurious change event for a session that does not exist.
@@ -206,8 +206,10 @@ describe('setIdle', () => {
 });
 
 describe('getStatus', () => {
-  it('returns idle for unknown session', () => {
-    expect(getStatus('unknown')).toBe('idle');
+  it('returns stopped for a session with no state entry', () => {
+    // 'stopped' means "never started in this run"; `idle` is reserved for a PTY
+    // that exited (setIdle), so the two are no longer the same glyph.
+    expect(getStatus('unknown')).toBe('stopped');
   });
 });
 
@@ -216,7 +218,7 @@ describe('removeSession', () => {
     initSession('s1');
     setHookStatus('s1', 'working');
     removeSession('s1');
-    expect(getStatus('s1')).toBe('idle'); // defaults to idle when not found
+    expect(getStatus('s1')).toBe('stopped'); // no entry left: never started, not idle
   });
 
   it('does nothing for unknown session', () => {

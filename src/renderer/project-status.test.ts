@@ -23,8 +23,11 @@ describe('getProjectStatus', () => {
     expect(getProjectStatus(project('s1'))).toBe('working');
   });
 
-  it('treats unknown/untracked sessions as idle', () => {
-    expect(getProjectStatus(project('ghost'))).toBe('idle');
+  it('treats unknown/untracked sessions as stopped', () => {
+    // No entry means "never started in this run", which is `stopped`; `idle` stays
+    // reserved for a PTY that exited. A project with NO cli sessions still reports
+    // 'idle' - that early return is unchanged.
+    expect(getProjectStatus(project('ghost'))).toBe('stopped');
   });
 
   it('prioritises input > working > waiting > completed > idle', () => {
