@@ -107,6 +107,10 @@
   color: var(--text-muted);
 }
 
+.tab-status.stopped {
+  color: var(--text-muted);
+}
+
 /* The turn is over but background work (a backgrounded shell, a monitor...) is
    still running: a thin spinning ring around the status dot. */
 .tab-status.bg {

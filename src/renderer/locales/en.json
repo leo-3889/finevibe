@@ -277,7 +277,8 @@
       "waiting": "Waiting",
       "idle": "Idle",
       "done": "Done",
-      "input": "Input"
+      "input": "Input",
+      "stopped": "Stopped"
     },
     "card": {
       "untitledFallback": "Untitled",

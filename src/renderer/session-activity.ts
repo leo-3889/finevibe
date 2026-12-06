@@ -1,6 +1,6 @@
 import { STOP_INFLIGHT_TRUST_MS } from '../shared/constants';
 import type { BackgroundTask, CliSessionStatus, InspectorEvent } from '../shared/types';
-export type SessionStatus = 'working' | 'waiting' | 'idle' | 'completed' | 'input';
+export type SessionStatus = 'working' | 'waiting' | 'idle' | 'completed' | 'input' | 'stopped';
 
 /**
  * The typographic glyph shown for each status (replaces the colored dot).
@@ -14,6 +14,9 @@ export const STATUS_GLYPH: Record<SessionStatus, string> = {
   input: '?',
   completed: '✓',
   idle: '·',
+  // Never started in this app run: a session restored from state whose pane was
+  // never opened. Distinct from `idle`, which means the PTY exited.
+  stopped: '○',
 };
 
 type StatusChangeCallback = (sessionId: string, status: SessionStatus) => void;
@@ -132,9 +135,22 @@ function setStatus(sessionId: string, status: SessionStatus): void {
 /**
  * Called when a hook-based status event is received from the main process.
  */
+/** A real session's state entry, seeded on first sight (see setHookStatus). */
+function ensureState(sessionId: string): SessionState | undefined {
+  const existing = sessions.get(sessionId);
+  if (existing) return existing;
+  initSession(sessionId);
+  return sessions.get(sessionId);
+}
+
 export function setHookStatus(sessionId: string, status: CliSessionStatus, hookName?: string): void {
-  const state = sessions.get(sessionId);
-  if (!state) return;  // Ignore events for sessions not managed by FineVibe
+  // The caller gates on `appState.hasSession` (renderer/index.ts onHookStatus), so a
+  // missing entry means "real session, not registered yet" - not "unknown session".
+  // Dropping it lost the FIRST status of any session whose PTY had not started (a
+  // restored tab, or a spawn still in flight). Seed, then apply: the seed's own
+  // 'waiting' notification is corrected by the status below in the same tick.
+  const state = ensureState(sessionId);
+  if (!state) return;
 
   // Any hook event is fresh activity — cancel a pending Stop fallback. It is
   // re-armed below only if this event is itself a Stop that resolved to 'working'.
@@ -261,7 +277,11 @@ export function removeSession(sessionId: string): void {
 }
 
 export function getStatus(sessionId: string): SessionStatus {
-  return sessions.get(sessionId)?.status ?? 'idle';
+  // No entry means "never started in this run" (a restored session whose pane was
+  // never opened, or one already closed) - not "idle", which `setIdle` reserves for
+  // a PTY that exited. Rendering both as '·' made a dead tab indistinguishable
+  // from a session that simply never ran.
+  return sessions.get(sessionId)?.status ?? 'stopped';
 }
 
 export function onChange(callback: StatusChangeCallback): () => void {

@@ -611,13 +611,21 @@ export function findTranscriptPathSync(
 /**
  * Flat-layout twin of findTranscriptPathSync: per-launch session dirs
  * (see launch-session-dir.ts) hold transcripts directly, with no per-cwd
- * subdirs. Same authoritative cwd rule — a cwd-mismatched file is never
- * returned.
+ * subdirs.
+ *
+ * The cwd rule is deliberately NOT applied here, and that is a difference from
+ * the shared-tree search above, not an oversight: a launch dir is named after
+ * the FineVibe session id (`<userData>/<provider>-sessions/<uiSessionId>`), so
+ * only that session's launches ever write into it and the id in the filename is
+ * already the ownership proof. Requiring `sameCwd` on top meant a project that
+ * was moved or renamed stopped resolving - its icon AND title froze indefinitely
+ * behind a 2 s-to-60 s backoff - while the watcher kept adopting the same file by
+ * id. The shared tree has no such exclusivity, so it keeps the cwd rule.
  */
 export function findTranscriptPathInFlatDir(
   flatDir: string,
   cliSessionId: string,
-  projectPath: string
+  _projectPath: string
 ): string | null {
   try {
     if (!fs.existsSync(flatDir)) return null;
@@ -626,8 +634,11 @@ export function findTranscriptPathInFlatDir(
       if (!f.endsWith(suffix)) continue;
       const full = path.join(flatDir, f);
       const header = readSessionHeaderSync(full);
+      // The header id must still match: it is what proves this file belongs to the
+      // session the filename claims, and it is untrusted input (see the
+      // COMPATIBLE_SESSION_ID_RE gate upstream).
       if (!header || header.id !== cliSessionId) continue;
-      if (sameCwd(header.cwd, projectPath)) return full;
+      return full;
     }
     return null;
   } catch {

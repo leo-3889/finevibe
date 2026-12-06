@@ -288,3 +288,30 @@ describe('split-layout session-added owner (C2R-09)', () => {
     expect(createFileReaderPaneMock.mock.calls[0]).toEqual(['fr-1', '/x.ts', 3]);
   });
 });
+
+describe('startup restore contract (owner report: sessions are not resumed)', () => {
+  it('reopens a persisted session with isResume, and a session without a CLI id without it', () => {
+    // What runs on `state-loaded` and on every project switch: renderLayout
+    // lazily creates an instance for any session that has none yet (the
+    // getTerminalInstance stub returns undefined here). `isResume` is the 4th
+    // argument and is `!!session.cliSessionId`, so a record that kept its CLI
+    // session id comes back appended to its transcript; one without it starts
+    // fresh instead of guessing an id.
+    const project = appState.addProject('Persisted', '/persisted')!;
+    const withId = appState.addSession(project.id, 'persisted', undefined, 'pi-bolt')!;
+    const fresh = appState.addSession(project.id, 'fresh', undefined, 'pi-bolt')!;
+    // Adoption happens after spawn; stand in for the persisted record.
+    withId.cliSessionId = 'cli-abc';
+
+    createTerminalPaneMock.mockClear();
+    // A second session-add drives a renderLayout that walks BOTH records,
+    // which is what state-loaded and a project switch do.
+    appState.addSession(project.id, 'trigger', undefined, 'pi-bolt');
+
+    const resumed = createTerminalPaneMock.mock.calls.find(c => c[0] === withId.id);
+    const freshCall = createTerminalPaneMock.mock.calls.find(c => c[0] === fresh.id);
+    expect(resumed, 'the persisted session must be reopened').toBeDefined();
+    expect(resumed?.[3]).toBe(true);
+    expect(freshCall?.[3]).toBe(false);
+  });
+});

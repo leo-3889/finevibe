@@ -39,9 +39,15 @@ describe('setHookStatus', () => {
     expect(getStatus('s1')).toBe('working');
   });
 
-  it('ignores hook events for unknown sessions', () => {
+  it('keeps the first status of a session that has not spawned yet', () => {
+    // Reversed 2026-12-06. The old contract dropped any event for an unregistered
+    // id ("ignore events for sessions not managed by FineVibe"), but the only caller
+    // gates on `appState.hasSession` (renderer/index.ts onHookStatus), so an
+    // unregistered id means "real session, PTY not started yet" - and that is exactly
+    // where the FIRST status of a restored tab or an in-flight spawn was lost. A
+    // genuinely unknown id cannot reach here.
     setHookStatus('s1', 'working');
-    expect(getStatus('s1')).toBe('idle');
+    expect(getStatus('s1')).toBe('working');
   });
 
   it('sets completed status', () => {

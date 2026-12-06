@@ -386,14 +386,22 @@ function syncEntry(sessionId: string, e: TranscriptSyncEntry): void {
       // value swallows the refresh and the glyph stays '?' for the whole
       // turn. The (mtime,size) gate above scopes this to real appends, and
       // the renderer's setStatus is a no-op on an identical status.
-      if (status) {
+      // A freshly registered entry that derives null is a conversation that has not
+      // written its first turn yet: the `/clear` case, and a brand-new launch.
+      // Emitting nothing there left the PREVIOUS conversation's glyph painted
+      // (usually 'completed') until the first message arrived. `lastStatus`
+      // undefined means "never emitted for this entry", so this fires once and
+      // cannot resurrect an exited session, whose entry already carries a value.
+      const effective: CliSessionStatus | null =
+        status ?? (e.lastStatus === undefined ? 'waiting' : null);
+      if (effective) {
         try {
-          writeStatus(sessionId, status);
+          writeStatus(sessionId, effective);
           // Review 7c3238b9-2: EDGE trigger — registering a RESUMED session
           // whose transcript already reads `completed` must not re-bill a
           // review (the durable claim in lead-review is the second lock).
           const prevStatus = e.lastStatus;
-          e.lastStatus = status;
+          e.lastStatus = effective;
           // Lead review (team-lead-persona-plan I3): this is the single
           // choke point where a polled transcript status surfaces, so it is
           // where an on-complete review is triggered; the lead module owns

@@ -322,6 +322,7 @@
   animation: pulse 1.2s ease-in-out infinite;
 }
 .card-status-dot.idle { color: var(--text-muted); }
+.card-status-dot.stopped { color: var(--text-muted); }
 
 .board-card-metrics {
   display: flex;

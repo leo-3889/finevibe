@@ -78,7 +78,7 @@ export function initSidebar(): void {
   initResizeHandle();
   appState.on('state-loaded', () => {
     if (appState.sidebarWidth) {
-      sidebarEl.style.width = appState.sidebarWidth + 'px';
+      sidebarEl.style.width = `${appState.sidebarWidth}px`;
     }
     applySidebarCollapsed();
     // initSidebar() runs before appState.load(), so the discussions link was
@@ -150,9 +150,13 @@ export function initSidebar(): void {
   });
   // Status ticks are frequent — update just the affected row's dot rather than
   // rebuilding the whole list (mirrors the tab-bar's surgical update).
+  // The ACTIVE project is patched too: excluding it left the card the operator is
+  // looking at on a stale glyph while every other project's card updated, and no
+  // other subscriber repaints it on an activity tick (this and
+  // active-sessions-panel.ts:134 are the only two).
   onActivityChange((sessionId) => {
     const project = appState.projects.find((p) => p.sessions.some((s) => s.id === sessionId));
-    if (!project || project.id === appState.activeProjectId) return;
+    if (!project) return;
     const dot = projectListEl.querySelector(
       `.project-item[data-project-id="${project.id}"] .project-status`,
     );
@@ -338,10 +342,10 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
   const wrapper = document.createElement('div');
   // The wrapper carries `.active` so CSS can style the whole row (header + tabs
   // + panel) as one card without a `:has()` selector.
-  wrapper.className = 'project-row' + (isActive ? ' active' : '');
+  wrapper.className = `project-row${isActive ? ' active' : ''}`;
 
   const el = document.createElement('div');
-  el.className = 'project-item' + (isActive ? ' active' : '');
+  el.className = `project-item${isActive ? ' active' : ''}`;
   el.setAttribute('role', 'listitem');
   el.dataset.projectId = project.id;
   el.draggable = true;
@@ -415,7 +419,7 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
   const crossesFavoriteGroup = (draggedId: string | undefined): boolean => {
     if (!draggedId) return false;
     const dragged = appState.projects.find((p) => p.id === draggedId);
-    return !!dragged && (dragged.favorite === true) !== (project.favorite === true);
+    return dragged !== undefined && (dragged.favorite === true) !== (project.favorite === true);
   };
 
   el.addEventListener('dragstart', (e) => {
@@ -470,9 +474,9 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
   });
 
   el.addEventListener('dragend', () => {
-    projectListEl.querySelectorAll('.project-item.dragging, .project-item.drag-over-top, .project-item.drag-over-bottom').forEach(node => {
+    for (const node of Array.from(projectListEl.querySelectorAll('.project-item.dragging, .project-item.drag-over-top, .project-item.drag-over-bottom'))) {
       node.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
-    });
+    }
   });
 
   wrapper.appendChild(el);
@@ -563,7 +567,7 @@ function buildProjectActions(
     const gitBtn = makeActionButton(t('sidebar.git'), ICON_GIT, openPanel === 'git');
     gitBtn.classList.add('panel-toggle', 'git-toggle');
     const badge = document.createElement('span');
-    badge.className = 'project-action-badge' + (gitCount === 0 ? ' hidden' : '');
+    badge.className = `project-action-badge${gitCount === 0 ? ' hidden' : ''}`;
     badge.textContent = String(gitCount);
     gitBtn.appendChild(badge);
     gitBtn.addEventListener('click', (e) => {
@@ -579,7 +583,7 @@ function buildProjectActions(
 function makeActionButton(label: string, iconSvg: string, active: boolean, hint?: string): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
-  btn.className = 'project-action-btn' + (active ? ' active' : '');
+  btn.className = `project-action-btn${active ? ' active' : ''}`;
   // pi-lens-ignore: xss-innerhtml, no-inner-html
   btn.innerHTML = `<span class="action-icon" aria-hidden="true">${iconSvg}</span><span class="action-label">${esc(label)}</span>`;
   attachHoverCard(btn, hint ?? label);
@@ -737,11 +741,13 @@ export function promptNewProject(): void {
   let dirExists = false;
   const updateConfirmLabel = () => {
     if (!confirmBtnEl) return;
-    confirmBtnEl.textContent = isCheckoutLabel
-      ? t('sidebar.newProject.checkoutAndCreate')
-      : dirExists
-        ? t('sidebar.newProject.selectButton')
-        : baseConfirmLabel;
+    if (isCheckoutLabel) {
+      confirmBtnEl.textContent = t('sidebar.newProject.checkoutAndCreate');
+    } else if (dirExists) {
+      confirmBtnEl.textContent = t('sidebar.newProject.selectButton');
+    } else {
+      confirmBtnEl.textContent = baseConfirmLabel;
+    }
   };
 
   // The directory probe runs at open for the prefill only, then on blur,
@@ -766,7 +772,7 @@ export function promptNewProject(): void {
     }
     const probeChain = async (value: string): Promise<boolean> => {
       const expanded = await window.finevibe.fs.expandPath(value);
-      return await window.finevibe.fs.isDirectory(expanded);
+      return window.finevibe.fs.isDirectory(expanded);
     };
     try {
       apply(await probeChain(trimmed));
@@ -978,7 +984,7 @@ function initResizeHandle(): void {
       return;
     }
     const width = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, e.clientX));
-    sidebarEl.style.width = width + 'px';
+    sidebarEl.style.width = `${width}px`;
   });
 
   document.addEventListener('mouseup', () => {
@@ -1087,7 +1093,7 @@ function showProjectContextMenu(x: number, y: number, project: ProjectRecord): v
   const hasSessions = project.sessions.length > 0;
 
   const closeAllItem = document.createElement('div');
-  closeAllItem.className = 'tab-context-menu-item' + (!hasSessions ? ' disabled' : '');
+  closeAllItem.className = `tab-context-menu-item${hasSessions ? '' : ' disabled'}`;
   closeAllItem.textContent = t('contextMenu.project.closeAllSessions');
   if (hasSessions) {
     closeAllItem.addEventListener('click', (e) => {

@@ -20,6 +20,7 @@ export function statusLabel(status: SessionStatus): string {
     case 'idle': return t('board.status.idle');
     case 'completed': return t('board.status.done');
     case 'input': return t('board.status.input');
+    case 'stopped': return t('board.status.stopped');
   }
 }
 
