@@ -70,24 +70,26 @@ export default defineConfig({
         // Measured 2026-12-06 over the full suite with the map above, rounded
         // DOWN, so this is a floor and not an aspiration: raise it as coverage
         // grows, never lower it (v8 drifts ~0.02 pp run to run, hence integers).
-        // Measured now: statements 77.69 / branches 69.93 / functions 75.37 /
-        // lines 80.06, at 4668 tests. Raised from 71/64/69/73 (measured
-        // 2026-10-28) by covering the seven components that sat at 0%:
-        // readiness-widget, top-files-widget, board-task-modal, git-status-bar,
-        // grid, session-inspector-views and mcp-add-modal. Lines is the metric
-        // that crossed the owner's 80% target; branches at 69.93 is the honest
-        // gap and is spread thin across every conditional rather than sitting in
-        // untested files, so it will not close by covering whole modules.
+        // Measured now: statements 79.16 / branches 71.77 / functions 76.35 /
+        // lines 81.53, at 4745 tests. Raised twice on 2026-12-06: first from
+        // 71/64/69/73 by covering the seven components that sat at 0%, then to
+        // 77/69/75/80, then to these by cutting 235 uncovered branch arms in
+        // mcp-inspector, session-inspector and file-reader. Lines crossed the
+        // owner's 80% target on the first raise. Branches at 71.77 is the
+        // honest gap and is spread thin across every conditional rather than
+        // sitting in untested files, so it will not close by covering whole
+        // modules: 80% needs 1,373 more arms and the 14 largest-branch files
+        // hold 1,396 uncovered between them.
         // By area: main 88.8% lines, renderer 65.4% (205 files),
         // and src/preload is fully bridged under test - preload.ts 100% lines
         // (row 22's surface walk) and browser-tab-preload.ts 98.5% lines /
         // 100% functions (row 22's guest-command test; the tail is the
         // pointer-guard branches). The preload share is now at its practical
         // ceiling: the remaining branches are jsdom-unreachable canvas paths.
-        statements: 77,
-        branches: 69,
-        functions: 75,
-        lines: 80,
+        statements: 79,
+        branches: 71,
+        functions: 76,
+        lines: 81,
       }
     },
   },
