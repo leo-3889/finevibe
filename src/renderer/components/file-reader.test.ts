@@ -213,7 +213,11 @@ describe('CRLF rendering (raw file reader)', () => {
   // white-space:pre + LF-only splitting rendered every line of a CRLF file
   // double-height: the trailing '\r' after the split leaves a visibly empty
   // line per source line. The pane normalizes CRLF/CR to LF before splitting.
-  async function renderRaw(sessionId: string, content: string): Promise<ReturnType<typeof getFileReaderInstance>> {
+  // NonNullable: getFileReaderInstance returns T | undefined, and every caller
+  // here has just created the pane, so the undefined arm is unreachable. Without
+  // it each call site trips "instance is possibly undefined" - and the project's
+  // typecheck excludes renderer tests (OPEN-36), so nothing else would catch it.
+  async function renderRaw(sessionId: string, content: string): Promise<NonNullable<ReturnType<typeof getFileReaderInstance>>> {
     Object.assign(window.finevibe.fs, { readFile: vi.fn(async () => ({ ok: true, content })) });
     createFileReaderPane(sessionId, `/repo/${sessionId}.txt`);
     const instance = getFileReaderInstance(sessionId)!;
@@ -264,7 +268,9 @@ describe('file preview reads the file and watches its directory', () => {
   it('reads and watches the local path with no host argument', async () => {
     const readFile = vi.fn().mockResolvedValue({ ok: true, content: 'local' });
     const watchDir = vi.fn();
-    Object.assign((globalThis as unknown as { window: { finevibe: { fs: unknown } } }).window.finevibe.fs, {
+    // `fs: object`, not `unknown`: Object.assign's overloads need an object type,
+    // and `unknown` matches neither.
+    Object.assign((globalThis as unknown as { window: { finevibe: { fs: object } } }).window.finevibe.fs, {
       readFile, watchDir,
     });
     createFileReaderPane('local-pane', '/repo/local.ts');
