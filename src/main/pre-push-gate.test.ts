@@ -153,6 +153,24 @@ describe('pre-push privacy gate (identity + credentials)', () => {
     expect(report).not.toContain(HOST);
   });
 
+  it('tree: a line matching two patterns reports both, not just the first', () => {
+    const repo = makeRepo();
+    repos.push(repo);
+    // A new ref (remote sha all zeros) scans the tip tree - the batched path: one
+    // `git grep -e A -e B ...` for every pattern, then attribution in JS.
+    // Assembled at runtime: a literal token in this file would trip the
+    // self-clean gate below, which scans the repo's own tree with these patterns.
+    const token = 'gh' + 'p_' + 'a'.repeat(22);
+    const npmToken = 'np' + 'm_' + 'b'.repeat(20);
+    const tip = commit(repo, 'leak.txt', `a = "${token}"; b = "${npmToken}"\n`);
+    const hits = gate(repo, tip, '0'.repeat(40));
+    // One line, two patterns. Stopping at the first match would silently drop a
+    // credential class from the report, and the batched spawn no longer tells us
+    // which pattern matched - JS does.
+    expect(hits.map((h) => h.pattern).sort()).toEqual(['GIT_SECRET_TOKEN', 'GIT_SECRET_TOKEN_NPM']);
+    expect(hits.every((h) => h.line === 1)).toBe(true);
+  });
+
   it('range: lan ip, home path and noreply identity all block', () => {
     const repo = makeRepo();
     repos.push(repo);
