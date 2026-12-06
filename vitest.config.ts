@@ -67,20 +67,27 @@ export default defineConfig({
       // every PR, so a breach is red in CI too. The flaky win32 suite (queue OPEN-4)
       // can redden that same job without the floor being the cause.
       thresholds: {
-        // Measured 2026-10-28 over the full suite with the map above, rounded
+        // Measured 2026-12-06 over the full suite with the map above, rounded
         // DOWN, so this is a floor and not an aspiration: raise it as coverage
         // grows, never lower it (v8 drifts ~0.02 pp run to run, hence integers).
-        // Measured now: statements 71.39 / branches 64.54 / functions 69.98 /
-        // lines 73.62. By area: main 88.8% lines, renderer 65.4% (205 files),
+        // Measured now: statements 77.69 / branches 69.93 / functions 75.37 /
+        // lines 80.06, at 4668 tests. Raised from 71/64/69/73 (measured
+        // 2026-10-28) by covering the seven components that sat at 0%:
+        // readiness-widget, top-files-widget, board-task-modal, git-status-bar,
+        // grid, session-inspector-views and mcp-add-modal. Lines is the metric
+        // that crossed the owner's 80% target; branches at 69.93 is the honest
+        // gap and is spread thin across every conditional rather than sitting in
+        // untested files, so it will not close by covering whole modules.
+        // By area: main 88.8% lines, renderer 65.4% (205 files),
         // and src/preload is fully bridged under test - preload.ts 100% lines
         // (row 22's surface walk) and browser-tab-preload.ts 98.5% lines /
         // 100% functions (row 22's guest-command test; the tail is the
         // pointer-guard branches). The preload share is now at its practical
         // ceiling: the remaining branches are jsdom-unreachable canvas paths.
-        statements: 71,
-        branches: 64,
-        functions: 69,
-        lines: 73,
+        statements: 77,
+        branches: 69,
+        functions: 75,
+        lines: 80,
       }
     },
   },
