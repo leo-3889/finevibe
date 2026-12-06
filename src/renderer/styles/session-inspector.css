@@ -9,8 +9,7 @@
 
 #terminal-container.inspector-open:not(.swarm-mode) .terminal-pane,
 #terminal-container.inspector-open:not(.swarm-mode) .file-viewer-pane,
-#terminal-container.inspector-open:not(.swarm-mode) .file-reader-pane,
-#terminal-container.inspector-open:not(.swarm-mode) .remote-terminal-pane {
+#terminal-container.inspector-open:not(.swarm-mode) .file-reader-pane {
   grid-column: 1;
   position: relative;
   top: auto;
