@@ -169,6 +169,26 @@ describe('hydrateLoadedState', () => {
     });
   });
 
+  it('fills activeSessionStatuses keys missing from an older save with defaults', () => {
+    const state = baseState({});
+    // A partial object reads a missing sub-key as false in the panel resolver,
+    // which would silently switch those rows off.
+    state.preferences = {
+      activeSessionStatuses: { working: true },
+    } as unknown as PersistedState['preferences'];
+
+    hydrateLoadedState(state, {
+      activeSessionStatuses: { working: false, waiting: false, input: true, completed: true },
+    } as Preferences);
+
+    expect(state.preferences.activeSessionStatuses).toEqual({
+      working: true,
+      waiting: false,
+      input: true,
+      completed: true,
+    });
+  });
+
   // The multi-host feature now lives on branch `extract/hosts-standalone`. What
   // still has to hold is that a state.json it wrote is a VALID file: every
   // project and session survives, and none of the retired keys are left in

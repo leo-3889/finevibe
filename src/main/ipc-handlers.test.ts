@@ -783,10 +783,16 @@ describe('store:save preferences allowlist (SA-P2-4)', () => {
     const store = await import('./store');
     handlers.get('store:save')!({}, {
       projects: [],
-      preferences: { theme: 'light', zoomFactor: 1.25, locale: 'zh-CN', keybindings: { 'a': 'b' } },
+      preferences: {
+        theme: 'light', zoomFactor: 1.25, locale: 'zh-CN', keybindings: { 'a': 'b' },
+        // Nested-object key: the filter is per top-level key, but a missing
+        // allowlist entry drops the whole object on every save (OPEN-9).
+        activeSessionStatuses: { working: true, waiting: true, input: true, completed: false },
+      },
     } as never);
     expect(vi.mocked(store.saveState).mock.calls[0][0].preferences).toEqual({
       theme: 'light', zoomFactor: 1.25, locale: 'zh-CN', keybindings: { 'a': 'b' },
+      activeSessionStatuses: { working: true, waiting: true, input: true, completed: false },
     });
   });
 

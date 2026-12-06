@@ -81,6 +81,7 @@ beforeEach(() => {
   appState.preferences.bidiTextEnabled = false;
   appState.preferences.showUsageLimits = true;
   appState.preferences.boardCardMetrics = true;
+  delete appState.preferences.activeSessionStatuses;
   document.body.innerHTML = '';
 });
 
@@ -130,6 +131,7 @@ describe('appearance section: one batched write', () => {
       sidebarViews: {
         fileTree: false, gitPanel: false, sessionHistory: false, discussions: false, activeSessions: false,
       },
+      activeSessionStatuses: { working: true, waiting: false, input: true, completed: true },
       bidiTextEnabled: true,
     });
     // Diff-included keys are absent when untouched (see the board-metrics case).
@@ -187,6 +189,33 @@ describe('appearance section: one batched write', () => {
     expect(appState.setPreferences.mock.calls[1][0]).not.toHaveProperty('showUsageLimits');
   });
 
+  it('seeds the four Active Session status rows from the stored set and round-trips them', async () => {
+    // Absent key → the default set (`waiting` off), and the save writes all four
+    // back in the same batched patch.
+    const seeded = await mount();
+    expect(seeded.checkbox('pref-active-status-working').checked).toBe(true);
+    expect(seeded.checkbox('pref-active-status-waiting').checked).toBe(false);
+    expect(seeded.checkbox('pref-active-status-input').checked).toBe(true);
+    expect(seeded.checkbox('pref-active-status-completed').checked).toBe(true);
+    seeded.checkbox('pref-active-status-waiting').checked = true;
+    seeded.save();
+    expect(appState.setPreferences).toHaveBeenCalledTimes(1);
+    expect(appState.setPreferences.mock.calls[0][0].activeSessionStatuses).toEqual({
+      working: true, waiting: true, input: true, completed: true,
+    });
+
+    const stored = await mount({
+      preferences: { activeSessionStatuses: { working: false, waiting: true, input: false, completed: false } },
+    });
+    expect(stored.checkbox('pref-active-status-working').checked).toBe(false);
+    expect(stored.checkbox('pref-active-status-waiting').checked).toBe(true);
+    stored.checkbox('pref-active-status-completed').checked = true;
+    stored.save();
+    expect(appState.setPreferences.mock.calls[1][0].activeSessionStatuses).toEqual({
+      working: false, waiting: true, input: false, completed: true,
+    });
+  });
+
   it('keeps every other value intact when the write fails, so a retry sends the same patch', async () => {
     const { save, checkbox, select } = await mount({ views: ['fileTree'] });
     checkbox('pref-bidi-text').checked = true;
@@ -208,6 +237,7 @@ describe('appearance section: one batched write', () => {
       sidebarViews: {
         fileTree: true, gitPanel: false, sessionHistory: false, discussions: false, activeSessions: false,
       },
+      activeSessionStatuses: { working: true, waiting: false, input: true, completed: true },
       bidiTextEnabled: true,
     });
     // Zoom is applied live by its own onChange, never part of the saved patch.

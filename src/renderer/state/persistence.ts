@@ -1,4 +1,4 @@
-import type { BoardColumn, BoardData, PersistedState, Preferences, ProjectRecord, SessionRecord, SidebarViews } from '../../shared/types.js';
+import type { BoardColumn, BoardData, PersistedState, Preferences, ProjectRecord, SessionRecord } from '../../shared/types.js';
 import { restoreCost } from '../session-cost.js';
 import { restoreContext } from '../session-context.js';
 import { buildKanbanSession } from './session-factory.js';
@@ -48,6 +48,16 @@ function dropLegacyHostKeys(state: PersistedState): void {
   }
 }
 
+/** Sub-keys absent from a saved object inherit the default (see hydrateLoadedState). */
+function mergePrefKeys<D extends object>(defaults: D | undefined, saved: Partial<D> | undefined): D | undefined {
+  if (!defaults) return undefined;
+  const merged = { ...defaults };
+  for (const key of Object.keys(merged) as (keyof D)[]) {
+    if (saved?.[key] !== undefined) merged[key] = saved[key] as D[keyof D];
+  }
+  return merged;
+}
+
 /**
  * Apply forward-compat migrations and runtime priming to a freshly-loaded state.
  * Mutates `state` in place.
@@ -65,16 +75,13 @@ export function hydrateLoadedState(state: PersistedState, defaultPreferences: Pr
   dropLegacyHostKeys(state);
   // Per-key merge: a save written before a new sidebar section existed must
   // inherit its default instead of leaving the key undefined (the shallow
-  // spread above replaces the whole object).
-  const defaultViews = defaultPreferences.sidebarViews;
-  const savedViews = state.preferences.sidebarViews;
-  if (defaultViews) {
-    const views: SidebarViews = { ...defaultViews };
-    for (const key of Object.keys(views) as (keyof SidebarViews)[]) {
-      if (savedViews?.[key] !== undefined) views[key] = savedViews[key];
-    }
-    state.preferences.sidebarViews = views;
-  }
+  // spread above replaces the whole object). Same for a partial
+  // `activeSessionStatuses`, whose missing sub-key would otherwise read false
+  // and silently switch that status row off.
+  state.preferences.sidebarViews = mergePrefKeys(defaultPreferences.sidebarViews, state.preferences.sidebarViews);
+  state.preferences.activeSessionStatuses = mergePrefKeys(
+    defaultPreferences.activeSessionStatuses, state.preferences.activeSessionStatuses,
+  );
   // Legacy: a single global default profile → per-provider map, keyed on the
   // profile's own provider. A dangling id is dropped (it would never resolve).
   const legacyDefault = (state.preferences as { defaultProfileId?: string }).defaultProfileId;

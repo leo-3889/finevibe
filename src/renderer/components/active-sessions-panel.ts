@@ -1,5 +1,5 @@
 import { appState } from '../state.js';
-import { ProjectRecord } from '../../shared/types.js';
+import { Preferences, ProjectRecord } from '../../shared/types.js';
 import { getStatus, SessionStatus, onChange as onActivityChange, STATUS_GLYPH } from '../session-activity.js';
 import { STATUS_PRIORITY } from '../project-status.js';
 import { isCliSession } from '../session-utils.js';
@@ -14,26 +14,48 @@ export interface ActiveSessionRow {
   status: SessionStatus;
 }
 
+type ActiveStatusConfig = NonNullable<Preferences['activeSessionStatuses']>;
+
+/** The statuses a session can be filtered on, and the canonical default set. */
+export const ACTIVE_STATUS_KEYS = ['working', 'waiting', 'input', 'completed'] as const;
+export const DEFAULT_ACTIVE_SESSION_STATUSES: ActiveStatusConfig = {
+  working: true,
+  waiting: false,
+  input: true,
+  completed: true,
+};
+
+/** Resolve the configured set of statuses that count as "active". */
+export function resolveActiveStatuses(
+  prefs: Pick<Preferences, 'activeSessionStatuses'>,
+): Set<SessionStatus> {
+  const cfg = prefs.activeSessionStatuses ?? DEFAULT_ACTIVE_SESSION_STATUSES;
+  return new Set(ACTIVE_STATUS_KEYS.filter((k) => cfg[k]));
+}
 
 /**
- * Pure selector: gather every open CLI session across all projects, ordered by
- * urgency (`STATUS_PRIORITY`) then project name then session name. Live status
- * is display and ordering only — it never hides a row. DOM-free so it can be
- * unit-tested. */
+ * Pure selector: gather every open CLI session whose live status is in
+ * `activeStatuses`, ordered by urgency (`STATUS_PRIORITY`) then project name
+ * then session name. Live status is display and ordering; the configured set
+ * decides which statuses are listed at all (`idle` never is — it is not a key
+ * of `ACTIVE_STATUS_KEYS`). DOM-free so it can be unit-tested. */
 export function selectActiveSessions(
   projects: ProjectRecord[],
   statusOf: (sessionId: string) => SessionStatus,
+  activeStatuses: Set<SessionStatus>,
 ): ActiveSessionRow[] {
   const rows: ActiveSessionRow[] = [];
   for (const project of projects) {
     for (const session of project.sessions) {
       if (!isCliSession(session)) continue;
+      const status = statusOf(session.id);
+      if (!activeStatuses.has(status)) continue;
       rows.push({
         projectId: project.id,
         projectName: project.name,
         sessionId: session.id,
         sessionName: session.name,
-        status: statusOf(session.id),
+        status,
       });
     }
   }
@@ -68,7 +90,9 @@ function renderActiveSessions(): void {
   }
 
   const enabled = appState.sidebarView('activeSessions') && appState.projects.length > 1;
-  const rows = enabled ? selectActiveSessions(appState.projects, getStatus) : [];
+  const rows = enabled
+    ? selectActiveSessions(appState.projects, getStatus, resolveActiveStatuses(appState.preferences))
+    : [];
 
   if (rows.length === 0) {
     containerEl.classList.add('hidden');

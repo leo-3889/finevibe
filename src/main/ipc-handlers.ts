@@ -61,7 +61,7 @@ const PREFERENCE_KEYS = {
   // at this boundary, so the toggle would never persist.
   showUsageLimits: true,
   keybindings: true, theme: true, readinessExcludedProviders: true,
-  sidebarViews: true, boardCardMetrics: true,
+  sidebarViews: true, activeSessionStatuses: true, boardCardMetrics: true,
   tuiMouseMode: true,
   chromeImport: true,
 } satisfies Record<keyof Preferences, true>;

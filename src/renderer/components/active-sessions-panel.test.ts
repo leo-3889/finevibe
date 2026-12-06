@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { selectActiveSessions, initActiveSessions } from './active-sessions-panel.js';
+import {
+  selectActiveSessions, initActiveSessions, resolveActiveStatuses,
+  ACTIVE_STATUS_KEYS, DEFAULT_ACTIVE_SESSION_STATUSES,
+} from './active-sessions-panel.js';
 import { appState } from '../state.js';
+import { _resetForTesting as resetActivity, initSession, setHookStatus } from '../session-activity.js';
 import type { SessionStatus } from '../session-activity.js';
 import type { ProjectRecord, ProviderId } from '../../shared/types.js';
 
@@ -26,10 +30,17 @@ const project = (
 
 const statusMap = (m: Record<string, SessionStatus>) => (id: string): SessionStatus => m[id] ?? 'idle';
 
+// The configured set the selector filters on; tests that do not care about the
+// filter pass everything the statuses can be.
+// Every status the selector can filter on, plus the two it can never list
+// (`idle`/`stopped` are outside ACTIVE_STATUS_KEYS by design).
+const FILTERABLE = new Set<SessionStatus>(ACTIVE_STATUS_KEYS);
+const EVERY = new Set<SessionStatus>([...ACTIVE_STATUS_KEYS, 'idle', 'stopped']);
+
 // Host-meta stub for the pure selector: Local is neutral, hosts carry colors.
 
 describe('selectActiveSessions', () => {
-  it('lists every open CLI session across all projects, regardless of status', () => {
+  it('lists only the sessions whose live status is in the configured set', () => {
     const projects = [
       project('p1', 'Alpha', [
         { id: 's1' },
@@ -41,12 +52,34 @@ describe('selectActiveSessions', () => {
     ];
     const statusOf = statusMap({ s1: 'working', s2: 'waiting', s3: 'completed', s4: 'input', s5: 'idle' });
 
-    const rows = selectActiveSessions(projects, statusOf);
+    // The default set (working/input/completed) is what a fresh install gets.
+    const rows = selectActiveSessions(projects, statusOf, resolveActiveStatuses({}));
+    expect(rows.map((r) => r.sessionId).sort()).toEqual(['s1', 's3', 's4']);
+    expect(rows.find((r) => r.sessionId === 's1')!.status).toBe('working');
 
-    // Every open session is listed — waiting and idle included.
-    expect(rows.map((r) => r.sessionId).sort()).toEqual(['s1', 's2', 's3', 's4', 's5']);
-    expect(rows.find((r) => r.sessionId === 's2')!.status).toBe('waiting');
-    expect(rows.find((r) => r.sessionId === 's5')!.status).toBe('idle');
+    // One status at a time: the filter is per status, not a prefix rule.
+    const byStatus: Record<string, string> = { working: 's1', waiting: 's2', input: 's4', completed: 's3' };
+    for (const key of ACTIVE_STATUS_KEYS) {
+      expect(selectActiveSessions(projects, statusOf, new Set([key])).map((r) => r.sessionId))
+        .toEqual([byStatus[key]]);
+    }
+
+    // An empty set empties the panel, which then hides the whole section.
+    expect(selectActiveSessions(projects, statusOf, new Set())).toEqual([]);
+  });
+
+  it('never yields `idle`: no configuration can list an inactive session', () => {
+    for (const working of [false, true]) {
+      for (const waiting of [false, true]) {
+        for (const input of [false, true]) {
+          for (const completed of [false, true]) {
+            const set = resolveActiveStatuses({ activeSessionStatuses: { working, waiting, input, completed } });
+            expect(set.has('idle')).toBe(false);
+            for (const s of set) expect(ACTIVE_STATUS_KEYS).toContain(s);
+          }
+        }
+      }
+    }
   });
 
   it('excludes non-CLI sessions (those with a type set)', () => {
@@ -57,7 +90,7 @@ describe('selectActiveSessions', () => {
       ]),
     ];
 
-    const rows = selectActiveSessions(projects, statusMap({}));
+    const rows = selectActiveSessions(projects, statusMap({ cli: 'working' }), FILTERABLE);
 
     expect(rows.map((r) => r.sessionId)).toEqual(['cli']);
   });
@@ -68,7 +101,11 @@ describe('selectActiveSessions', () => {
       project('p2', 'Beta', [{ id: 's2' }]),
     ];
 
-    const rows = selectActiveSessions(projects, statusMap({}));
+    const rows = selectActiveSessions(
+      projects,
+      statusMap({ s1: 'working', s2: 'completed' }),
+      FILTERABLE,
+    );
 
     expect(rows).toHaveLength(2);
     expect(rows.map((r) => [r.projectId, r.projectName, r.sessionId].join('/')).sort()).toEqual([
@@ -101,9 +138,14 @@ describe('selectActiveSessions', () => {
       'stopped-b': 'stopped',
     });
 
-    const rows = selectActiveSessions(projects, statusOf);
+    // `idle-a` and `stopped-b` are outside the set, so they never reach the sort.
+    const rows = selectActiveSessions(projects, statusOf, resolveActiveStatuses({}));
 
-    expect(rows.map((r) => r.sessionId)).toEqual([
+    expect(rows.map((r) => r.sessionId)).toEqual(['input-a', 'input-b', 'working-a', 'completed-b']);
+
+    // The sort itself is unchanged: with every status in the set, urgency still
+    // leads and project then session name break the tie.
+    expect(selectActiveSessions(projects, statusOf, EVERY).map((r) => r.sessionId)).toEqual([
       'input-a',
       'input-b',
       'waiting-a',
@@ -115,10 +157,26 @@ describe('selectActiveSessions', () => {
   });
 
   it('returns empty for no projects or no sessions', () => {
-    expect(selectActiveSessions([], statusMap({}))).toEqual([]);
-    expect(selectActiveSessions([project('p1', 'Alpha', [])], statusMap({}))).toEqual([]);
+    expect(selectActiveSessions([], statusMap({}), FILTERABLE)).toEqual([]);
+    expect(selectActiveSessions([project('p1', 'Alpha', [])], statusMap({}), FILTERABLE)).toEqual([]);
   });
 
+});
+
+describe('resolveActiveStatuses', () => {
+  it('falls back to the default set when the preference is absent', () => {
+    // `waiting` is the one status the default set leaves out.
+    expect([...resolveActiveStatuses({})].sort()).toEqual(['completed', 'input', 'working']);
+    expect(DEFAULT_ACTIVE_SESSION_STATUSES).toEqual({ working: true, waiting: false, input: true, completed: true });
+  });
+
+  it('honors the flags, and reads a missing sub-key as off', () => {
+    expect([...resolveActiveStatuses({ activeSessionStatuses: { working: true, waiting: false, input: false, completed: false } })])
+      .toEqual(['working']);
+    // A partial object from an older save: hydrateLoadedState fills the gaps, and
+    // a resolver that met one would treat it as off rather than throw.
+    expect([...resolveActiveStatuses({ activeSessionStatuses: { working: true } as never })]).toEqual(['working']);
+  });
 });
 
 
@@ -132,12 +190,21 @@ describe('active session row attribute safety', () => {
   const created: string[] = [];
 
   beforeEach(() => {
+    // The panel now filters on live status, and a session that never reported one
+    // reads 'stopped' — seed 'working' per test or nothing renders.
+    resetActivity();
     document.body.innerHTML = '<div id="sidebar-active-sessions"></div>';
   });
 
   afterEach(() => {
     for (const id of created.splice(0)) appState.removeProject(id);
+    resetActivity();
   });
+
+  const seedWorking = (sessionId: string) => {
+    initSession(sessionId);
+    setHookStatus(sessionId, 'working');
+  };
 
   it('renders quoted names as literals that cannot break the attributes', () => {
     const name = 'proj"x " onmouseover="alert(1)';
@@ -145,6 +212,7 @@ describe('active session row attribute safety', () => {
     const beta = appState.addProject('Beta', '/beta');
     created.push(alpha.id, beta.id);
     appState.addSession(alpha.id, 'name"y');
+    seedWorking(appState.projects.find((p) => p.id === alpha.id)!.sessions[0].id);
 
     initActiveSessions();
 
@@ -167,6 +235,7 @@ describe('active session row attribute safety', () => {
     const beta = appState.addProject('Beta', '/beta');
     created.push(alpha.id, beta.id);
     appState.addSession(alpha.id, 'fix "x" bug');
+    seedWorking(appState.projects.find((p) => p.id === alpha.id)!.sessions[0].id);
 
     initActiveSessions();
 

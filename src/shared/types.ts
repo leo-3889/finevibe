@@ -520,6 +520,18 @@ export interface SidebarViews {
   activeSessions: boolean;
 }
 
+/**
+ * Which live session statuses count as "active" for the global Active Sessions
+ * sidebar section. `idle` is deliberately absent: an untouched session is not
+ * "active", so no setting can list it. Absent key ⇒ DEFAULT_ACTIVE_SESSION_STATUSES.
+ */
+export interface ActiveSessionStatuses {
+  working: boolean;
+  waiting: boolean;
+  input: boolean;
+  completed: boolean;
+}
+
 export interface Preferences {
   soundOnSessionWaiting: boolean;
   notificationsDesktop: boolean;
@@ -586,6 +598,7 @@ export interface Preferences {
   theme?: 'dark' | 'light';
   readinessExcludedProviders?: ProviderId[];
   sidebarViews?: SidebarViews;
+  activeSessionStatuses?: ActiveSessionStatuses;
   boardCardMetrics?: boolean;
   /** Row 69 (owner decision): true = plain-left forwards to mouse-tracking
    * TUIs; local selection is Shift+drag (macOS: Option+drag too). */

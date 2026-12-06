@@ -5,13 +5,15 @@ import { t } from '../../i18n.js';
 import type { PreferencesContext, SectionController } from './section.js';
 import { sectionDesc, subheading, toggleRow } from './shared.js';
 
-import type { Preferences, SidebarViews } from '../../../shared/types.js';
+import type { Preferences, ActiveSessionStatuses, SidebarViews } from '../../../shared/types.js';
+import { DEFAULT_ACTIVE_SESSION_STATUSES } from '../active-sessions-panel.js';
 
 export function createAppearanceSection(ctx: PreferencesContext): SectionController {
   let themeSelect: CustomSelectInstance | null = null;
   let zoomSelect: CustomSelectInstance | null = null;
   let zoomPrefUnsub: (() => void) | null = null;
   let sidebarCheckboxes: Record<keyof SidebarViews, HTMLInputElement> | null = null;
+  let statusCheckboxes: Record<keyof ActiveSessionStatuses, HTMLInputElement> | null = null;
   let boardCardMetricsCheckbox: HTMLInputElement | null = null;
   let bidiTextCheckbox: HTMLInputElement | null = null;
   let usageLimitsCheckbox: HTMLInputElement | null = null;
@@ -90,6 +92,24 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       }
       sidebarCheckboxes = checkboxes;
 
+      container.appendChild(subheading(t('appearance.activeSessionStatuses')));
+
+      const statusToggles: { key: keyof ActiveSessionStatuses; label: string }[] = [
+        { key: 'working', label: t('help.status.working') },
+        { key: 'input', label: t('help.status.input') },
+        { key: 'waiting', label: t('help.status.waiting') },
+        { key: 'completed', label: t('help.status.completed') },
+      ];
+
+      const activeStatuses = appState.preferences.activeSessionStatuses ?? DEFAULT_ACTIVE_SESSION_STATUSES;
+      const statusBoxes = {} as Record<keyof ActiveSessionStatuses, HTMLInputElement>;
+      for (const toggle of statusToggles) {
+        const { row, checkbox } = toggleRow(`pref-active-status-${toggle.key}`, toggle.label, activeStatuses[toggle.key]);
+        container.appendChild(row);
+        statusBoxes[toggle.key] = checkbox;
+      }
+      statusCheckboxes = statusBoxes;
+
       container.appendChild(subheading(t('appearance.board')));
 
       const boardMetrics = toggleRow('pref-board-card-metrics', t('appearance.showMetricsOnCards'), appState.preferences.boardCardMetrics ?? true);
@@ -110,6 +130,14 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
           discussions: sidebarCheckboxes.discussions.checked,
           fileTree: sidebarCheckboxes.fileTree.checked,
           activeSessions: sidebarCheckboxes.activeSessions.checked,
+        };
+      }
+      if (statusCheckboxes) {
+        patch.activeSessionStatuses = {
+          working: statusCheckboxes.working.checked,
+          waiting: statusCheckboxes.waiting.checked,
+          input: statusCheckboxes.input.checked,
+          completed: statusCheckboxes.completed.checked,
         };
       }
       if (bidiTextCheckbox) {

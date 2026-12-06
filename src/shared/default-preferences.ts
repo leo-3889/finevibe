@@ -35,6 +35,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   zoomFactor: 1.0,
   readinessExcludedProviders: [],
   sidebarViews: { gitPanel: true, sessionHistory: true, discussions: true, fileTree: true, activeSessions: true },
+  // Which statuses the Active Sessions sidebar section lists. `waiting` is off
+  // by default (upstream 11eecaf8) and `idle` is not configurable at all.
+  activeSessionStatuses: { working: true, waiting: false, input: true, completed: true },
   boardCardMetrics: true,
   tuiMouseMode: false,
   defaultProjectsFolder: '',
