@@ -162,6 +162,7 @@ export function formatHits(hits: PrivacyHit[]): string {
   // Code-unit sort is intended here, not by accident: these are display rows of
   // `[rev] file:line PATTERN`, never numbers, so the "numbers sort wrong" hazard
   // a bare .sort() carries does not apply. Deterministic output is the point.
+  // pi-lens-ignore: no-sort-without-comparator
   const rows = [...new Set(hits.map((h) => `[${h.rev}] ${h.file}:${h.line} ${h.pattern}`))].sort()
   return [
     ...rows,
