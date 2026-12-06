@@ -9,10 +9,12 @@ All notable changes to this project will be documented in this file.
 - Star projects, pinning them above the rest in the sidebar
 - A build-number segment for the Windows artifacts, and a changelog-base override for releases
 - Release opt-out gates (`artifacts_only`, `apple`, `publish_npm`) so a run cannot half-publish
+- The Active Sessions panel can filter which statuses it lists, from four new Appearance checkboxes
 - Session status is now six states with documented glyphs, and the aggregate order is owner-set: input > waiting > working > completed > idle > stopped
 
 ### Fixes
 
+- A high-output command no longer silently kills a session's terminal output: the PTY is paused when xterm's write queue crosses 8 MiB and resumed as it drains
 - The session status icons: `input` has its own `??` glyph, `completed` no longer renders `DON`, and the sidebar and active-sessions panels now update when a status changes
 - The `/clear` status reset, which was dead code - the renderer sent a channel nothing listened to
 - Cached DOM nodes are guarded against reuse and modal focus returns to the opener
