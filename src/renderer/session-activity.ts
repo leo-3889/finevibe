@@ -15,7 +15,8 @@ export const STATUS_GLYPH: Record<SessionStatus, string> = {
   completed: '✓',
   idle: '·',
   // Never started in this app run: a session restored from state whose pane was
-  // never opened. Distinct from `idle`, which means the PTY exited.
+  // never opened. Not what PTY exit shows: that removes the session record
+  // entirely, so an exited session renders no glyph here at all.
   stopped: '○',
 };
 
@@ -157,8 +158,9 @@ export function setHookStatus(sessionId: string, status: CliSessionStatus, hookN
   clearStopFallback(sessionId);
 
   // Don't let a hook Stop/StopFailure ('waiting') overwrite a just-set
-  // 'completed' status. Completed is sticky until a new prompt ('working')
-  // or PTY exit ('idle'). NOT applied to polled (Transcript) status: there
+  // 'completed' status. Completed is sticky until a new prompt ('working'), or
+  // until the session is removed - PTY exit deletes the record rather than
+  // setting `idle`. NOT applied to polled (Transcript) status: there
   // the transcript tail is authoritative, and a `waiting` after `completed`
   // is a real error the poller caught (the guard would otherwise mask it —
   // the poll can miss the intermediate `working` on a fast user→error).
@@ -233,7 +235,8 @@ export function getBackgroundTasks(sessionId: string): BackgroundTask[] {
  * Whether to mark background work right now: only on a completed turn. The list
  * is the one the last Stop reported, so once a new turn starts (working, then
  * maybe input or an interrupt to waiting) it describes the previous turn and is
- * hidden until the next Stop replaces it. setIdle empties it on PTY exit.
+ * hidden until the next Stop replaces it. PTY exit removes the session, which
+ * empties it.
  */
 export function showsBackgroundWork(sessionId: string): boolean {
   return getStatus(sessionId) === 'completed' && getBackgroundTasks(sessionId).length > 0;

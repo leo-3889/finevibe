@@ -20,7 +20,9 @@ export type Locale = 'en' | 'zh-CN';
 
 /**
  * The session statuses a provider can report through the `.status` channel.
- * `idle` is renderer-only (PTY exited) and never crosses the channel.
+ * `idle` and `stopped` are renderer-only and never cross the channel. `idle` is
+ * not "PTY exited": PTY exit removes the session record, and no production path
+ * calls setIdle.
  */
 export type CliSessionStatus = 'working' | 'waiting' | 'completed' | 'input';
 
