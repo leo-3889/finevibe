@@ -5,8 +5,8 @@ export type SessionStatus = 'working' | 'waiting' | 'idle' | 'completed' | 'inpu
 /**
  * The typographic glyph shown for each status (replaces the colored dot).
  * Simple punctuation, not emoji: themeable via CSS color and identical across
- * platforms. `waiting` and `input` share "?" (both mean "your turn") and are
- * told apart by color, as the old dots were.
+ * platforms. `waiting` and `input` are the colour-first pair (yellow vs orange);
+ * they shared "?" until 2026-12-06, when `input` gained its own `??`.
  */
 export const STATUS_GLYPH: Record<SessionStatus, string> = {
   working: '…',

@@ -152,8 +152,8 @@ export function initSidebar(): void {
   // rebuilding the whole list (mirrors the tab-bar's surgical update).
   // The ACTIVE project is patched too: excluding it left the card the operator is
   // looking at on a stale glyph while every other project's card updated, and no
-  // other subscriber repaints it on an activity tick (this and
-  // active-sessions-panel.ts:134 are the only two).
+  // other subscriber repaints it on an activity tick (this and the
+  // active-sessions-panel's own onActivityChange subscriber are the only two).
   onActivityChange((sessionId) => {
     const project = appState.projects.find((p) => p.sessions.some((s) => s.id === sessionId));
     if (!project) return;

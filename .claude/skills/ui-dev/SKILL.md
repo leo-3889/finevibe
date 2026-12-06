@@ -57,8 +57,8 @@ showModal('My Title', [
 ```
 
 - **File**: `src/renderer/components/modal.ts` (shared `#modal-overlay`, one instance)
-- Exports: `showModal()`, `showConfirmDialog()`, `showConfirmModal()`, `showPropertiesDialog()`, `closeModal()`, `setModalError()`, `registerModalCleanup()` (`showConfirmModal` is the destructive variant: default label `Delete`, optional `danger`)
-- Field types (`FieldDef`, `modal.ts:4-19`): `text`, `textarea` (honors `rows`), `checkbox`, `select`. Common fields: `placeholder`, `defaultValue`, `maxLength`, `options` (`{value,label,disabled?}`), `buttonLabel` + `onButtonClick(input)` (inline button, e.g. "Browse"), `onChange(checked)` for checkboxes, `onSelectChange(value)` and `onSelectCreated(select)` for selects (the latter lets you re-scope options through `CustomSelectInstance.setOptions`). `secret: true` on a `text` field masks it (`type=password`, `autocomplete=new-password`, spellcheck off) and ignores `defaultValue` — secrets are write-only from modals, never prefilled.
+- Exports: `showModal()`, `showConfirmDialog()`, `showConfirmModal()`, `showPropertiesDialog()`, `closeModal()`, `setModalError()`, `registerModalCleanup()` (`showConfirmModal` is the destructive variant: default label `Delete`, styled with `--accent` by default - it styles when `options?.danger !== false`, so only `danger: false` opts out)
+- Field types (`FieldDef`, `modal.ts:4-22`): `text`, `textarea` (honors `rows`), `checkbox`, `select`. Common fields: `placeholder`, `defaultValue`, `maxLength`, `options` (`{value,label,disabled?}`), `buttonLabel` + `onButtonClick(input)` (inline button, e.g. "Browse"), `onChange(checked)` for checkboxes, `onSelectChange(value)` and `onSelectCreated(select)` for selects (the latter lets you re-scope options through `CustomSelectInstance.setOptions`). `secret: true` on a `text` field masks it (`type=password`, `autocomplete=new-password`, spellcheck off) and ignores `defaultValue` — secrets are write-only from modals, never prefilled.
 - `showConfirmDialog(title, message, { confirmLabel?, cancelLabel?, onConfirm })` — **use this for any yes/no**, never hand-build a two-button overlay.
 - `showPropertiesDialog(...)` — key/value property sheet.
 - `registerModalCleanup(fn)` — run teardown (destroy a custom select, clear a timer) when the modal closes; use it for anything injected outside the standard `FieldDef` flow.
@@ -172,7 +172,9 @@ Use `appState` event emitter for reactive updates:
 
 ```typescript
 import { appState } from '../state';
-appState.on('session-changed', (sessionId) => { /* update UI */ });
+// The payload is an object and every field is optional, so tolerate a missing one
+// (the real consumer `board-session-sync.ts` reads `data?.kind`).
+appState.on('session-changed', (data) => { /* data?.kind, data?.sessionId, data?.deferRender */ });
 ```
 
 ### Cleanup
