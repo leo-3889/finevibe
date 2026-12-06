@@ -24,6 +24,9 @@ opened **Actions → Release → Run workflow** and pressed the button.
 | `version` | `patch` \| `minor` \| `major`, or an explicit `X.Y.Z`. Validated against a semver pattern inside the runner before it reaches `npm version` (P2-4); anything else fails the job. |
 | `artifacts_only` | Build the matrix from `ref` with **no** bump, tag, push, changelog, GitHub Release, or npm publish. The gate/dry-run leg. |
 | `ref` | Branch, tag, or SHA to build when `artifacts_only` is checked (default `main`). |
+| `apple` | Build the macOS leg. Default **false** (owner scope cut 2026-12-05: no Apple build until asked). `publish` and `publish-npm` accept that job being skipped and refuse only when it fails. |
+| `publish_npm` | Run the npm publish leg. Default **false**. Needs `NPM_TOKEN`; provenance attestation rides the runner's OIDC identity. |
+| `changelog` | Let the runner generate `CHANGELOG.md` with Claude Code. Default **false**: it needs `CLAUDE_KEY`, and without it the step's own grep gate fails. Author the `## [version]` section locally and commit it with the release instead. |
 
 ## 2. Job sequence (`version` run)
 

@@ -15,6 +15,7 @@ export function createHelpSection(): SectionController {
         { visual: () => glyph(STATUS_GLYPH.completed, 'var(--status-completed)'), label: t('help.status.completed'), description: t('help.status.completedDesc') },
         { visual: () => glyph(STATUS_GLYPH.input, 'var(--status-input)', true), label: t('help.status.input'), description: t('help.status.inputDesc') },
         { visual: () => glyph(STATUS_GLYPH.idle, 'var(--text-muted)'), label: t('help.status.idle'), description: t('help.status.idleDesc') },
+        { visual: () => glyph(STATUS_GLYPH.stopped, 'var(--text-muted)'), label: t('help.status.stopped'), description: t('help.status.stoppedDesc') },
       ]));
 
       helpContainer.appendChild(buildSection(t('help.tabBadges'), [

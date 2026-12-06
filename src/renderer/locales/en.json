@@ -691,7 +691,9 @@
       "input": "Input",
       "inputDesc": "Claude is waiting for user input",
       "idle": "Idle",
-      "idleDesc": "Session is inactive (CLI exited)"
+      "idleDesc": "Session is inactive (CLI exited)",
+      "stopped": "Stopped",
+      "stoppedDesc": "Restored from an earlier session but never opened in this run"
     },
     "tabBadges": "Tab Badges",
     "tabBadgeSample": "Session 1",

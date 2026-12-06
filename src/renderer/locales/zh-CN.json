@@ -691,7 +691,9 @@
       "input": "需要输入",
       "inputDesc": "Claude 正在等待用户输入",
       "idle": "空闲",
-      "idleDesc": "会话处于非活动状态（CLI 已退出）"
+      "idleDesc": "会话处于非活动状态（CLI 已退出）",
+      "stopped": "已停止",
+      "stoppedDesc": "从早前的会话恢复，但本次运行中尚未打开"
     },
     "tabBadges": "标签徽章",
     "tabBadgeSample": "会话 1",
