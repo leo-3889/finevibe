@@ -658,10 +658,15 @@ describe('launcher linux deb dependencies', () => {
   // explicit `recommends` drops the builder default libappindicator3-1. So
   // libsecret-tools (optional Chrome-import keyring lookup) belongs in
   // recommends, and depends must stay unset to keep the Electron runtime deps.
-  it('leaves deb.depends to the builder defaults and recommends libsecret-tools', () => {
+  // libasound2t64 is there for a measured reason (OPEN-18): on a bare Ubuntu
+  // 24.04 the packaged binary dies at exec on `libasound.so.2` while apt still
+  // reports success, and electron-builder's default Depends list carries no ALSA
+  // entry. `t64` is the 24.04 spelling; a recommends that cannot be resolved is
+  // a warning, not a failed install, so older releases are unaffected.
+  it('leaves deb.depends to the builder defaults and recommends the keyring and ALSA libs', () => {
     const build = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).build;
     expect(build.deb.depends).toBeUndefined();
-    expect(build.deb.recommends).toEqual(['libsecret-tools']);
+    expect(build.deb.recommends).toEqual(['libsecret-tools', 'libasound2t64']);
   });
 });
 

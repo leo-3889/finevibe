@@ -31,6 +31,28 @@ on:
         required: false
         default: ''
         type: string
+      apple:
+        # Without the Apple secrets this job fails BEFORE `npm ci` (see
+        # docs/release.md), so an unattended cut would die on a platform nobody
+        # asked for. Off until asked; flipping it on restores today's behaviour.
+        description: 'Build and publish the macOS artifacts (needs the Apple/notarization secrets)'
+        required: false
+        default: false
+        type: boolean
+      publish_npm:
+        description: 'Publish this version to npm after the GitHub release. Off = the release ships as GitHub artifacts only'
+        required: false
+        default: false
+        type: boolean
+      changelog:
+        # The `claude -p` step needs CLAUDE_KEY and the Claude CLI. When it does not
+        # run, the "Verify changelog" gate below still requires a `## [<version>]`
+        # section, so the section is authored locally (/release-notes) and committed
+        # in the release commit - the gate validates it either way.
+        description: 'Write the changelog with the Claude CLI instead of a locally authored section'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -96,7 +118,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Generate changelog via Claude Code
-        if: inputs.artifacts_only != true
+        if: ${{ inputs.changelog && inputs.artifacts_only != true }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_KEY }}
         run: |
@@ -182,7 +204,10 @@ jobs:
           git push origin "${{ steps.get-tag.outputs.tag }}"
 
   build:
+    # Owner scope cut (2026-12-05): no macOS build until asked. `publish` and
+    # `publish-npm` accept this job being SKIPPED, and refuse only on failure.
     needs: [prepare]
+    if: ${{ inputs.apple }}
     # Pinned to macOS 15: on the macos-26 image (Darwin 25.6) electron-builder's
     # temp-keychain `set-key-partition-list` fails with SecKeychainUnlock.
     # Temporary until signing uses a self-managed keychain (CSC_KEYCHAIN).
@@ -704,7 +729,10 @@ jobs:
   # binaries (P1-9), and creates the release exactly once.
   publish:
     needs: [prepare, build, build-linux, build-windows]
-    if: inputs.artifacts_only != true
+    # `!cancelled()` + an explicit result check is what lets this run when the mac
+    # job was deliberately SKIPPED (inputs.apple false) while still refusing to
+    # publish a half-built release when that job FAILED.
+    if: ${{ inputs.artifacts_only != true && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -716,6 +744,7 @@ jobs:
           path: notes
 
       - name: Download macOS artifacts
+        if: needs.build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: release-macos
@@ -759,7 +788,7 @@ jobs:
 
   publish-npm:
     needs: [prepare, build, build-linux, build-windows]
-    if: inputs.artifacts_only != true
+    if: ${{ inputs.artifacts_only != true && inputs.publish_npm && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     # P2-6: npm provenance mints a signed attestation from the runner's
     # OIDC identity — the registry publishes who built the tarball, so
