@@ -99,6 +99,8 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
         { key: 'input', label: t('help.status.input') },
         { key: 'waiting', label: t('help.status.waiting') },
         { key: 'completed', label: t('help.status.completed') },
+        { key: 'idle', label: t('help.status.idle') },
+        { key: 'stopped', label: t('help.status.stopped') },
       ];
 
       const activeStatuses = appState.preferences.activeSessionStatuses ?? DEFAULT_ACTIVE_SESSION_STATUSES;
@@ -138,6 +140,8 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
           waiting: statusCheckboxes.waiting.checked,
           input: statusCheckboxes.input.checked,
           completed: statusCheckboxes.completed.checked,
+          idle: statusCheckboxes.idle.checked,
+          stopped: statusCheckboxes.stopped.checked,
         };
       }
       if (bidiTextCheckbox) {

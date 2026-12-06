@@ -172,13 +172,14 @@ describe('hydrateLoadedState', () => {
   it('fills activeSessionStatuses keys missing from an older save with defaults', () => {
     const state = baseState({});
     // A partial object reads a missing sub-key as false in the panel resolver,
-    // which would silently switch those rows off.
+    // which would silently switch those rows off. The four-key shape is what
+    // 940e9a5b wrote, before `idle`/`stopped` became listable.
     state.preferences = {
-      activeSessionStatuses: { working: true },
+      activeSessionStatuses: { working: true, waiting: false, input: true, completed: true },
     } as unknown as PersistedState['preferences'];
 
     hydrateLoadedState(state, {
-      activeSessionStatuses: { working: false, waiting: false, input: true, completed: true },
+      activeSessionStatuses: { working: false, waiting: false, input: true, completed: true, idle: false, stopped: false },
     } as Preferences);
 
     expect(state.preferences.activeSessionStatuses).toEqual({
@@ -186,6 +187,11 @@ describe('hydrateLoadedState', () => {
       waiting: false,
       input: true,
       completed: true,
+      // Inherited from the defaults: the save predates the two new statuses, and
+      // a missing key would otherwise read as "off" — which happens to be the
+      // default here, so the restored view is unchanged.
+      idle: false,
+      stopped: false,
     });
   });
 

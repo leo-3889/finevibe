@@ -522,14 +522,16 @@ export interface SidebarViews {
 
 /**
  * Which live session statuses count as "active" for the global Active Sessions
- * sidebar section. `idle` is deliberately absent: an untouched session is not
- * "active", so no setting can list it. Absent key ⇒ DEFAULT_ACTIVE_SESSION_STATUSES.
+ * sidebar section. One boolean per member of the `SessionStatus` union, so every
+ * status is listable. Absent key ⇒ DEFAULT_ACTIVE_SESSION_STATUSES.
  */
 export interface ActiveSessionStatuses {
   working: boolean;
   waiting: boolean;
   input: boolean;
   completed: boolean;
+  idle: boolean;
+  stopped: boolean;
 }
 
 export interface Preferences {

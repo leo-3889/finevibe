@@ -16,13 +16,19 @@ export interface ActiveSessionRow {
 
 type ActiveStatusConfig = NonNullable<Preferences['activeSessionStatuses']>;
 
-/** The statuses a session can be filtered on, and the canonical default set. */
-export const ACTIVE_STATUS_KEYS = ['working', 'waiting', 'input', 'completed'] as const;
+/**
+ * Every `SessionStatus` the panel can list, and the canonical default set. All
+ * six are keys so no status is unlistable; the defaults decide what a fresh
+ * install shows (`working`/`input`/`completed` on, `waiting`/`idle`/`stopped` off).
+ */
+export const ACTIVE_STATUS_KEYS = ['working', 'waiting', 'input', 'completed', 'idle', 'stopped'] as const;
 export const DEFAULT_ACTIVE_SESSION_STATUSES: ActiveStatusConfig = {
   working: true,
   waiting: false,
   input: true,
   completed: true,
+  idle: false,
+  stopped: false,
 };
 
 /** Resolve the configured set of statuses that count as "active". */
@@ -37,8 +43,8 @@ export function resolveActiveStatuses(
  * Pure selector: gather every open CLI session whose live status is in
  * `activeStatuses`, ordered by urgency (`STATUS_PRIORITY`) then project name
  * then session name. Live status is display and ordering; the configured set
- * decides which statuses are listed at all (`idle` never is — it is not a key
- * of `ACTIVE_STATUS_KEYS`). DOM-free so it can be unit-tested. */
+ * decides which statuses are listed at all (an empty set hides the section).
+ * DOM-free so it can be unit-tested. */
 export function selectActiveSessions(
   projects: ProjectRecord[],
   statusOf: (sessionId: string) => SessionStatus,
