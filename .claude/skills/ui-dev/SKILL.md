@@ -53,11 +53,11 @@ showModal('My Title', [
   }
   // ... handle confirm
   closeModal();
-}, { confirmLabel: 'Create' });   // optional ModalOptions — default "Confirm"
+}, { confirmLabel: 'Create' });   // optional ModalOptions - default "Create" (DEFAULT_CONFIRM_LABEL, modal.ts)
 ```
 
 - **File**: `src/renderer/components/modal.ts` (shared `#modal-overlay`, one instance)
-- Exports: `showModal()`, `showConfirmDialog()`, `showPropertiesDialog()`, `closeModal()`, `setModalError()`, `registerModalCleanup()`
+- Exports: `showModal()`, `showConfirmDialog()`, `showConfirmModal()`, `showPropertiesDialog()`, `closeModal()`, `setModalError()`, `registerModalCleanup()` (`showConfirmModal` is the destructive variant: default label `Delete`, optional `danger`)
 - Field types (`FieldDef`, `modal.ts:4-19`): `text`, `textarea` (honors `rows`), `checkbox`, `select`. Common fields: `placeholder`, `defaultValue`, `maxLength`, `options` (`{value,label,disabled?}`), `buttonLabel` + `onButtonClick(input)` (inline button, e.g. "Browse"), `onChange(checked)` for checkboxes, `onSelectChange(value)` and `onSelectCreated(select)` for selects (the latter lets you re-scope options through `CustomSelectInstance.setOptions`). `secret: true` on a `text` field masks it (`type=password`, `autocomplete=new-password`, spellcheck off) and ignores `defaultValue` — secrets are write-only from modals, never prefilled.
 - `showConfirmDialog(title, message, { confirmLabel?, cancelLabel?, onConfirm })` — **use this for any yes/no**, never hand-build a two-button overlay.
 - `showPropertiesDialog(...)` — key/value property sheet.
@@ -144,10 +144,10 @@ Semantic states are variables as well — `--status-working` (= `--accent`, the 
 
 - **Class naming**: `.component-child` pattern (e.g., `.modal-field`, `.tab-status`)
 - **State modifiers**: `.active`, `.disabled`, `.hidden`, `.focused` (e.g., `.tab-item.active`)
-- **Border radius**: `4px` standard, `2-3px` small, `8px` rounded/pills, `50%` circular
+- **Border radius**: use the tokens - `--radius-sm` (7px), `--radius-md` (10px: the button and card default), `--radius-lg` (13px); `50%` for circular. A hardcoded px radius is legacy, not the standard.
 - **Transitions**: `0.15s` for hover/focus states
 - **Font**: System sans-serif for UI, monospace (`JetBrains Mono`, `Fira Code`, etc.) for code/terminal
-- **Font sizes**: 9-13px for UI elements, 13px base
+- **Font sizes**: 13px base; 9-13px for dense UI, up to 18px for headings. Large surfaces go higher still - measure before quoting a range.
 - **Scrollbars**: Use webkit custom scrollbar (6px width, `var(--border)` thumb, 3px radius)
 
 ## Component Architecture Patterns

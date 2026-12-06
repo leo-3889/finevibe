@@ -200,6 +200,11 @@ Generated from a full audit of `src/` and `bin/` on 2026-10-18; update it when a
 
 ## 17. Providers: registry, profiles, spawn args
 
+> The rows below are the behavior / module / test map, and every spawn-arg claim in them is pinned by that
+> provider's own test, so they cannot drift silently. The semantics of a flag - what it means, which
+> provider accepts it, and the limits around it - live in [provider contracts](provider-contracts.md);
+> this section does not restate them.
+
 | Feature | Behavior (observable) | Module(s) | Test(s) | Limits / bounds |
 |---|---|---|---|---|
 | Provider registry | `initProviders()` registers all seven `CliProvider`s (claude, codex, copilot, gemini, pi, omp, pi-bolt); `getProvider(id)` throws `Unknown CLI provider: <id>` for unknown ids; `getAvailableProviderIds()` returns only providers whose `validatePrerequisites()` passes (binary present). | `src/main/providers/registry.ts:12-49` | `src/main/providers/registry.test.ts` | Map keyed by `ProviderId`; no cap. |
