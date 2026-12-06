@@ -92,6 +92,30 @@ function bridgeMethods(api: Record<string, Record<string, unknown>>): Array<[str
   return out;
 }
 
+// The declared parameter count of the bridge methods `a29bebc1` changed when it
+// dropped the dead hostId tails (18 arity sites, `pty:create` from 11 to 10).
+// Keyed by the `ns.name` path `bridgeMethods` uses. Pinned here because the two
+// arity tests below derive their sentinels from `fn.length`, so they prove
+// arguments are FORWARDED but cannot prove the count is right: re-adding a dead
+// trailing parameter grows the sentinel list, the implementation forwards it,
+// and both still pass. That is the exact hole that commit was written for, and
+// its message claims assertions were added to pin the contract - they are not
+// in this file. Pinning the sites that were actually violated beats a table over
+// all 100+ bridge methods, which would be a maintenance burden the value does
+// not justify.
+const PINNED_ARITY: Record<string, number> = {
+  'pty.create': 10,
+  'fs.isDirectory': 1,
+  'fs.listDir': 1,
+  'fs.listDirs': 2,
+  'fs.listFiles': 2,
+  'fs.watchDir': 1,
+  'fs.unwatchDir': 1,
+  'provider.getConfig': 3,
+  'provider.checkBinary': 1,
+  'profiles.provision': 3,
+};
+
 // Methods that reach Electron objects instead of an IPC channel.
 const NON_IPC_METHODS = new Set(['fs.getDroppedFilePath', 'zoom.set']);
 // Methods that translate main's reply instead of handing it back verbatim.
@@ -173,6 +197,22 @@ describe('preload bridge (row 22)', () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+
+  it('keeps the arity of the channels that once carried dead parameters', async () => {
+    const api = await loadBridge();
+    const methods = bridgeMethods(api);
+    const offenders: string[] = [];
+    for (const [path, fn] of methods) {
+      const pinned = PINNED_ARITY[path];
+      if (pinned === undefined) continue;
+      if (fn.length !== pinned) offenders.push(`${path}: arity ${fn.length}, pinned ${pinned}`);
+    }
+    expect(offenders).toEqual([]);
+    // A pinned path that no longer exists would silently stop guarding, which is
+    // how the assertions a29bebc1 claimed to add went missing.
+    const present = new Set(methods.map(([path]) => path));
+    expect(Object.keys(PINNED_ARITY).filter((path) => !present.has(path))).toEqual([]);
   });
 
   it('hands main\'s answer straight back (invoke promises, sendSync values)', async () => {
