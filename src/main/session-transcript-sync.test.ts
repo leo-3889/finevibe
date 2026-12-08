@@ -679,3 +679,64 @@ describe('per-tick read gating (PA-02)', () => {
     expect(mockWriteName).toHaveBeenLastCalledWith('ui-1', 'New', 'cli-2');
   });
 });
+
+describe('source launch dir (resume of a FineVibe-launched Pi session)', () => {
+  /**
+   * A FineVibe launch writes its transcript ONLY into its own launch dir, so a
+   * resumed tab's conversation lives in the SOURCE launch's dir while the sync
+   * entry carries the NEW launch's (empty) one. Resolving only the new dir
+   * finds nothing and the tab mirrors no title/status at all.
+   */
+  it('resolves the source dir transcript before the new launch dir', () => {
+    const getTranscriptPath = vi.fn((...args: [string, string, string | undefined, string | undefined]) =>
+      args[3] === '/launch/ui-old' ? '/t-source.jsonl' : null);
+    provider = { ...makeProvider({ selfTitles: true, title: { value: 'Source conversation' } }) };
+    provider.getTranscriptPath = getTranscriptPath as unknown as CliProvider['getTranscriptPath'];
+
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, {
+      sessionDir: '/launch/ui-new',
+      sourceSessionDir: '/launch/ui-old',
+    });
+    vi.advanceTimersByTime(2000);
+
+    expect(getTranscriptPath).toHaveBeenNthCalledWith(1, 'cli-1', '/proj', undefined, '/launch/ui-old');
+    expect(mockWriteName).toHaveBeenCalledWith('ui-1', 'Source conversation', 'cli-1');
+  });
+
+  it('falls back to the new launch dir when the source dir has no transcript', () => {
+    const getTranscriptPath = vi.fn((...args: [string, string, string | undefined, string | undefined]) =>
+      args[3] === '/launch/ui-new' ? '/t-new.jsonl' : null);
+    provider = { ...makeProvider({ selfTitles: true, title: { value: 'New conversation' } }) };
+    provider.getTranscriptPath = getTranscriptPath as unknown as CliProvider['getTranscriptPath'];
+
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, {
+      sessionDir: '/launch/ui-new',
+      sourceSessionDir: '/launch/ui-old',
+    });
+    vi.advanceTimersByTime(2000);
+
+    expect(getTranscriptPath).toHaveBeenNthCalledWith(2, 'cli-1', '/proj', undefined, '/launch/ui-new');
+    expect(mockWriteName).toHaveBeenCalledWith('ui-1', 'New conversation', 'cli-1');
+  });
+
+  it('drops the source dir when a re-registration no longer names one', () => {
+    const getTranscriptPath = vi.fn((...args: [string, string, string | undefined, string | undefined]) =>
+      args[3] === '/launch/ui-old' ? '/t-source.jsonl' : args[3] === '/launch/ui-new' ? '/t-new.jsonl' : null);
+    provider = { ...makeProvider({ selfTitles: true, title: { value: 'Source conversation' } }) };
+    provider.getTranscriptPath = getTranscriptPath as unknown as CliProvider['getTranscriptPath'];
+
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, {
+      sessionDir: '/launch/ui-new',
+      sourceSessionDir: '/launch/ui-old',
+    });
+    vi.advanceTimersByTime(2000);
+    expect(mockWriteName).toHaveBeenCalledWith('ui-1', 'Source conversation', 'cli-1');
+
+    // A /clear adoption re-registers with the launch dir and no source dir.
+    // Every other coordinate is identical, so unless the source dir is part of
+    // the entry identity the incumbent (and its cached source path) survives.
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, { sessionDir: '/launch/ui-new' });
+    vi.advanceTimersByTime(2000);
+    expect(getTranscriptPath).toHaveBeenLastCalledWith('cli-1', '/proj', undefined, '/launch/ui-new');
+  });
+});

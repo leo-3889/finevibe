@@ -397,3 +397,38 @@ describe('crash badge', () => {
     expect(container.querySelector('.history-resume-btn')).toBeNull();
   });
 });
+
+describe('transcript-missing rows', () => {
+  // The state layer marks a row unresumable when its transcript probe comes
+  // back empty (instead of the old silent delete). The row must then render
+  // WITHOUT a Resume affordance, with a muted hint saying why, and a row
+  // click must not spawn.
+  it('renders a muted hint, no Resume affordance, and a no-op row click', async () => {
+    Object.assign(mockAppState.activeProject.sessionHistory[0], { transcriptAvailable: false });
+    const container = await renderHistory();
+
+    const hint = container.querySelector('.history-transcript-missing');
+    expect(hint).not.toBeNull();
+    expect(hint?.textContent).toBe('Transcript no longer on disk');
+    expect(container.querySelector('.history-resume-btn')).toBeNull();
+
+    const item = container.querySelector('.history-item');
+    item!.dispatch('click');
+    expect(mockAppState.resumeFromHistorySafe).not.toHaveBeenCalled();
+  });
+
+  it('toasts the reason when a transcript-missing event arrives', async () => {
+    vi.resetModules();
+    const doc = new FakeDocument();
+    vi.stubGlobal('document', doc);
+    const { initSessionHistory } = await import('./session-history.js');
+    initSessionHistory();
+
+    // Payload-less defensive path (the history-changed idiom): still explain.
+    mockAppState.emit('transcript-missing');
+
+    const toast = doc.body.querySelector('.history-toast');
+    expect(toast).not.toBeNull();
+    expect(toast?.textContent).toBe('Transcript no longer on disk');
+  });
+});

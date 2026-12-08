@@ -417,7 +417,7 @@ export function registerIpcHandlers(): void {
   // PA-07: invalidate the Quick Open enumeration cache on the same debounced
   // git:changed signal the renderer receives.
   onGitChanged(invalidateEnumerations);
-  ipcMain.handle('pty:create', async (_event, sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs: string, providerId: ProviderId = 'claude', initialPrompt?: string, systemPrompt?: string, envVars: string = '', configDir?: string) => {
+  ipcMain.handle('pty:create', async (_event, sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs: string, providerId: ProviderId = 'claude', initialPrompt?: string, systemPrompt?: string, envVars: string = '', configDir?: string, sourceSessionId?: string) => {
     const win = getMainWindow();
     if (!win) return;
 
@@ -454,6 +454,18 @@ export function registerIpcHandlers(): void {
       providerId === 'pi' || providerId === 'pi-bolt' || providerId === 'omp'
         ? resolveLaunchSessionDir(providerId, sessionId)
         : undefined;
+    // The dir the RESUMED conversation lives in. The CLI resolves `--session`
+    // only inside the given --session-dir (measured on pi-bolt 1.7.0: bare id
+    // in a dir lacking it -> stderr "No session found matching '<id>'", exit 1;
+    // --print path only, TUI failure path UNVERIFIED-RUNTIME). A FineVibe
+    // launch writes its transcript only into its own launch dir, so without
+    // this the resume can never find the source transcript. The renderer names
+    // the history row's own UI session id; resolveLaunchSessionDir gates the
+    // provider set and the session-id shape itself (non-Pi -> undefined).
+    const sourceSessionDir =
+      isResume && cliSessionId && sourceSessionId
+        ? resolveLaunchSessionDir(providerId, sourceSessionId)
+        : undefined;
     if (!isWithinKnownProject(path.resolve(cwd))) {
       rejectLaunch(`Refused to launch: the working directory ${cwd} is not a known project.`);
       return;
@@ -473,13 +485,16 @@ export function registerIpcHandlers(): void {
       // sessionDir (Pi/OMP) is the launch's exclusive transcript dir:
       // path resolution checks it first, so a post-`/clear` transcript is
       // found where the CLI wrote it, not only in the legacy trees.
-      registerTranscriptSync(sessionId, providerId, cliSessionId, cwd, configDir, { sessionDir: launchSessionDir });
+      // sourceSessionDir is where a resumed conversation was WRITTEN: it is
+      // resolved before sessionDir, and the next registration that names no
+      // source dir (the watcher's `/clear` hand-over) drops it.
+      registerTranscriptSync(sessionId, providerId, cliSessionId, cwd, configDir, { sessionDir: launchSessionDir, sourceSessionDir });
       // ...and let the provider re-attach to its own on-disk state,
       // seeding the sessions watcher as an ADOPTED entry (known id +
       // existing transcript path) so a later `/clear` — a brand-new
       // transcript under a new id in the launch's own dir — is
       // re-adopted instead of the tab freezing on the pre-clear file.
-      provider.onSessionResumed?.(sessionId, cwd, win, configDir, cliSessionId);
+      provider.onSessionResumed?.(sessionId, cwd, win, configDir, cliSessionId, { sourceSessionDir });
     } else {
       provider.onSessionStarted?.(sessionId, cwd, win, configDir);
     }

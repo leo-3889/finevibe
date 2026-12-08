@@ -309,7 +309,7 @@ describe('terminal pending prompt injection', () => {
     setPendingPrompt('claude-1', 'fix the bug');
     await spawnTerminal('claude-1');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('claude-1', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('claude-1', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);
     expect(mockPtyWrite).not.toHaveBeenCalled();
   });
 
@@ -321,7 +321,7 @@ describe('terminal pending prompt injection', () => {
     setPendingPrompt('codex-1', 'fix the bug');
     await spawnTerminal('codex-1');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('codex-1', '/project', null, false, '', 'codex', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('codex-1', '/project', null, false, '', 'codex', 'fix the bug', undefined, '', undefined, undefined);
     expect(mockPtyWrite).not.toHaveBeenCalled();
   });
 
@@ -332,7 +332,7 @@ describe('terminal pending prompt injection', () => {
     createTerminalPane('claude-2', '/project', null, false, '', 'claude');
     await spawnTerminal('claude-2');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('claude-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('claude-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined, undefined);
   });
 
   it('does not inject pending prompt from PTY output', async () => {
@@ -1265,7 +1265,7 @@ describe('spawn failure surface (a0ee463)', () => {
 
     expect(mockPtyCreate).toHaveBeenCalledTimes(2);
     // Fresh start, not a resume: the failed spawn never reached isResume=true.
-    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined, undefined);
     expect(getTerminalInstance('fail-2')!.spawned).toBe(true);
   });
 
@@ -1285,7 +1285,7 @@ describe('spawn failure surface (a0ee463)', () => {
     instance.element.querySelector('.respawn-btn')!.dispatchEvent('click');
     await vi.runAllTimersAsync();
 
-    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-3', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-3', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);
     // Recovery clears the failure overlay.
     expect(instance.element.querySelector('.terminal-exit-overlay')).toBeNull();
   });
@@ -1345,7 +1345,7 @@ describe('spawn lead charter injection', () => {
     await spawnTerminal('lead-1');
 
     expect((window as any).finevibe.pty.create).toHaveBeenCalledWith(
-      'lead-1', '/project', null, false, '', 'claude', undefined, 'Own the release train.', '', undefined);
+      'lead-1', '/project', null, false, '', 'claude', undefined, 'Own the release train.', '', undefined, undefined);
   });
 
   it('system-prompt lane: a queued team prompt stays first, the fenced charter follows', async () => {
@@ -1368,7 +1368,7 @@ describe('spawn lead charter injection', () => {
 
     expect((window as any).finevibe.pty.create).toHaveBeenCalledWith(
       'lead-3', '/project', null, false, '', 'copilot',
-      '[Project lead - Dana]\nOwn the release train.\n[/Project lead]\n\nfix the bug', undefined, '', undefined);
+      '[Project lead - Dana]\nOwn the release train.\n[/Project lead]\n\nfix the bug', undefined, '', undefined, undefined);
   });
 
   it('disabled lead: pty.create receives the parameters untouched', async () => {
@@ -1379,7 +1379,7 @@ describe('spawn lead charter injection', () => {
     await spawnTerminal('lead-4');
 
     expect((window as any).finevibe.pty.create).toHaveBeenCalledWith(
-      'lead-4', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined);
+      'lead-4', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);
   });
 
   it('oversize charter: the spawn is refused (no truncated charter reaches argv)', async () => {
@@ -1531,5 +1531,42 @@ describe('OPEN-24 write backpressure', () => {
     createTerminalPane('flow-nobridge', '/project', null, false, '', 'claude');
     // The optional-call bridge must not throw on a payload-less stub.
     expect(() => handlePtyData('flow-nobridge', 'x'.repeat(FLOW_PAUSE_CHARS))).not.toThrow();
+  });
+});
+
+describe('resume source session id plumbing', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+
+    vi.stubGlobal('document', new FakeDocument());
+    vi.stubGlobal('window', makeWindowStub());
+    vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText: mockClipboardWrite } });
+  });
+
+  // A FineVibe launch writes its transcript only into its own exclusive dir:
+  // a resume that does not name the source row's UI session id silently opens
+  // a NEW conversation. The trailing pty.create arg carries it.
+  it('passes the liveSessionId of the source row as the trailing pty.create arg', async () => {
+    const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
+    const mockPtyCreate = (window as any).finevibe.pty.create;
+
+    createTerminalPane('resume-1', '/project', 'cli-9', true, '', 'pi', undefined, '', undefined, 'ui-src-1');
+    await spawnTerminal('resume-1');
+
+    expect(mockPtyCreate).toHaveBeenCalledWith(
+      'resume-1', '/project', 'cli-9', true, '', 'pi', undefined, undefined, '', undefined, 'ui-src-1');
+  });
+
+  it('passes resumeSourceSessionId through for a non-Pi provider (main ignores it there)', async () => {
+    const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
+    const mockPtyCreate = (window as any).finevibe.pty.create;
+
+    createTerminalPane('resume-2', '/project', 'cli-8', true, '', 'claude', undefined, '', undefined, 'ui-src-2');
+    await spawnTerminal('resume-2');
+
+    expect(mockPtyCreate).toHaveBeenCalledWith(
+      'resume-2', '/project', 'cli-8', true, '', 'claude', undefined, undefined, '', undefined, 'ui-src-2');
   });
 });

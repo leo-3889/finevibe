@@ -106,6 +106,7 @@ type EventType =
   | 'preferences-changed'
   | 'terminal-panel-changed'
   | 'history-changed'
+  | 'transcript-missing'
   | 'insights-changed'
   | 'readiness-changed'
   | 'sidebar-toggled'
@@ -117,6 +118,14 @@ type EventType =
   | 'state-loaded';
 
 type EventCallback = (data?: unknown) => void;
+
+/**
+ * Providers whose transcripts live only in the per-launch session dir, so a
+ * resumed generation's own dir can be empty while the conversation continues in
+ * the source dir (see `resumeFromHistorySafe`). Mirrors main's
+ * `resolveLaunchSessionDir` gate; other providers ignore the dir entirely.
+ */
+const CHAINED_RESUME_PROVIDERS = new Set<ProviderId>(['pi', 'omp', 'pi-bolt']);
 
 /** What a `session-changed` fan-out was caused by; see {@link SessionChangedPayload}. */
 type SessionChangeKind = 'activate' | 'add' | 'remove' | 'reorder' | 'metadata';
@@ -138,6 +147,18 @@ export interface SessionChangedPayload {
   sessionId?: string;
   kind: SessionChangeKind;
   deferRender?: boolean;
+}
+
+/**
+ * `transcript-missing` payload: a history row's resume probe found no
+ * transcript in any candidate dir. The row survives, marked
+ * `transcriptAvailable: false` (instead of the old silent delete), so the
+ * panel can drop the Resume affordance and explain why. Crash rows and rows
+ * with a live tab are never marked and never emit this.
+ */
+export interface TranscriptMissingPayload {
+  projectId: string;
+  archivedId: string;
 }
 
 // SA-P2-6: the defaults come from the shared reconciled object (import above);
@@ -166,8 +187,9 @@ class AppState {
    * The flag is filled when a cli id is bound; a missing entry (restored tab,
    * probe still in flight) means "present", i.e. the gate degrades to
    * best-effort archiving. That false positive is cheap and self-healing:
-   * `resumeFromHistorySafe` re-checks asynchronously and drops the row when
-   * the transcript is really gone. One entry per session: a new cli id
+   * `resumeFromHistorySafe` re-checks asynchronously and, when the transcript
+   * is really gone, marks the row `transcriptAvailable: false` (it is never
+   * deleted). One entry per session: a new cli id
    * replaces the map, so a tab that `/clear`s often cannot grow it.
    */
   private transcriptFlags = new Map<string, Map<string, boolean>>();
@@ -1026,7 +1048,8 @@ class AppState {
    * main-side stat/decompress per archived close. An unknown flag means
    * PRESENT: archiving best-effort is the cheap direction — a Resume of a
    * transcript that is really gone is caught by `resumeFromHistorySafe`,
-   * which re-checks asynchronously and drops the row.
+   * which re-checks asynchronously and marks the row `transcriptAvailable:
+   * false` (it is never deleted).
    */
   private isArchivable(session: SessionRecord): boolean {
     if (!session.cliSessionId) return false;
@@ -1142,10 +1165,36 @@ class AppState {
   }
 
   /**
+   * Probe whether a history row's transcript is still on disk. Pi/OMP
+   * transcripts live only in the exclusive per-launch session dir, and a
+   * RESUMED generation appends in place to the SOURCE transcript while its own
+   * --session-dir stays empty: the row's liveSessionId dir can be empty even
+   * though the conversation is alive. Probe the chained source dir first, then
+   * the row's own dir; the first hit wins. Non-Pi providers get one probe (main
+   * ignores the dir for them, so a second would be pointless).
+   */
+  private async probeResumeTranscript(project: ProjectRecord, archived: ArchivedSession): Promise<boolean> {
+    const probe = (dir?: string) => window.finevibe.session.transcriptExists(
+      archived.providerId,
+      archived.cliSessionId,
+      project.path,
+      this.profileConfigDir(archived.providerId, archived.profileId),
+      dir,
+    );
+    const sourceDir = archived.resumeSourceSessionId;
+    if (await probe(sourceDir ?? archived.liveSessionId)) return true;
+    if (sourceDir && CHAINED_RESUME_PROVIDERS.has(archived.providerId)) return await probe(archived.liveSessionId);
+    return false;
+  }
+
+  /**
    * Resume from history, but first verify the transcript still exists on disk.
-   * If it's gone (a stale entry, or the user deleted the transcript), silently
-   * drop the history entry instead of spawning a session that would immediately
-   * exit and auto-close. Preferred entry point for all UI resume actions.
+   * If it is gone (a stale entry, or the user deleted the transcript) the row is
+   * MARKED `transcriptAvailable: false`, persisted, and announced via the
+   * `transcript-missing` event -- it is never deleted, so its name and bookmark
+   * survive; the panel drops the Resume affordance and toasts why. Crash rows
+   * (an `exitReason`) and rows with a live tab are left untouched. Preferred
+   * entry point for all UI resume actions.
    */
   async resumeFromHistorySafe(projectId: string, archivedSessionId: string): Promise<SessionRecord | undefined> {
     const project = this.state.projects.find((p) => p.id === projectId);
@@ -1165,18 +1214,20 @@ class AppState {
       }
     }
 
-    const exists = await window.finevibe.session.transcriptExists(
-      archived.providerId,
-      archived.cliSessionId,
-      project.path,
-      this.profileConfigDir(archived.providerId, archived.profileId),
-      // Pi/OMP transcripts live only in the exclusive per-launch dir.
-      archived.liveSessionId,
-    );
+    // Pi/OMP rows may need two probes: the chained source dir first, then the
+    // row's own (see {@link probeResumeTranscript}).
+    const exists = await this.probeResumeTranscript(project, archived);
     if (!exists) {
-      // Preserve crash diagnostics even when the transcript disappeared, and
-      // never drop the row of a tab that is still running.
-      if (!archived.exitReason && archived.state !== 'active') this.removeHistoryEntry(projectId, archivedSessionId);
+      // Crash rows keep their diagnostics untouched and a running tab's row
+      // is never marked; everything else used to be silently DELETED, which
+      // took the row's name and bookmark with it and left the user with no
+      // explanation of why Resume stopped working. Mark it instead and tell
+      // the UI why; the panel drops the Resume affordance and toasts the reason.
+      if (archived.exitReason || archived.state === 'active') return undefined;
+      archived.transcriptAvailable = false;
+      this.persist();
+      this.emit('history-changed', projectId);
+      this.emit('transcript-missing', { projectId, archivedId: archivedSessionId });
       return undefined;
     }
 

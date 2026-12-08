@@ -115,8 +115,17 @@ export interface CliProvider {
    * the CLI starts a brand-new transcript under a new id in the same dir,
    * and the watcher re-adopts it (handing the new id to the transcript
    * sync) instead of the tab freezing on the pre-clear conversation.
+   *
+   * `opts.sourceSessionDir` (Pi-compatible providers only) is the exclusive
+   * launch dir of the session being resumed: the CLI resolves `--session`
+   * only inside the given --session-dir (a path target is accepted as-is),
+   * and a bare id in a dir lacking it fails with stderr "No session found
+   * matching '<id>'", exit 1 (pi-bolt 1.7.0, --print path only; TUI failure
+   * path UNVERIFIED-RUNTIME). A FineVibe launch writes its transcript ONLY
+   * into its own launch dir, so without this the resume resolves against the
+   * NEW launch's empty dir.
    */
-  onSessionResumed?(sessionId: string, cwd: string, win: BrowserWindow, configDir: string | undefined, cliSessionId: string): void;
+  onSessionResumed?(sessionId: string, cwd: string, win: BrowserWindow, configDir: string | undefined, cliSessionId: string, opts?: { sourceSessionDir?: string }): void;
   /**
    * The CLI's own title read from a resolved transcript path, or null when
    * it has none yet. Only meaningful for providers with

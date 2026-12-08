@@ -37,6 +37,9 @@ interface TerminalInstance {
   envVars: string;
   /** Resolved profile config dir (CLAUDE_CONFIG_DIR), or undefined for the default ~/.claude. */
   configDir?: string;
+  /** Source row's UI session id when this pane resumes a FineVibe launch:
+   * main resolves the transcript in that launch's exclusive dir. */
+  resumeSourceSessionId?: string;
   isResume: boolean;
   wasResumed: boolean;
   spawned: boolean;
@@ -96,7 +99,8 @@ export function createTerminalPane(
   providerId: ProviderId = 'claude',
   projectId?: string,
   envVars: string = '',
-  configDir?: string
+  configDir?: string,
+  resumeSourceSessionId?: string
 ): TerminalInstance {
   if (instances.has(sessionId)) {
     return instances.get(sessionId)!;
@@ -189,6 +193,7 @@ export function createTerminalPane(
     args,
     envVars,
     configDir,
+    resumeSourceSessionId,
     isResume,
     wasResumed: isResume,
     spawned: false,
@@ -366,7 +371,10 @@ export async function spawnTerminal(sessionId: string): Promise<void> {
     // refusal must leave them intact for the overlay's Retry spawn.
     if (launch.initialPrompt) instance.pendingPrompt = null;
     if (launch.systemPrompt) instance.pendingSystemPrompt = null;
-    await window.finevibe.pty.create(sessionId, instance.projectPath, instance.cliSessionId, instance.isResume, instance.args, instance.providerId, launch.initialPrompt, launch.systemPrompt, instance.envVars, instance.configDir);
+    // Trailing arg: the source row's UI session id for a resume of a
+    // FineVibe launch - main resolves the transcript in that launch's
+    // exclusive dir (non-Pi providers: main ignores it).
+    await window.finevibe.pty.create(sessionId, instance.projectPath, instance.cliSessionId, instance.isResume, instance.args, instance.providerId, launch.initialPrompt, launch.systemPrompt, instance.envVars, instance.configDir, instance.resumeSourceSessionId);
   } catch (err) {
     // pty:create rejected (missing binary, ConPTY failure, provider spawn
     // error). Callers fire spawnTerminal un-awaited, so a throw here becomes

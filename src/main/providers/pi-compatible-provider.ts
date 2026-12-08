@@ -305,11 +305,22 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
     // unidentified pending entry. That is what lets a later `/clear` — a
     // brand-new transcript under a new id in the launch's own dir — be
     // re-adopted instead of the tab freezing on the pre-clear file.
-    onSessionResumed(sessionId: string, cwd: string, _win: BrowserWindow, configDir: string | undefined, cliSessionId: string): void {
+    onSessionResumed(sessionId: string, cwd: string, _win: BrowserWindow, configDir: string | undefined, cliSessionId: string, opts?: { sourceSessionDir?: string }): void {
       const sessionDir = launchSessionDir(config.id, sessionId);
+      // Where the resumed conversation ACTUALLY lives. A FineVibe launch writes
+      // its transcript only into its own launch dir, so the source session's
+      // dir comes first: this launch's dir is empty by definition, and the
+      // legacy trees never see a FineVibe launch. The CLI resolves `--session`
+      // only inside --session-dir (a path target is accepted as-is): a bare id
+      // in a dir lacking it fails with stderr "No session found matching
+      // '<id>'", exit 1 (pi-bolt 1.7.0, --print path only; TUI failure path
+      // UNVERIFIED-RUNTIME).
+      const sourceFile = opts?.sourceSessionDir
+        ? findTranscriptPathInFlatDir(opts.sourceSessionDir, cliSessionId, cwd)
+        : null;
       // Legacy transcripts live in the default/profile trees; a post-`/clear`
       // one lives in a previous launch's dir. Resolve before seeding.
-      const adoptedFile = this.getTranscriptPath(cliSessionId, cwd, configDir, sessionDir);
+      const adoptedFile = sourceFile ?? this.getTranscriptPath(cliSessionId, cwd, configDir, sessionDir);
       launchStates.set(sessionId, { sessionDir, knownCliId: cliSessionId, resumeTarget: adoptedFile ?? cliSessionId });
       ensureLaunchSessionDir(sessionDir);
       writeLaunchSessionMeta(sessionDir, { providerId: config.id, cwd, configDir, createdAt: new Date().toISOString() });

@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import type { ProviderId, CliSessionStatus } from '../shared/types';
 import { getProvider } from './providers/registry';
+import type { CliProvider } from './providers/provider';
 import { writeCliSessionName, writeStatus } from './hook-status';
 import { requestLeadReview } from './lead-review';
 
@@ -57,6 +58,13 @@ interface TranscriptSyncEntry {
    * session's transcripts there, so path resolution checks it first.
    */
   sessionDir?: string;
+  /**
+   * The SOURCE session's launch dir, for a resume of a FineVibe launch: its
+   * transcript lives only there, so it is resolved before `sessionDir` (this
+   * launch's own dir, empty at resume). Dropped by the next registration that
+   * names no source dir - a `/clear` adoption hands the sync the new dir.
+   */
+  sourceSessionDir?: string;
   wantTitle: boolean;
   wantStatus: boolean;
   /**
@@ -143,16 +151,17 @@ export function registerTranscriptSync(
   cliSessionId: string,
   cwd: string,
   configDir?: string,
-  opts?: { titleOnly?: boolean; sessionDir?: string }
+  opts?: { titleOnly?: boolean; sessionDir?: string; sourceSessionDir?: string }
 ): boolean {
   const provider = getProvider(providerId);
   const titleOnly = opts?.titleOnly === true;
   const sessionDir = opts?.sessionDir;
+  const sourceSessionDir = opts?.sourceSessionDir;
   const wantTitle = provider.meta.capabilities.selfTitles === true && !!provider.readSessionTitle;
   const wantStatus = !titleOnly && provider.meta.capabilities.polledStatus === true && !!provider.readSessionStatus;
   if (!wantTitle && !wantStatus) return false;
   const prev = entries.get(sessionId);
-  if (prev && isSameSync(prev, providerId, cliSessionId, cwd, configDir, titleOnly, sessionDir)) {
+  if (prev && isSameSync(prev, providerId, cliSessionId, cwd, configDir, titleOnly, sessionDir, sourceSessionDir)) {
     // Same conversation re-registered (e.g. a re-spawn of the same
     // session): the incumbent's cached path, last-written title/status and
     // live watch are all still valid. Replacing it would drop the watch and
@@ -171,6 +180,7 @@ export function registerTranscriptSync(
     cwd,
     configDir,
     sessionDir,
+    sourceSessionDir,
     wantTitle,
     wantStatus,
     titleOnly,
@@ -221,7 +231,8 @@ function isSameSync(
   cwd: string,
   configDir: string | undefined,
   titleOnly: boolean,
-  sessionDir: string | undefined
+  sessionDir: string | undefined,
+  sourceSessionDir: string | undefined
 ): boolean {
   return (
     e.providerId === providerId &&
@@ -229,8 +240,24 @@ function isSameSync(
     e.cwd === cwd &&
     e.configDir === configDir &&
     e.sessionDir === sessionDir &&
+    e.sourceSessionDir === sourceSessionDir &&
     e.titleOnly === titleOnly
   );
+}
+
+/**
+ * The entry's transcript path: the SOURCE launch's dir first when the entry
+ * carries one, then the provider's own resolution (launch dir, legacy trees).
+ * A resumed FineVibe conversation was written by an EARLIER launch, so its
+ * transcript is only in that launch's dir - resolving just this launch's (empty)
+ * dir found nothing and the tab mirrored no title/status at all.
+ */
+function resolveTranscriptPath(provider: CliProvider, e: TranscriptSyncEntry): string | null {
+  if (e.sourceSessionDir) {
+    const inSource = provider.getTranscriptPath?.(e.cliSessionId, e.cwd, e.configDir, e.sourceSessionDir);
+    if (inSource) return inSource;
+  }
+  return provider.getTranscriptPath?.(e.cliSessionId, e.cwd, e.configDir, e.sessionDir) ?? null;
 }
 
 /** Close a session's watcher and cancel any pending debounced re-sync. */
@@ -325,7 +352,7 @@ function syncEntry(sessionId: string, e: TranscriptSyncEntry): void {
   if (stat === null) {
     if (e.nextResolveAt > Date.now()) return;
     try {
-      e.transcriptPath = provider.getTranscriptPath?.(e.cliSessionId, e.cwd, e.configDir, e.sessionDir) ?? null;
+      e.transcriptPath = resolveTranscriptPath(provider, e);
     } catch {
       e.transcriptPath = null;
     }

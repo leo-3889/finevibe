@@ -5,7 +5,8 @@ import type { DiskHealth, PerfStats } from '../shared/types.js';
 
 export interface FinevibeApi {
   pty: {
-    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string): Promise<void>;
+    /** `sourceSessionId`: the history row's OWN UI session id, for a resume of a FineVibe launch (its transcript lives in that launch's exclusive dir). Mirror of the preload interface. */
+    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string, sourceSessionId?: string): Promise<void>;
     createShell(sessionId: string, cwd: string): Promise<void>;
     write(sessionId: string, data: string): void;
     /** OPEN-24 producer gate: ask main to pause (true) / resume (false) the session's PTY output. */

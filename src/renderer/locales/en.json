@@ -798,6 +798,8 @@
       "exportSaved": "Export saved: {path}",
       "exportFailed": "Export failed: {err}",
       "resume": "Resume",
+      "transcriptMissing": "Transcript no longer on disk",
+      "transcriptMissingToast": "Can't resume \"{name}\": its transcript is no longer on disk.",
       "removeFromHistory": "Remove from history",
       "exportZip": "Export session (zip)…",
       "exportZipTooltip": "Save a zip with meta.json, the provider transcript file, and hook sidecars.",

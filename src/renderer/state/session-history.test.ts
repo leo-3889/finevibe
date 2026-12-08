@@ -809,12 +809,47 @@ describe('resumeFromHistorySafe()', () => {
     expect(appState.getSessionHistory(project.id)).toHaveLength(2);
   });
 
-  it('drops the stale entry and returns undefined when the transcript is missing', async () => {
-    mockTranscriptExists.mockResolvedValue(false);
+  it('marks the stale row transcriptAvailable=false, persists and emits transcript-missing instead of deleting', async () => {
+    // Archive while the probe still says "exists" so the row is NOT pre-marked
+    // (a pre-marked row short-circuits before the probe); flip it for resume.
     const { project, archived } = archiveOne('cli-gone');
+    mockTranscriptExists.mockResolvedValue(false);
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+    mockSave.mockClear();
+
     const resumed = await appState.resumeFromHistorySafe(project.id, archived.id);
+
+    // Assert the observable contract, not the mock echo: the row SURVIVES the
+    // failed probe, marked; the save and the event are what the history panel
+    // consumes to drop Resume and explain why.
     expect(resumed).toBeUndefined();
-    expect(appState.getSessionHistory(project.id)).toHaveLength(0);
+    const history = appState.getSessionHistory(project.id);
+    expect(history).toHaveLength(1);
+    expect(history[0].transcriptAvailable).toBe(false);
+    appState.flushPersist();
+    expect(mockSave).toHaveBeenCalled();
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: archived.id });
+  });
+
+  it('leaves a crash row untouched when the transcript is missing (no mark, no event, no delete)', async () => {
+    const project = addProject();
+    const session = appState.addSession(project.id, 'S1')!;
+    activateSession(project.id, session.id, 'cli-crash');
+    appState.removeSession(project.id, session.id, { exitReason: 'unhandled_rejection', exitCode: 1 });
+    const archived = appState.getSessionHistory(project.id)[0];
+    mockTranscriptExists.mockResolvedValue(false);
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const resumed = await appState.resumeFromHistorySafe(project.id, archived.id);
+
+    expect(resumed).toBeUndefined();
+    const history = appState.getSessionHistory(project.id);
+    expect(history).toHaveLength(1);
+    expect(history[0].exitReason).toBe('unhandled_rejection');
+    expect(history[0].transcriptAvailable).not.toBe(false);
+    expect(cb).not.toHaveBeenCalled();
   });
 
   it('returns undefined without checking the transcript when there is no cliSessionId', async () => {

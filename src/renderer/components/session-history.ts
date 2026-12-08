@@ -1,4 +1,4 @@
-import { appState, ArchivedSession, ProjectRecord } from '../state.js';
+import { appState, ArchivedSession, ProjectRecord, TranscriptMissingPayload } from '../state.js';
 import { loadProviderAvailability } from '../provider-availability.js';
 import { buildResumeWithProviderItems } from './resume-with-provider-menu.js';
 import { showConfirmDialog } from './modal.js';
@@ -175,6 +175,21 @@ export function initSessionHistory(): void {
   listenersAttached = true;
 
   appState.on('history-changed', rerenderAll);
+  // The state layer marks a row unresumable when its transcript probe comes
+  // back empty (the row survives instead of the old silent delete); say why.
+  // The row itself re-renders via the history-changed emit that accompanies it.
+  appState.on('transcript-missing', (data) => {
+    const payload = data as TranscriptMissingPayload | undefined;
+    const project = payload ? appState.projects.find((p) => p.id === payload.projectId) : undefined;
+    const archived = payload && project
+      ? project.sessionHistory?.find((a) => a.id === payload.archivedId)
+      : undefined;
+    showHistoryToast(
+      archived
+        ? t('session.history.transcriptMissingToast', { name: archived.name })
+        : t('session.history.transcriptMissing'),
+    );
+  });
   onLocaleChange(rerenderAll);
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('click', hideHistoryContextMenu);
@@ -369,6 +384,15 @@ function renderList(
     parts.push(getProviderLabel(archived.providerId));
     details.textContent = parts.join(' · ');
     info.appendChild(details);
+
+    if (archived.transcriptAvailable === false) {
+      // Muted hint (details style) explaining the absent Resume affordance:
+      // the transcript probe found nothing, so the row is no longer resumable.
+      const hint = document.createElement('div');
+      hint.className = 'history-item-details history-transcript-missing';
+      hint.textContent = t('session.history.transcriptMissing');
+      info.appendChild(hint);
+    }
 
     item.appendChild(info);
 

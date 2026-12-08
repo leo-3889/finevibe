@@ -157,6 +157,14 @@ export interface SessionRecord {
   leadReviewedAt?: number;
   /** Persisted, sticky: which Profile backs this session's CLI config dir. Resume must reuse it. */
   profileId?: string;
+  /**
+   * Set when this session RESUMES a history row: that row's own UI session id.
+   * A FineVibe launch writes its transcript only into that launch's exclusive
+   * dir, so main needs it to resolve the conversation being resumed and spawn
+   * `--session <abs path>`; without it the CLI silently opens a NEW
+   * conversation. Non-Pi-family providers ignore it (main gates on provider).
+   */
+  resumeSourceSessionId?: string;
   /** Transient: initial prompt to inject on first spawn. Not persisted. */
   pendingInitialPrompt?: string;
   /** Transient: system prompt to attach on first spawn. Not persisted (resume must not re-inject). */
@@ -234,6 +242,14 @@ export interface ArchivedSession {
   state?: 'active' | 'closed';
   /** Live session id the active entry mirrors; finalization matches on it. */
   liveSessionId?: string;
+  /**
+   * The UI session id whose launch dir holds THIS conversation's transcript.
+   * A resumed generation appends in place to the source transcript and gets a
+   * fresh (empty) `--session-dir` of its own, so `liveSessionId` alone points
+   * at nothing for a second-generation resume; this chain keeps pointing at
+   * the real one. Absent = the row's own `liveSessionId`.
+   */
+  resumeSourceSessionId?: string;
   cost: {
     totalCostUsd: number;
     totalInputTokens: number;

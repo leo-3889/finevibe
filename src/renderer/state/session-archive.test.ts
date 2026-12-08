@@ -112,6 +112,37 @@ describe('teamMemberId propagation', () => {
   });
 });
 
+describe('buildResumedSession resume source', () => {
+  // A FineVibe launch writes its transcript only into its own exclusive dir,
+  // so resuming a row must name the row's OWN UI session id; without it the
+  // CLI opens a NEW conversation (main resolves the transcript from that dir).
+  it('carries the liveSessionId of the source row as resumeSourceSessionId', () => {
+    const session = buildResumedSession({
+      id: 'a2',
+      name: 'Old',
+      providerId: 'pi',
+      cliSessionId: 'cli-9',
+      createdAt: new Date().toISOString(),
+      closedAt: new Date().toISOString(),
+      liveSessionId: 'ui-77',
+      cost: null,
+    });
+    expect(session.resumeSourceSessionId).toBe('ui-77');
+  });
+
+  it('leaves resumeSourceSessionId undefined for rows without a liveSessionId', () => {
+    const session = buildResumedSession({
+      id: 'a3',
+      name: 'Legacy',
+      providerId: 'claude',
+      cliSessionId: 'cli-8',
+      createdAt: new Date().toISOString(),
+      cost: null,
+    });
+    expect(session.resumeSourceSessionId).toBeUndefined();
+  });
+});
+
 describe('exitReason', () => {
   it('keeps process details for a crashed session', () => {
     const project = makeProject();
@@ -290,5 +321,81 @@ describe('history cap exemptions (PA-06)', () => {
     expect(project.sessionHistory!.length).toBe(500);
     expect(ids.has('act-ghost')).toBe(false);
     expect(ids.has('act-live')).toBe(true);
+  });
+});
+
+describe('resumeSourceSessionId chaining', () => {
+  // A resumed generation appends in place to the SOURCE transcript and gets a
+  // fresh empty --session-dir, so a row's own liveSessionId can point at
+  // nothing. The chain has to survive archiving for a second resume to work.
+  it('archiveSession copies the field onto a pushed row', () => {
+    const project = makeProject();
+    archiveSession(project, makeSession({ id: 's9', resumeSourceSessionId: 'ui-src' }));
+    expect(project.sessionHistory?.[0].resumeSourceSessionId).toBe('ui-src');
+  });
+
+  it('archiveSession leaves the field absent for a session that has none', () => {
+    const project = makeProject();
+    archiveSession(project, makeSession());
+    expect(project.sessionHistory?.[0].resumeSourceSessionId).toBeUndefined();
+  });
+
+  it('the finalize path keeps the chain of the entry created at spawn', () => {
+    const project = makeProject();
+    const session = makeSession({ id: 's10', resumeSourceSessionId: 'ui-src' });
+    archiveSessionOnCreate(project, session);
+    archiveSession(project, session, { finalize: true });
+    const rows = project.sessionHistory!;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].state).toBe('closed');
+    expect(rows[0].resumeSourceSessionId).toBe('ui-src');
+  });
+
+  it('the finalize path never erases a chain the row already carries', () => {
+    const project = makeProject();
+    project.sessionHistory = [{
+      id: 'h1',
+      name: 'Gen 2',
+      providerId: 'pi',
+      cliSessionId: 'cli-2',
+      createdAt: new Date().toISOString(),
+      cost: null,
+      state: 'closed',
+      liveSessionId: 'ui-gen2',
+      resumeSourceSessionId: 'ui-original',
+    }];
+    // A /clear-style segment archive (no finalize) attaches by cliSessionId and
+    // carries no chain of its own; the row must keep pointing at the original.
+    archiveSession(project, makeSession({ id: 'ui-gen2', cliSessionId: 'cli-2' }));
+    expect(project.sessionHistory![0].resumeSourceSessionId).toBe('ui-original');
+  });
+
+  it('buildResumedSession keeps the ORIGINAL source for a row that was itself resumed', () => {
+    const session = buildResumedSession({
+      id: 'a4',
+      name: 'Gen 2',
+      providerId: 'pi',
+      cliSessionId: 'cli-9',
+      createdAt: new Date().toISOString(),
+      closedAt: new Date().toISOString(),
+      liveSessionId: 'ui-gen2',
+      resumeSourceSessionId: 'ui-original',
+      cost: null,
+    });
+    expect(session.resumeSourceSessionId).toBe('ui-original');
+  });
+
+  it('buildResumedSession falls back to the row own liveSessionId when there is no chain', () => {
+    const session = buildResumedSession({
+      id: 'a5',
+      name: 'Gen 1',
+      providerId: 'pi',
+      cliSessionId: 'cli-9',
+      createdAt: new Date().toISOString(),
+      closedAt: new Date().toISOString(),
+      liveSessionId: 'ui-gen1',
+      cost: null,
+    });
+    expect(session.resumeSourceSessionId).toBe('ui-gen1');
   });
 });

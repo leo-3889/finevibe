@@ -34,6 +34,7 @@ vi.mock('./provider-availability.js', () => ({
 }));
 
 import { appState, _resetForTesting, MAX_PROJECT_NAME_LENGTH, MAX_SESSION_NAME_LENGTH } from './state';
+import type { ArchivedSession, ProjectRecord } from '../shared/types.js';
 import { getCost, restoreCost } from './session-cost.js';
 import { restoreContext } from './session-context.js';
 
@@ -430,7 +431,7 @@ describe('setProjectLead() (team-lead-persona-plan M1)', () => {
   });
 
   it('is a no-op for an unknown project id', () => {
-    const p = addProject();
+    addProject();
     const changedCb = vi.fn();
     appState.on('project-changed', changedCb);
     appState.setProjectLead('nope', { name: 'X', charter: '', enabled: true });
@@ -1253,6 +1254,168 @@ describe('archive gate transcript flags (PA-25)', () => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
     expect(probe.mock.calls.map((c) => c[1])).toEqual(['cli-a', 'cli-b']);
     expect(probeSync).not.toHaveBeenCalled();
+  });
+});
+
+describe('resumeFromHistorySafe: missing transcript keeps the row honest', () => {
+  // The probe used to SILENTLY DELETE non-crash rows whose transcript was
+  // gone, taking the row's name and bookmark with it and leaving no
+  // explanation of why Resume stopped working. The row now survives, marked
+  // `transcriptAvailable: false`, and the UI is told why via the event.
+  let probe: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    probe = vi.fn(async () => false);
+    (window as any).finevibe.session = { transcriptExists: probe };
+  });
+
+  function addClosedRow(project: ProjectRecord, overrides: Partial<ArchivedSession> = {}) {
+    project.sessionHistory = [{
+      id: 'h1',
+      name: 'Old session',
+      providerId: 'claude',
+      cliSessionId: 'cli-1',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      closedAt: '2026-01-01T01:00:00.000Z',
+      cost: null,
+      ...overrides,
+    }];
+  }
+
+  it('marks the row unavailable, persists, and emits transcript-missing instead of deleting', async () => {
+    const project = addProject();
+    addClosedRow(project);
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+    mockSave.mockClear();
+
+    const result = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(result).toBeUndefined();
+    const row = project.sessionHistory!.find((a) => a.id === 'h1');
+    expect(row).toBeDefined();
+    expect(row!.transcriptAvailable).toBe(false);
+    appState.flushPersist();
+    expect(mockSave).toHaveBeenCalled();
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
+  });
+
+  it('leaves crash rows exactly as they were: no mark, no event, no delete', async () => {
+    const project = addProject();
+    addClosedRow(project, { exitReason: 'unhandled_rejection', exitCode: 1 });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const result = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(result).toBeUndefined();
+    const row = project.sessionHistory!.find((a) => a.id === 'h1');
+    expect(row).toBeDefined();
+    expect(row!.transcriptAvailable).toBeUndefined();
+    expect(cb).not.toHaveBeenCalled();
+  });
+
+  it('resumes and carries the liveSessionId of the source row as resumeSourceSessionId', async () => {
+    probe.mockResolvedValue(true);
+    const project = addProject();
+    addClosedRow(project, { liveSessionId: 'ui-old' });
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeDefined();
+    expect(session!.resumeSourceSessionId).toBe('ui-old');
+  });
+});
+
+describe('resumeFromHistorySafe: chained resume source dirs', () => {
+  // Measured in the sandbox (pi-bolt 1.7.0): a resume spawned as
+  // `--session <abs transcript> --session-dir <fresh dir>` appends every new
+  // turn IN PLACE to the source transcript and leaves its own dir EMPTY. So a
+  // resumed row's own liveSessionId points at nothing, and the probe has to try
+  // the chained source dir first.
+  let probe: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    probe = vi.fn(async () => false);
+    (window as any).finevibe.session = { transcriptExists: probe };
+  });
+
+  function addPiRow(project: ProjectRecord, overrides: Partial<ArchivedSession> = {}) {
+    project.sessionHistory = [{
+      id: 'h1',
+      name: 'Gen 2',
+      providerId: 'pi',
+      cliSessionId: 'cli-1',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      closedAt: '2026-01-01T01:00:00.000Z',
+      liveSessionId: 'ui-gen2',
+      cost: null,
+      ...overrides,
+    }];
+  }
+
+  /** The launch-dir argument (5th) of every probe call, in order. */
+  const probedDirs = () => probe.mock.calls.map((c: unknown[]) => c[4]);
+
+  it('probes the chained source dir first and resumes when the own dir is empty', async () => {
+    probe.mockImplementation(async (_p: unknown, _c: unknown, _path: unknown, _cfg: unknown, dir?: string) => dir === 'ui-src');
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src' });
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeDefined();
+    expect(probedDirs()).toEqual(['ui-src']);
+    expect(session!.resumeSourceSessionId).toBe('ui-src');
+  });
+
+  it('falls back to the row own dir (post-/clear shape) when the source dir misses', async () => {
+    probe.mockImplementation(async (_p: unknown, _c: unknown, _path: unknown, _cfg: unknown, dir?: string) => dir === 'ui-gen2');
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src' });
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeDefined();
+    expect(probedDirs()).toEqual(['ui-src', 'ui-gen2']);
+  });
+
+  it('marks and emits when both dirs miss', async () => {
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src' });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeUndefined();
+    expect(probedDirs()).toEqual(['ui-src', 'ui-gen2']);
+    expect(project.sessionHistory![0].transcriptAvailable).toBe(false);
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
+  });
+
+  it('leaves a crash row untouched even when both dirs miss', async () => {
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src', exitReason: 'unhandled_rejection', exitCode: 1 });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeUndefined();
+    expect(project.sessionHistory![0].transcriptAvailable).toBeUndefined();
+    expect(cb).not.toHaveBeenCalled();
+  });
+
+  it('probes once for a non-Pi provider (main ignores the dir there)', async () => {
+    const project = addProject();
+    addPiRow(project, { providerId: 'claude', resumeSourceSessionId: 'ui-src' });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeUndefined();
+    expect(probedDirs()).toEqual(['ui-src']);
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
   });
 });
 

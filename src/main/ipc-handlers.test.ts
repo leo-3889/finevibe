@@ -242,7 +242,7 @@ let provider: CliProvider;
 async function create(
   sessionId: string,
   cliSessionId: string | null,
-  opts: { isResume?: boolean; providerId?: string; configDir?: string } = {}
+  opts: { isResume?: boolean; providerId?: string; configDir?: string; sourceSessionId?: string } = {}
 ): Promise<void> {
   const handler = handlers.get('pty:create');
   if (!handler) throw new Error('pty:create was not registered');
@@ -260,7 +260,8 @@ async function create(
     undefined,
     undefined,
     '',
-    opts.configDir
+    opts.configDir,
+    opts.sourceSessionId
   );
 }
 
@@ -1294,8 +1295,8 @@ describe('pty:create provider hooks', () => {
     await create('ui-1', 'cli-1', { isResume: true, providerId: 'pi', configDir: '/profiles/work' });
     // Without onSessionResumed a resumed session never joins the Pi/OMP
     // sessions-tree watcher, so a later /clear is never re-adopted.
-    expect(mockRegisterSync).toHaveBeenCalledWith('ui-1', 'pi', 'cli-1', '/proj', '/profiles/work', { sessionDir: expect.stringContaining('pi-sessions') });
-    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1');
+    expect(mockRegisterSync).toHaveBeenCalledWith('ui-1', 'pi', 'cli-1', '/proj', '/profiles/work', { sessionDir: expect.stringContaining('pi-sessions'), sourceSessionDir: undefined });
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1', { sourceSessionDir: undefined });
     expect(calls).toEqual(['resumed']);
     expect(provider.onSessionStarted).not.toHaveBeenCalled();
   });
@@ -1304,8 +1305,8 @@ describe('pty:create provider hooks', () => {
     await create('ui-1', 'cli-1', { isResume: true, providerId: 'pi-bolt', configDir: '/profiles/work' });
     // Pi-Bolt owns a third launch base — the seed must name pi-bolt-sessions,
     // not the Pi/OMP dirs (launch-session-dir.ts:44-46).
-    expect(mockRegisterSync).toHaveBeenCalledWith('ui-1', 'pi-bolt', 'cli-1', '/proj', '/profiles/work', { sessionDir: expect.stringContaining('pi-bolt-sessions') });
-    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1');
+    expect(mockRegisterSync).toHaveBeenCalledWith('ui-1', 'pi-bolt', 'cli-1', '/proj', '/profiles/work', { sessionDir: expect.stringContaining('pi-bolt-sessions'), sourceSessionDir: undefined });
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-1', '/proj', fakeWin, '/profiles/work', 'cli-1', { sourceSessionDir: undefined });
     expect(calls).toEqual(['resumed']);
   });
 
@@ -1324,7 +1325,34 @@ describe('pty:create provider hooks', () => {
 
   it('passes the launch configDir through to a resume untouched', async () => {
     await create('local-1', 'cli-1', { isResume: true });
-    expect(provider.onSessionResumed).toHaveBeenCalledWith('local-1', '/proj', fakeWin, undefined, 'cli-1');
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('local-1', '/proj', fakeWin, undefined, 'cli-1', { sourceSessionDir: undefined });
+  });
+
+  // A FineVibe launch writes its transcript ONLY into the launch's exclusive
+  // dir, and the CLI resolves `--session` only inside --session-dir: a bare id
+  // in a dir lacking it fails with stderr "No session found matching '<id>'"
+  // (pi-bolt 1.7.0, --print path; TUI failure path UNVERIFIED-RUNTIME). The
+  // renderer names the row's own UI session id, and main derives the source
+  // launch dir from it.
+  it('a resume with a source session id resolves against the SOURCE launch dir', async () => {
+    await create('ui-new', 'cli-1', { isResume: true, providerId: 'pi', configDir: '/profiles/work', sourceSessionId: 'ui-old' });
+    const [syncOpts] = mockRegisterSync.mock.calls[0].slice(5) as [{ sessionDir: string; sourceSessionDir?: string }];
+    // Windows paths: the base is userData, so match the tail across separators.
+    expect(syncOpts.sessionDir).toMatch(/pi-sessions[\\/]ui-new$/);
+    expect(syncOpts.sourceSessionDir).toMatch(/pi-sessions[\\/]ui-old$/);
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-new', '/proj', fakeWin, '/profiles/work', 'cli-1', { sourceSessionDir: syncOpts.sourceSessionDir });
+  });
+
+  it('a resume of a non-Pi provider ignores the source session id', async () => {
+    await create('ui-new', 'cli-1', { isResume: true, providerId: 'claude', sourceSessionId: 'ui-old' });
+    expect(mockRegisterSync).toHaveBeenCalledWith('ui-new', 'claude', 'cli-1', '/proj', undefined, { sessionDir: undefined, sourceSessionDir: undefined });
+    expect(provider.onSessionResumed).toHaveBeenCalledWith('ui-new', '/proj', fakeWin, undefined, 'cli-1', { sourceSessionDir: undefined });
+  });
+
+  it('a fresh launch never derives a source dir', async () => {
+    await create('ui-new', 'cli-1', { isResume: false, providerId: 'pi', sourceSessionId: 'ui-old' });
+    const [syncOpts] = mockRegisterSync.mock.calls[0].slice(5) as [{ sourceSessionDir?: string }];
+    expect(syncOpts.sourceSessionDir).toBeUndefined();
   });
 });
 

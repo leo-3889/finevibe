@@ -121,6 +121,7 @@ export function archiveSession(
     closedAt: new Date().toISOString(),
     teamMemberId: session.teamMemberId,
     profileId: session.profileId,
+    resumeSourceSessionId: session.resumeSourceSessionId,
     cost: costInfo ? {
       totalCostUsd: costInfo.totalCostUsd,
       totalInputTokens: costInfo.totalInputTokens,
@@ -161,6 +162,11 @@ export function archiveSession(
     }
     // Always sync (not just when truthy) so clearing a session's profile is reflected.
     project.sessionHistory[existingIndex].profileId = archived.profileId;
+    // Forward-only: a row that already carries a resume chain keeps it when the
+    // archiving session has none (a `/clear` segment attaches to the closed row).
+    if (archived.resumeSourceSessionId) {
+      project.sessionHistory[existingIndex].resumeSourceSessionId = archived.resumeSourceSessionId;
+    }
     if (opts?.exitReason) {
       project.sessionHistory[existingIndex].exitReason = opts.exitReason;
       project.sessionHistory[existingIndex].exitCode = opts.exitCode;
@@ -177,6 +183,11 @@ export function archiveSession(
 
 /** Build a fresh SessionRecord that resumes a previously archived CLI session. */
 export function buildResumedSession(archived: ArchivedSession): SessionRecord {
+  // The chained source row's UI session id names the launch dir its transcript
+  // was written to; main resolves the resumed conversation there (Pi family).
+  // A row that was itself resumed keeps its ORIGINAL source: its own
+  // liveSessionId is the fresh empty dir the CLI wrote nothing to.
+  const resumeSource = archived.resumeSourceSessionId ?? archived.liveSessionId;
   return {
     id: crypto.randomUUID(),
     name: archived.name,
@@ -185,6 +196,7 @@ export function buildResumedSession(archived: ArchivedSession): SessionRecord {
     createdAt: new Date().toISOString(),
     teamMemberId: archived.teamMemberId,
     profileId: archived.profileId,
+    ...(resumeSource ? { resumeSourceSessionId: resumeSource } : {}),
   };
 }
 

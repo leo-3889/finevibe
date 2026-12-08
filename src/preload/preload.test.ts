@@ -94,6 +94,11 @@ function bridgeMethods(api: Record<string, Record<string, unknown>>): Array<[str
 
 // The declared parameter count of the bridge methods `a29bebc1` changed when it
 // dropped the dead hostId tails (18 arity sites, `pty:create` from 11 to 10).
+// `pty:create` grew BACK to 11 with a LIVE trailing arg, `sourceSessionId`: the
+// history row's OWN ui session id, passed when resuming a FineVibe launch so
+// main can resolve that launch's transcript in its exclusive source-launch dir
+// (Pi/OMP transcripts live only there). Unlike the hostId tails it is forwarded
+// to the channel verbatim (preload.ts `create`), not normalized away.
 // Keyed by the `ns.name` path `bridgeMethods` uses. Pinned here because the two
 // arity tests below derive their sentinels from `fn.length`, so they prove
 // arguments are FORWARDED but cannot prove the count is right: re-adding a dead
@@ -104,7 +109,7 @@ function bridgeMethods(api: Record<string, Record<string, unknown>>): Array<[str
 // all 100+ bridge methods, which would be a maintenance burden the value does
 // not justify.
 const PINNED_ARITY: Record<string, number> = {
-  'pty.create': 10,
+  'pty.create': 11,
   'fs.isDirectory': 1,
   'fs.listDir': 1,
   'fs.listDirs': 2,

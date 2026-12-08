@@ -798,6 +798,8 @@
       "exportSaved": "导出已保存：{path}",
       "exportFailed": "导出失败：{err}",
       "resume": "恢复会话",
+      "transcriptMissing": "转录文件已不在磁盘上",
+      "transcriptMissingToast": "无法恢复「{name}」：其转录文件已不在磁盘上。",
       "removeFromHistory": "从历史中移除",
       "exportZip": "导出会话（zip）…",
       "exportZipTooltip": "保存包含 meta.json、提供方 transcript 文件和 hook sidecar 的 zip 压缩包。",
