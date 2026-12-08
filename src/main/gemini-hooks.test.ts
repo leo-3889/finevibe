@@ -291,6 +291,34 @@ describe('cleanupGeminiHooks', () => {
     expect(() => cleanupGeminiHooks()).not.toThrow();
     expect(mockWriteFileSync).not.toHaveBeenCalled();
   });
+
+  it('leaves the file untouched when FineVibe installed nothing (OPEN-54)', () => {
+    // Hand-formatted user file with only their own hooks: a quit used to
+    // re-serialize it with 2-space JSON every time.
+    mockFiles({ [SETTINGS_PATH]: '{"theme":"dark","hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"echo mine"}]}]}}' });
+    cleanupGeminiHooks();
+    expect(mockWriteFileSync).not.toHaveBeenCalled();
+  });
+
+  it('leaves a non-object settings.json untouched', () => {
+    mockFiles({ [SETTINGS_PATH]: '[1,2]' });
+    expect(() => cleanupGeminiHooks()).not.toThrow();
+    expect(mockWriteFileSync).not.toHaveBeenCalled();
+  });
+});
+
+describe('installGeminiHooks over a non-object settings.json (OPEN-54)', () => {
+  it.each(['null', '[]', '"x"'])('%s: no throw, no write, warning logged', (raw) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockFiles({ [SETTINGS_PATH]: raw });
+      expect(() => installGeminiHooks()).not.toThrow();
+      expect(mockWriteFileSync.mock.calls.some((c) => n(String(c[0])) === n(SETTINGS_PATH))).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('not valid JSON'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe('UTF-8 stdin guard (gemini capture script)', () => {

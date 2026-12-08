@@ -446,9 +446,10 @@ export function gitUnstageFile(cwd: string, filePath: string): Promise<void> {
  * a git WORKING TREE (`rev-parse --show-toplevel` — a watched CLI config
  * dir is not one), the target is a non-empty path strictly inside the tree
  * (discarding the whole tree is never a single-file operation), and for
- * untracked discards git itself reports untracked content at the path and
- * no tracked content — every file the delete would take with it is
- * verified individually by git's own listing. */
+ * untracked discards git itself reports untracked content at the path, no
+ * tracked content and no ignored content — every file the delete would take
+ * with it is verified individually by git's own listing (OPEN-52: the
+ * `--exclude-standard` listing alone hides ignored files). */
 export async function gitDiscardFile(cwd: string, filePath: string, area: GitFileEntry['area']): Promise<void> {
   if (typeof filePath !== 'string' || filePath.trim() === '') {
     throw new Error('Refusing to discard an empty path');
@@ -484,6 +485,14 @@ export async function gitDiscardFile(cwd: string, filePath: string, area: GitFil
   const tracked = (await execGitWithOutput(cwd, ['ls-files', '--', pathspec])).trim();
   if (tracked !== '') {
     throw new Error(`Refusing to discard ${JSON.stringify(filePath)}: it carries tracked files`);
+  }
+  // `--exclude-standard` above hides IGNORED files, so an untracked folder
+  // holding an ignored `.env`, `node_modules/` or build output passes both
+  // listings while the recursive rm below would take that content too. A
+  // discard only ever deletes what git listed: ignored content refuses.
+  const ignored = (await execGitWithOutput(cwd, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', pathspec])).trim();
+  if (ignored !== '') {
+    throw new Error(`Refusing to discard ${JSON.stringify(filePath)}: it holds git-ignored files (${ignored.split('\n')[0]}${ignored.includes('\n') ? ', ...' : ''}); delete them yourself first`);
   }
   try {
     await fs.promises.rm(target, { recursive: true, force: true });

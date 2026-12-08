@@ -57,6 +57,26 @@ describe('session identity map', () => {
     expect(codex?.activeSessionId).toBe('tab-shared-2');
   });
 
+  it('dedupes an open legacy tab (no providerId) against its own claude history row (OPEN-55)', () => {
+    const project = appState.projects[0];
+    const legacy = { id: 'tab-legacy', cliSessionId: 'legacy-id', name: 'Legacy' };
+    project.sessions.push(legacy as never);
+    history['project'] = [
+      { id: 'arch-legacy', cliSessionId: 'legacy-id', providerId: 'claude', name: 'Legacy (history)' },
+    ];
+    try {
+      const map = _buildSessionMapForTesting();
+      const entries = [...map.values()].filter((e) => e.activeSessionId === 'tab-legacy' || e.archivedId === 'arch-legacy');
+      // One entry, and it is the open tab: opening it switches, never re-resumes.
+      expect(entries).toHaveLength(1);
+      expect(entries[0].activeSessionId).toBe('tab-legacy');
+      expect(map.get(sessionIdentityKey(undefined, undefined, 'legacy-id'))?.activeSessionId).toBe('tab-legacy');
+    } finally {
+      project.sessions.pop();
+      history['project'] = [];
+    }
+  });
+
   it('maps archived sessions by composite identity without shadowing active tabs', () => {
     history['project'] = [
       { id: 'arch-one', cliSessionId: 'same-id', providerId: 'claude', profileId: 'one', name: 'Arch One' },

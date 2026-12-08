@@ -336,25 +336,40 @@ function writeJsonAtomically(targetPath: string, payload: string): void {
   // filesystem (the atomicity guarantee).
   const tmpFile = targetPath + '.tmp';
   const buf = Buffer.from(payload, 'utf-8');
-  const fd = fs.openSync(tmpFile, 'w');
+  // OPEN-54: the rename replaces the target's inode, so the tmp's mode is the
+  // file's mode afterwards. Opened with the default 0o666 & umask, a private
+  // 0600 `.claude.json` (MCP env values, tokens) came back group/world
+  // readable on POSIX. Keep the target's permission bits; a new file starts
+  // private. (Windows ignores all but the read-only bit.)
+  let mode = 0o600;
+  try { mode = fs.statSync(targetPath).mode & 0o777; } catch { /* new file */ }
+  const fd = fs.openSync(tmpFile, 'w', mode);
   try {
-    // fs.writeSync reports how many bytes it wrote and a single call is
-    // allowed to stop short; keep writing from the offset it stopped at.
-    // A descriptor that stops making progress aborts the write, so a
-    // partial payload never reaches the rename.
-    let offset = 0;
-    while (offset < buf.length) {
-      const written = fs.writeSync(fd, buf, offset);
-      if (written <= 0) {
-        throw new Error(`settings write stalled at ${offset}/${buf.length} bytes`);
+    try {
+      // openSync's mode is masked by the umask; set the exact bits.
+      fs.fchmodSync(fd, mode);
+      // fs.writeSync reports how many bytes it wrote and a single call is
+      // allowed to stop short; keep writing from the offset it stopped at.
+      // A descriptor that stops making progress aborts the write, so a
+      // partial payload never reaches the rename.
+      let offset = 0;
+      while (offset < buf.length) {
+        const written = fs.writeSync(fd, buf, offset);
+        if (written <= 0) {
+          throw new Error(`settings write stalled at ${offset}/${buf.length} bytes`);
+        }
+        offset += written;
       }
-      offset += written;
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
     }
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    fs.renameSync(tmpFile, targetPath);
+  } catch (err) {
+    // A failed write must not leave a half-written `<target>.tmp` behind.
+    try { fs.unlinkSync(tmpFile); } catch { /* never created or already renamed */ }
+    throw err;
   }
-  fs.renameSync(tmpFile, targetPath);
 }
 
 function writeSettings(settings: Record<string, unknown>, configDir: string = defaultClaudeDir()): void {
@@ -747,6 +762,9 @@ function readManagedMcpServers(): McpServer[] {
 
   const servers: McpServer[] = [];
   for (const [name, config] of Object.entries(json.mcpServers as Record<string, unknown>)) {
+    // OPEN-54: a `null`/non-object entry in the admin-managed file threw at
+    // `cfg.url` and emptied the whole listing; skip just that entry.
+    if (!config || typeof config !== 'object') continue;
     const cfg = config as Record<string, unknown>;
     const url = (cfg.url as string) || (cfg.command as string) || '';
     servers.push({ name, url, status: 'configured', scope: 'user', filePath: managedPath });

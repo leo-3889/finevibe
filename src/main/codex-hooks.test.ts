@@ -75,6 +75,12 @@ describe('install over a corrupt hooks.json (P2-60)', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('not valid JSON'));
   });
 
+  it('a corrupt hooks.json leaves config.toml alone: no flag without hooks (OPEN-54)', () => {
+    mockFiles({ [CONFIG_TOML]: 'model = "o3"\n', [HOOKS_JSON]: '{"hooks": {"Stop": [' });
+    installCodexHooks();
+    expect(mockWriteFileSync.mock.calls.some((c) => n(String(c[0])) === n(CONFIG_TOML))).toBe(false);
+  });
+
   it('non-object hooks.json is corrupt too (the collapse ran through the spread)', () => {
     mockFiles({ [CONFIG_TOML]: TOML, [HOOKS_JSON]: '[1,2]' });
     installCodexHooks();
@@ -459,9 +465,29 @@ describe('cleanupCodexHooks', () => {
     return call ? String(call[1]) : undefined;
   }
 
+  // OPEN-54: the line FineVibe writes carries the marker; only that one is stripped.
+  const OURS = `codex_hooks = true ${CODEX_HOOK_MARKER}`;
+
+  it('writes the flag with the ownership marker', () => {
+    mockFiles({ [CONFIG_TOML]: 'model = "o3"\n' });
+    installCodexHooks();
+    expect(tomlWrite()).toContain(`[features]\n${OURS}`);
+  });
+
+  it('keeps a codex_hooks flag the user set themselves (OPEN-54)', () => {
+    mockFiles({
+      [CONFIG_TOML]: '[features]\ncodex_hooks = true\n',
+      [HOOKS_JSON]: finevibeHooks,
+    });
+    installCodexHooks();
+    cleanupCodexHooks();
+    // install saw the user's flag and left it; cleanup finds no marked line.
+    expect(tomlWrite()).toBeUndefined();
+  });
+
   it('strips codex_hooks from config.toml, keeping other keys, comments and sections', () => {
     mockFiles({
-      [CONFIG_TOML]: 'model = "o3"\n[features]\ncodex_hooks = true\n# keep me\nshell = "pwsh"\n[profiles]\nx = 1\n',
+      [CONFIG_TOML]: `model = "o3"\n[features]\n${OURS}\n# keep me\nshell = "pwsh"\n[profiles]\nx = 1\n`,
       [HOOKS_JSON]: finevibeHooks,
     });
     cleanupCodexHooks();
@@ -477,7 +503,7 @@ describe('cleanupCodexHooks', () => {
 
   it('drops the [features] header when codex_hooks was its only entry', () => {
     mockFiles({
-      [CONFIG_TOML]: '[features]\ncodex_hooks = true\n[other]\nx = 1\n',
+      [CONFIG_TOML]: `[features]\n${OURS}\n[other]\nx = 1\n`,
       [HOOKS_JSON]: finevibeHooks,
     });
     cleanupCodexHooks();
@@ -486,7 +512,7 @@ describe('cleanupCodexHooks', () => {
 
   it('strips the flag from a CRLF config keeping the line endings', () => {
     mockFiles({
-      [CONFIG_TOML]: '[features]\r\ncodex_hooks = true\r\nshell = "pwsh"\r\n',
+      [CONFIG_TOML]: `[features]\r\n${OURS}\r\nshell = "pwsh"\r\n`,
       [HOOKS_JSON]: finevibeHooks,
     });
     cleanupCodexHooks();
@@ -494,7 +520,7 @@ describe('cleanupCodexHooks', () => {
   });
 
   it('strips the flag even when hooks.json is already gone', () => {
-    mockFiles({ [CONFIG_TOML]: '[features]\ncodex_hooks = true\n' });
+    mockFiles({ [CONFIG_TOML]: `[features]\n${OURS}\n` });
     cleanupCodexHooks();
     expect(tomlWrite()).toBe('');
     expect(mockWriteFileSync.mock.calls.filter(c => String(c[0]) === HOOKS_JSON)).toHaveLength(0);

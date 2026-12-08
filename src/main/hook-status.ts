@@ -583,6 +583,33 @@ function closeWatcher(): void {
   void w.close().catch(() => { /* already closed */ });
 }
 
+/** Re-arm delay after the push watcher dies (and after a failed re-arm). */
+export const WATCHER_REARM_MS = 5000;
+
+/**
+ * Restart the dead push watcher WATCHER_REARM_MS from now. Tracked (a922ffa0):
+ * an untracked re-arm survived cleanupAll and rebuilt the watcher — and
+ * STATUS_DIR — after quit. OPEN-53: the restart runs in a bare timer and main
+ * has no last-resort handler, so a throw there (STATUS_DIR's parent gone,
+ * EACCES on mkdir, EMFILE on the new watch) was an uncaught exception that
+ * took down every live PTY. It now logs and tries again; the 2 s sweep keeps
+ * status flowing meanwhile.
+ */
+function scheduleRearm(win: BrowserWindow): void {
+  if (rearmTimer) clearTimeout(rearmTimer);
+  rearmTimer = setTimeout(() => {
+    rearmTimer = null;
+    if (watcher || win.isDestroyed()) return;
+    try {
+      restartWatcher(win);
+    } catch (err) {
+      console.warn(`hook-status: status watcher restart failed, retrying in ${WATCHER_REARM_MS} ms:`, err);
+      scheduleRearm(win);
+    }
+  }, WATCHER_REARM_MS);
+  rearmTimer.unref?.();
+}
+
 function restartWatcher(win: BrowserWindow): void {
   closeWatcher();
   clearPushLane();
@@ -611,14 +638,7 @@ function restartWatcher(win: BrowserWindow): void {
     // next time. PA-09: with no push lane to lean on, the sweep goes back to
     // its fast 2 s cadence until the restart below lands.
     applyPollCadence(win);
-    // Tracked (a922ffa0): an untracked re-arm survived cleanupAll and rebuilt
-    // the watcher — and STATUS_DIR — after quit.
-    if (rearmTimer) clearTimeout(rearmTimer);
-    rearmTimer = setTimeout(() => {
-      rearmTimer = null;
-      if (!watcher && !win.isDestroyed()) restartWatcher(win);
-    }, 5000);
-    rearmTimer.unref?.();
+    scheduleRearm(win);
   });
   watcher = w;
   w.add(STATUS_DIR);

@@ -18,7 +18,7 @@ vi.mock('./share-crypto.js', () => ({
   computeChallengeResponse: vi.fn(async () => 'response-hex'),
 }));
 
-import { joinShare, _resetForTesting } from './peer-guest.js';
+import { joinShare, _resetForTesting, parseHostMessage, MAX_REMOTE_COLS, MAX_REMOTE_ROWS, MAX_REMOTE_SESSION_NAME } from './peer-guest.js';
 
 it('rejects short sharing keys', () => {
   expect(() => joinShare('offer-code', '1234')).toThrow(/share key/i);
@@ -379,5 +379,47 @@ describe('joinShare', () => {
       const fresh = joinShare('offer-code', '0123456789abcdef0123456789abcdef');
       expect(fresh.guestId).toBe('guest-1');
     });
+  });
+});
+
+describe('parseHostMessage - host frames are untrusted (OPEN-57)', () => {
+  const init = { type: 'init', scrollback: '', mode: 'readonly', cols: 80, rows: 24, sessionName: 'S' };
+
+  it('passes well-formed frames through', () => {
+    expect(parseHostMessage(init)).toEqual(init);
+    expect(parseHostMessage({ type: 'resize', cols: 120, rows: 40 })).toEqual({ type: 'resize', cols: 120, rows: 40 });
+    expect(parseHostMessage({ type: 'data', payload: 'x' })).toEqual({ type: 'data', payload: 'x' });
+    expect(parseHostMessage({ type: 'auth-challenge', challenge: 'a1B2' })).toEqual({ type: 'auth-challenge', challenge: 'a1B2' });
+    expect(parseHostMessage({ type: 'auth-result', ok: true })).toEqual({ type: 'auth-result', ok: true, reason: undefined });
+    expect(parseHostMessage({ type: 'end' })).toEqual({ type: 'end' });
+  });
+
+  it.each([
+    ['cols as string', { ...init, cols: '80' }],
+    ['zero rows', { ...init, rows: 0 }],
+    ['huge cols', { ...init, cols: MAX_REMOTE_COLS + 1 }],
+    ['fractional rows', { ...init, rows: 2.5 }],
+    ['unknown mode', { ...init, mode: 'admin' }],
+    ['non-string scrollback', { ...init, scrollback: 42 }],
+  ])('drops an init with %s', (_label, frame) => {
+    expect(parseHostMessage(frame)).toBeNull();
+  });
+
+  it('drops bad resize, data, challenge and result frames', () => {
+    expect(parseHostMessage({ type: 'resize', cols: 80, rows: MAX_REMOTE_ROWS + 1 })).toBeNull();
+    expect(parseHostMessage({ type: 'resize', cols: NaN, rows: 24 })).toBeNull();
+    expect(parseHostMessage({ type: 'data', payload: { evil: true } })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-challenge' })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-challenge', challenge: 'abc' })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-challenge', challenge: 'zz' })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-result', ok: 'yes' })).toBeNull();
+    expect(parseHostMessage({ type: 'nope' })).toBeNull();
+    expect(parseHostMessage(null)).toBeNull();
+    expect(parseHostMessage([1, 2])).toBeNull();
+  });
+
+  it('caps the host-chosen session name', () => {
+    const out = parseHostMessage({ ...init, sessionName: 'n'.repeat(MAX_REMOTE_SESSION_NAME + 50) });
+    expect(out && out.type === 'init' && out.sessionName.length).toBe(MAX_REMOTE_SESSION_NAME);
   });
 });

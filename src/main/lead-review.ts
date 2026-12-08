@@ -344,6 +344,10 @@ async function runLeadReview(target: LeadReviewTarget, ref: LeadReviewSessionRef
             return;
           }
           sendToMainWindow('lead:review', note, project.id);
+        } catch (cbErr) {
+          // OPEN-53: this callback runs outside any caller's try and main has
+          // no last-resort handler, so a throw here would crash the process.
+          console.warn(`[lead-review] verdict handling failed for session ${target.session.id}:`, cbErr);
         } finally {
           resolve();
         }

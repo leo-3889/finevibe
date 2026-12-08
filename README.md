@@ -40,20 +40,14 @@ This README covers what the fork adds on top of the upstream product; the base p
 - **One default profile per coding tool** (Claude, Pi, OMP), resolved once per session and pinned — pick a profile per session, per project, or as a per-tool default.
 - **`Tool · Profile` sidebar badge** — reads that same resolution, so the UI can't promise a profile the next session won't get.
 
-### Multi-host SSH — work on machines that aren't this one
+### Multi-host SSH — not in this build
 
-- **Enroll a host in Settings → Hosts** — name, user, port, and either an SSH key (leave the key path empty and FineVibe generates its own key pair for that host) or a password, kept in the system keychain and never read back by the UI. **Test** probes the connection; on first contact the host key's fingerprint is shown and nothing is trusted until you approve it. A fingerprint that changes later is a hard refusal, never a silent re-trust.
-- **Enroll to switch on the remote tooling** — Enroll deploys the managed key, probes which coding tools are installed on that machine, and installs FineVibe's status hooks. Each host shows its state (`Draft`, `Auth OK`, `Enrolled`, `Partial`, `Failed`) with the per-binary report behind a `Partial`.
-- **Add projects that live on the host** — with a host selected in the sidebar, the Add-project modal's verbs run on that machine: a folder browser over the remote filesystem, `Create` for a missing folder, and a git-URL checkout that clones on the host.
-- **Run sessions there** — open a shell tab on the host, or launch a coding tool with that host selected; the tab gets live status, titles and transcripts read off the host. The file tree, preview, quick-open, search, and the git panel (including staging and discarding) all address the remote project — never a local scan of the same name.
-- **Per-host tools, profiles and settings** — Setup and Profiles show one machine at a time (the tools installed *on that host*, its profiles, its defaults), and **Sync settings** pushes your Pi / Pi-Bolt / Oh my Pi configuration to the host, warning first when the remote files have drifted.
-
-The host registry, key pinning, and secret handling are specified in [docs/hosts.md](docs/hosts.md).
+The multi-host SSH feature (enrolling remote hosts, running projects and sessions on them) was extracted from this tree and is preserved on the branch `extract/hosts-standalone`. Nothing in this build connects to a remote machine; a `state.json` written by an older build with hosts still loads (the host keys are dropped on load).
 
 ### Windows first-class, Linux packaged
 
 - **Built and checked on Windows 11** — ConPTY key encoding (arrows/Escape work in vim/less), safe `cmd.exe` argument quoting, Windows Python detection for hooks, icon/version-stamped builds.
-- **Full artifact matrix on fork Releases** — Windows Setup + portable + zip, macOS dmg/zip (signed, notarized), Linux `.deb` + AppImage. Builds ship as `FineVibe` installers with their own icon.
+- **Artifact matrix on fork Releases** — Windows Setup + portable + zip, Linux `.deb` + AppImage. Builds ship as `FineVibe` installers with their own icon. Windows builds are not Authenticode-signed (expect a SmartScreen prompt). macOS dmg/zip are built only when a release turns on the `apple` input, which is off by default ([release procedure](docs/release.md)).
 
 ### Auto-update from the fork, never upstream
 
@@ -104,7 +98,7 @@ The complete per-feature reference — behavior, owning module, numeric limits �
 
 ## Documentation
 
-All ten docs (providers, hosts, session lifecycle, security boundaries, performance, UI
+All nine docs (providers, session lifecycle, security boundaries, performance, UI
 conventions, packaging, release procedure, git history, feature reference) are indexed in
 [`docs/README.md`](docs/README.md).
 
@@ -155,8 +149,8 @@ asset is published).
 
 From the fork's [Releases](https://github.com/leo-3889/finevibe/releases):
 
-- **Windows (x64)** — `FineVibe-Setup-<version>.exe` (NSIS) or `FineVibe-<version>.exe` (portable); `FineVibe-<version>-win-x64.zip` (no arm64 asset is published)
-- **macOS** — signed, notarized `.dmg` / `FineVibe-<version>-mac.zip`
+- **Windows (x64)** — `FineVibe-Setup-<version>.<build>.exe` (NSIS) or `FineVibe-<version>.<build>.exe` (portable), where `<build>` is the release's build number; `FineVibe-<version>-win-x64.zip` (no arm64 asset is published). Unsigned: SmartScreen asks before the first run.
+- **macOS** — `.dmg` / `FineVibe-<version>-mac.zip`, only on releases cut with the `apple` input on (off by default)
 - **Linux (x64)** — `FineVibe-<version>-linux-amd64.deb` or `FineVibe-<version>-linux-x86_64.AppImage`
 
 ```bash
@@ -181,11 +175,17 @@ workflow from Actions and download the `finevibe-deb-x64` artifact.
 
 ## Sync
 
+`origin` is the upstream product (`elirantutia/vibeyard`) and stays fetch-only; the fork is a
+second remote named `fork`, and every push goes there. The full rule, and the rebase recipe that
+keeps the fork rebuildable on upstream, is in [docs/git-history.md](docs/git-history.md).
+
 ```bash
-git remote rename origin upstream    # if you clone this fork
-git remote add origin https://github.com/leo-3889/finevibe.git
-git fetch upstream && git checkout main
-git merge --ff-only upstream/main   # rebase if the fork has local commits
+# Clone the fork, then rename its remote to `fork` and add upstream as `origin`
+git clone https://github.com/leo-3889/finevibe.git && cd finevibe
+git remote rename origin fork
+git remote add origin https://github.com/elirantutia/vibeyard.git
+git remote set-url --push origin no-push   # origin is fetch-only
+git fetch origin
 ```
 
 Once [#167](https://github.com/elirantutia/vibeyard/pull/167) merges, `main` sits ahead of upstream by

@@ -289,6 +289,7 @@ describe('gitDiscardFile', () => {
     workingTree();
     listing('new.ts\n'); // ls-files --others: the target is untracked
     listing('');         // ls-files: no tracked content at the target
+    listing('');         // ls-files --ignored: no ignored content at the target
     mockRm.mockResolvedValueOnce(undefined);
     await gitDiscardFile('/repo', 'new.ts', 'untracked');
     expect(mockRm).toHaveBeenCalledWith(path.join('/repo', 'new.ts'), { recursive: true, force: true });
@@ -309,6 +310,7 @@ describe('gitDiscardFile', () => {
   it('removes an untracked folder only after git lists its files as untracked', async () => {
     workingTree();
     listing('e2e/a.spec.ts\ne2e/b.spec.ts\n');
+    listing('');
     listing('');
     mockRm.mockResolvedValueOnce(undefined);
     await gitDiscardFile('/repo', 'e2e/', 'untracked');
@@ -350,6 +352,21 @@ describe('gitDiscardFile', () => {
     listing('src/index.ts\n'); // tracked content under src/
     await expect(gitDiscardFile('/repo', 'src', 'untracked')).rejects.toThrow();
     expect(mockRm).not.toHaveBeenCalled();
+  });
+
+  it('refuses a folder that holds git-ignored files (OPEN-52)', async () => {
+    workingTree();
+    listing('build/notes.md\n'); // untracked, not ignored
+    listing('');                 // nothing tracked
+    listing('build/.env\n');     // ignored content the rm would also take
+    await expect(gitDiscardFile('/repo', 'build', 'untracked')).rejects.toThrow(/git-ignored/);
+    expect(mockRm).not.toHaveBeenCalled();
+    expect(mockExecFile).toHaveBeenCalledWith(
+      'git',
+      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', 'build'],
+      expect.anything(),
+      expect.any(Function),
+    );
   });
 
   it('runs git checkout for working-tree changes', async () => {
@@ -665,6 +682,7 @@ describe('gitDiscardFile read-only retry (Windows polish)', () => {
     workingTree();
     listing('new.ts\n');
     listing('');
+    listing(''); // ls-files --ignored: nothing ignored at the target
     const target = path.join('/repo', 'new.ts');
     mockRm
       .mockRejectedValueOnce(Object.assign(new Error('EPERM'), { code: 'EPERM' }))
@@ -680,6 +698,7 @@ describe('gitDiscardFile read-only retry (Windows polish)', () => {
     workingTree();
     listing('new.ts\n');
     listing('');
+    listing(''); // ls-files --ignored: nothing ignored at the target
     mockRm
       .mockRejectedValueOnce(Object.assign(new Error('EBUSY'), { code: 'EBUSY' }))
       .mockResolvedValueOnce(undefined);
@@ -693,6 +712,7 @@ describe('gitDiscardFile read-only retry (Windows polish)', () => {
     workingTree();
     listing('new.ts\n');
     listing('');
+    listing(''); // ls-files --ignored: nothing ignored at the target
     mockRm.mockRejectedValueOnce(Object.assign(new Error('ELOOP'), { code: 'ELOOP' }));
     await expect(gitDiscardFile('/repo', 'new.ts', 'untracked')).rejects.toThrow('ELOOP');
     expect(mockChmod).not.toHaveBeenCalled();

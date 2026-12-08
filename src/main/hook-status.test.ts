@@ -42,6 +42,7 @@ import {
   buildStatusLinePython,
   PUSH_DEBOUNCE_MS,
   SAFETY_NET_POLL_MS,
+  WATCHER_REARM_MS,
   installStatusLineScript,
   startWatching,
   resyncAllSessions,
@@ -832,6 +833,30 @@ sys.stdout.write(json.dumps({'with':with_rl.get('rate_limits'),'without':'rate_l
       vi.mocked(fs.promises.stat).mockResolvedValue({ mtimeMs: 2000 } as any);
       await vi.advanceTimersByTimeAsync(2_000);
       expect(mockSend).toHaveBeenCalledWith('session:costData', 's1', costData);
+    });
+
+    it('survives a watcher re-arm that throws, logs it and re-arms again (OPEN-53)', async () => {
+      const win = createMockWin();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        startWatching(win);
+        expect(chokidarState.addCalls).toHaveLength(1);
+        // The status dir's parent vanished: the first restart's mkdir throws.
+        vi.mocked(fs.mkdirSync).mockImplementationOnce(() => {
+          throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        });
+        killWatcher();
+        // Pre-fix this throw escaped the bare re-arm timer as an uncaught
+        // exception in main; vitest would fail the run on it.
+        await vi.advanceTimersByTimeAsync(WATCHER_REARM_MS);
+        expect(chokidarState.addCalls).toHaveLength(1);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('status watcher restart failed'), expect.any(Error));
+        // The next attempt succeeds and the push watch is back.
+        await vi.advanceTimersByTimeAsync(WATCHER_REARM_MS);
+        expect(chokidarState.addCalls).toHaveLength(2);
+      } finally {
+        warn.mockRestore();
+      }
     });
 
     it('forgets tracked mtimes for files that disappeared (PA-23)', async () => {

@@ -38,6 +38,58 @@ interface GuestPeer {
   iceGraceTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/** Terminal geometry a host may ask for; anything outside is dropped. */
+export const MAX_REMOTE_COLS = 1000;
+export const MAX_REMOTE_ROWS = 500;
+/** Display cap on the host-chosen session name. */
+export const MAX_REMOTE_SESSION_NAME = 200;
+
+const isDim = (v: unknown, max: number): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= max;
+
+/**
+ * OPEN-57: the host is a remote peer, so every frame it sends is untrusted
+ * input (the host already validates its own inbound leg, peer-host.ts). Shape-
+ * check one parsed message and return it typed, or null to drop it: a bad
+ * `cols`/`rows` reached `terminal.resize`, a non-string `challenge` threw in
+ * `hexToBytes` outside any try, and a non-string payload reached xterm.
+ */
+export function parseHostMessage(raw: unknown): ShareMessage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  switch (m.type) {
+    case 'auth-challenge':
+      return typeof m.challenge === 'string' && /^(?:[0-9a-fA-F]{2}){1,128}$/.test(m.challenge)
+        ? { type: 'auth-challenge', challenge: m.challenge }
+        : null;
+    case 'auth-result':
+      if (typeof m.ok !== 'boolean') return null;
+      return { type: 'auth-result', ok: m.ok, reason: typeof m.reason === 'string' ? m.reason.slice(0, 200) : undefined };
+    case 'init':
+      if (typeof m.scrollback !== 'string' || (m.mode !== 'readonly' && m.mode !== 'readwrite')) return null;
+      if (!isDim(m.cols, MAX_REMOTE_COLS) || !isDim(m.rows, MAX_REMOTE_ROWS)) return null;
+      return {
+        type: 'init',
+        scrollback: m.scrollback,
+        mode: m.mode,
+        cols: m.cols,
+        rows: m.rows,
+        sessionName: typeof m.sessionName === 'string' ? m.sessionName.slice(0, MAX_REMOTE_SESSION_NAME) : '',
+      };
+    case 'data':
+      return typeof m.payload === 'string' ? { type: 'data', payload: m.payload } : null;
+    case 'resize':
+      return isDim(m.cols, MAX_REMOTE_COLS) && isDim(m.rows, MAX_REMOTE_ROWS)
+        ? { type: 'resize', cols: m.cols, rows: m.rows }
+        : null;
+    case 'end':
+    case 'ping':
+      return { type: m.type };
+    default:
+      return null;
+  }
+}
+
 const guestPeers = new Map<string, GuestPeer>();
 let guestIdCounter = 0;
 
@@ -100,19 +152,25 @@ export function joinShare(offer: string, passphrase: string): { guestId: string;
     };
 
     dc.onmessage = (msgEvent: MessageEvent) => {
-      let msg: ShareMessage;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(msgEvent.data);
+        parsed = typeof msgEvent.data === 'string' ? JSON.parse(msgEvent.data) : null;
       } catch {
         return;
       }
+      const msg = parseHostMessage(parsed);
+      if (!msg) return;
 
       // Auth handshake messages
       if (msg.type === 'auth-challenge') {
         const challengeBytes = hexToBytes(msg.challenge);
-        computeChallengeResponse(challengeBytes, passphrase).then((response) => {
-          sendMessage(dc, { type: 'auth-response', response });
-        });
+        computeChallengeResponse(challengeBytes, passphrase)
+          .then((response) => {
+            sendMessage(dc, { type: 'auth-response', response });
+          })
+          // A failed digest or a closed channel ends the join instead of an
+          // unhandled rejection; the auth timeout would only fire 10 s later.
+          .catch(() => handleDisconnect());
         return;
       }
 

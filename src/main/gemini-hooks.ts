@@ -30,7 +30,14 @@ export function installGeminiHooks(): void {
   // installed, which is the honest state.
   let settings: Record<string, unknown>;
   try {
-    settings = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8')) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8'));
+    // OPEN-54: `null`, `[]`, `"x"` parse fine but are not a settings object;
+    // `settings.hooks` on `null` threw a TypeError out of the install. Treat a
+    // non-object as corrupt, the guard codex-hooks.ts already carries.
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('not a JSON object');
+    }
+    settings = parsed as Record<string, unknown>;
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       settings = {};
@@ -145,10 +152,13 @@ export function validateGeminiHooks(): SettingsValidationResult {
 
 export function cleanupGeminiHooks(): void {
   const settings = readJsonSafe(SETTINGS_PATH);
-  if (!settings) return;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
 
   const existingHooks: HooksConfig = (settings.hooks ?? {}) as HooksConfig;
   const cleaned = cleanHooks(existingHooks, GEMINI_HOOK_MARKER);
+  // OPEN-54: nothing of FineVibe's to strip -> leave the user's file exactly
+  // as they wrote it (a rewrite re-indents it and reorders nothing useful).
+  if (JSON.stringify(cleaned) === JSON.stringify(existingHooks)) return;
 
   if (Object.keys(cleaned).length === 0) {
     delete (settings as Record<string, unknown>).hooks;

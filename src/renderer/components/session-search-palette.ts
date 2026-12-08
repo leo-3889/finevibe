@@ -58,7 +58,11 @@ let latestSearchToken = 0;
  * across providers, so the bare id is not a unique key.
  */
 export function sessionIdentityKey(providerId: string | undefined, profileId: string | undefined, cliSessionId: string): string {
-  return [providerId ?? '', profileId ?? '', cliSessionId].join('\u0000');
+  // OPEN-55: a session with no providerId is a Claude session (the renderer's
+  // `providerId || 'claude'` default). Keying it as '' made an open legacy
+  // tab miss its own history row ('claude'), so the palette listed the
+  // conversation twice and opening the copy resumed a duplicate tab.
+  return [providerId || 'claude', profileId ?? '', cliSessionId].join('\u0000');
 }
 function buildSessionMap(): Map<string, SessionMapEntry> {
   const map = new Map<string, SessionMapEntry>();

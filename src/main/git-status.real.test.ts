@@ -170,6 +170,15 @@ describe('gitDiscardFile (real repository)', { timeout: REAL_REPO_TIMEOUT }, () 
     expect(fs.existsSync(path.join(repoDir, '.git'))).toBe(true);
   });
 
+  it('refuses an untracked directory that holds an ignored file (OPEN-52)', async () => {
+    await fs.promises.mkdir(path.join(repoDir, 'e2e'));
+    await fs.promises.writeFile(path.join(repoDir, 'e2e', 'a.spec.ts'), 'x');
+    await fs.promises.writeFile(path.join(repoDir, 'e2e', 'ignored.txt'), 'secret\n');
+    await expect(gitDiscardFile(repoDir, 'e2e', 'untracked')).rejects.toThrow(/git-ignored/);
+    expect(fs.existsSync(path.join(repoDir, 'e2e', 'ignored.txt'))).toBe(true);
+    expect(fs.existsSync(path.join(repoDir, 'e2e', 'a.spec.ts'))).toBe(true);
+  });
+
   it('refuses an ignored file git reports nowhere', async () => {
     await expect(gitDiscardFile(repoDir, 'ignored.txt', 'untracked')).rejects.toThrow();
     expect(fs.existsSync(path.join(repoDir, 'ignored.txt'))).toBe(true);

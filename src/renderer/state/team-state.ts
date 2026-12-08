@@ -270,7 +270,16 @@ export async function reconcileAgent(
     const newContent = buildAgentMarkdown(after.agentSlug, after);
     if (oldContent === newContent) return;
   }
-  await syncAgentInstall(api, team, after, persistSlug);
+  // OPEN-56: the rewrite must target the member's pinned profile tree like
+  // the install branch above; without configDir a profiled member's edited
+  // agent landed in the default ~/.claude/agents its CLI never reads.
+  await syncAgentInstall(api, team, after, persistSlug, configDir);
+  // A renamed slug leaves the old file behind; main's removal scans every
+  // profile tree and only unlinks FineVibe-marked files (P2-117).
+  if (before.agentSlug && after.agentSlug && before.agentSlug !== after.agentSlug) {
+    try { await api.removeAgent(before.agentSlug); }
+    catch (err) { rlog('warn', 'removeAgent failed:', err); }
+  }
 }
 
 export function fireAndForgetRemoveAgent(api: AgentApi, slug: string): void {

@@ -14,6 +14,11 @@ vi.mock('fs', () => ({
   fsyncSync: vi.fn(),
   closeSync: vi.fn(),
   renameSync: vi.fn(),
+  // OPEN-54: the tmp inherits the target's permission bits (stat -> fchmod)
+  // and is unlinked when the write fails. Default: the target is new.
+  statSync: vi.fn(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); }),
+  fchmodSync: vi.fn(),
+  unlinkSync: vi.fn(),
   // The MCP write allowlist compares canonical paths.
   realpathSync: vi.fn((p: string) => p),
 }));
@@ -367,6 +372,23 @@ describe('getClaudeConfig', () => {
     );
   });
 
+  it('skips a null managed MCP entry instead of dropping the whole list (OPEN-54)', async () => {
+    mockReadFileSync.mockImplementation((filePath) => {
+      if (String(filePath).includes('managed-mcp.json')) {
+        return JSON.stringify({
+          mcpServers: { broken: null, managedServer: { url: 'http://managed:3000' } },
+        });
+      }
+      throw enoent();
+    });
+
+    const config = await getClaudeConfig('/project');
+    expect(config.mcpServers).toContainEqual(
+      expect.objectContaining({ name: 'managedServer', url: 'http://managed:3000', scope: 'user' })
+    );
+    expect(config.mcpServers.some((s) => s.name === 'broken')).toBe(false);
+  });
+
   it('reads plugin agents when enabled', async () => {
     mockReadFileSync.mockImplementation((filePath) => {
       const p = n(String(filePath));
@@ -570,7 +592,7 @@ describe('writeSettings atomic write', () => {
 
     const tmpPath = path.join('/mock/home', '.claude', 'settings.json.tmp');
     const targetPath = path.join('/mock/home', '.claude', 'settings.json');
-    expect(mockOpenSync).toHaveBeenCalledWith(tmpPath, 'w');
+    expect(mockOpenSync).toHaveBeenCalledWith(tmpPath, 'w', 0o600);
     expect(mockRenameSync).toHaveBeenCalledWith(tmpPath, targetPath);
     // No direct writeFileSync against settings.json — the payload must go
     // through the temp file, never the live path.
@@ -592,6 +614,25 @@ describe('writeSettings atomic write', () => {
     expect(closeOrder).toBeLessThan(renameOrder);
     // The payload that lands on disk is the settings JSON.
     expect(JSON.parse(settingsWrites()[0]).hooks).toBeDefined();
+  });
+
+  it("keeps an existing target's permission bits on the replacement (OPEN-54)", () => {
+    // A private 0600 file must not come back 0644 through the rename.
+    vi.mocked(fs.statSync).mockReturnValueOnce({ mode: 0o100600 } as fs.Stats);
+    installHooksOnly();
+    const tmpPath = path.join('/mock/home', '.claude', 'settings.json.tmp');
+    expect(mockOpenSync).toHaveBeenCalledWith(tmpPath, 'w', 0o600);
+    // openSync's mode is umask-masked; fchmod sets the exact bits.
+    expect(vi.mocked(fs.fchmodSync)).toHaveBeenCalledWith(7, 0o600);
+  });
+
+  it('removes the .tmp and leaves the target alone when the write fails (OPEN-54)', () => {
+    mockWriteSync.mockImplementationOnce(() => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); });
+    const tmpPath = path.join('/mock/home', '.claude', 'settings.json.tmp');
+    expect(() => installHooksOnly()).toThrow('ENOSPC');
+    expect(vi.mocked(fs.unlinkSync)).toHaveBeenCalledWith(tmpPath);
+    expect(mockCloseSync).toHaveBeenCalledWith(7);
+    expect(mockRenameSync).not.toHaveBeenCalled();
   });
 });
 

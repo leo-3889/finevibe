@@ -386,6 +386,34 @@ describe('installAgent configDir threading (P2-116)', () => {
   });
 });
 
+describe('reconcileAgent rewrite branch (OPEN-56)', () => {
+  const member = (over: Partial<TeamMember>): TeamMember => ({
+    id: 'm1', name: 'Rev', role: 'Engineering', systemPrompt: 'old', source: 'custom',
+    installAsAgent: true, agentSlug: 'rev', ...over,
+  } as TeamMember);
+
+  it('rewrites a changed agent into the pinned profile tree, not the default one', async () => {
+    const { reconcileAgent } = await import('./team-state');
+    const api = { installAgent: vi.fn(async () => []), removeAgent: vi.fn(async () => undefined) };
+    const before = member({});
+    const after = member({ systemPrompt: 'new' });
+    await reconcileAgent(api, { members: [after] } as never, before, after, () => {}, '/cfg/pinned');
+    expect(api.installAgent).toHaveBeenCalledTimes(1);
+    expect(api.installAgent.mock.calls[0][2]).toBe('/cfg/pinned');
+    expect(api.removeAgent).not.toHaveBeenCalled();
+  });
+
+  it('removes the old slug when the rewrite changed it', async () => {
+    const { reconcileAgent } = await import('./team-state');
+    const api = { installAgent: vi.fn(async () => []), removeAgent: vi.fn(async () => undefined) };
+    const before = member({ agentSlug: 'rev-old' });
+    const after = member({ agentSlug: 'rev', systemPrompt: 'new' });
+    await reconcileAgent(api, { members: [after] } as never, before, after, () => {}, '/cfg/pinned');
+    expect(api.installAgent.mock.calls[0][0]).toBe('rev');
+    expect(api.removeAgent).toHaveBeenCalledWith('rev-old');
+  });
+});
+
 describe('nextSessionOrdinal (C4T-01)', () => {
   it('takes one past the highest matching suffix', () => {
     expect(nextSessionOrdinal('Dev', [])).toBe(1);

@@ -16,6 +16,14 @@ const CONFIG_TOML_PATH = path.join(CODEX_DIR, 'config.toml');
 
 export const SESSION_ID_VAR = 'FINEVIBE_SESSION_ID';
 
+/**
+ * The flag line FineVibe writes. OPEN-54: the trailing TOML comment is the
+ * ownership mark - cleanup strips only a line carrying it, so a user's own
+ * `codex_hooks = true` survives every FineVibe quit, and a flag FineVibe
+ * wrote before a crash is still recognised as FineVibe's on the next quit.
+ */
+const FLAG_LINE = `codex_hooks = true ${CODEX_HOOK_MARKER}`;
+
 const EXPECTED_HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'];
 
 // ---------------------------------------------------------------------------
@@ -45,7 +53,7 @@ function ensureCodexHooksFeatureFlag(): void {
 
   const content = readFileSafe(CONFIG_TOML_PATH);
   if (!content) {
-    fs.writeFileSync(CONFIG_TOML_PATH, '[features]\ncodex_hooks = true\n');
+    fs.writeFileSync(CONFIG_TOML_PATH, `[features]\n${FLAG_LINE}\n`);
     return;
   }
 
@@ -73,19 +81,21 @@ function ensureCodexHooksFeatureFlag(): void {
   if (codexHooksLineIdx === -1) {
     if (featuresSectionIdx === -1) {
       const trailing = content.endsWith('\n') ? '' : '\n';
-      lines.push(`${trailing}[features]`, 'codex_hooks = true');
+      lines.push(`${trailing}[features]`, FLAG_LINE);
     } else {
-      lines.splice(featuresSectionIdx + 1, 0, 'codex_hooks = true');
+      lines.splice(featuresSectionIdx + 1, 0, FLAG_LINE);
     }
   } else {
-    lines[codexHooksLineIdx] = 'codex_hooks = true';
+    lines[codexHooksLineIdx] = FLAG_LINE;
   }
 
   fs.writeFileSync(CONFIG_TOML_PATH, lines.join('\n'));
 }
 
 // Inverse of ensureCodexHooksFeatureFlag: `installCodexHooks` turns the
-// feature on, so `cleanupCodexHooks` must turn it off — with FineVibe's
+// feature on, so `cleanupCodexHooks` must turn it off - but only the line
+// FineVibe wrote (FLAG_LINE's marker, OPEN-54); a flag the user set is
+// theirs and stays. With FineVibe's
 // hooks stripped, a lingering `codex_hooks = true` makes every remaining
 // user hooks.json entry fire on each Codex run outside the app, and the
 // user has no in-app way to switch the feature back off.
@@ -111,9 +121,10 @@ function removeCodexHooksFeatureFlag(): void {
     }
   }
 
-  const sectionBody = lines
-    .slice(featuresSectionIdx + 1, nextSectionIdx)
-    .filter((line) => !/^codex_hooks\s*=/.test(line.trim()));
+  const body = lines.slice(featuresSectionIdx + 1, nextSectionIdx);
+  const isOurFlag = (line: string) => /^codex_hooks\s*=/.test(line.trim()) && line.includes(CODEX_HOOK_MARKER);
+  if (!body.some(isOurFlag)) return;
+  const sectionBody = body.filter((line) => !isOurFlag(line));
   // Keep the header only while the section still holds real content
   // (keys or comments — comments are the user's, never stripped). When
   // codex_hooks was the section's only entry, drop the empty header too.
@@ -132,7 +143,6 @@ function removeCodexHooksFeatureFlag(): void {
 // ---------------------------------------------------------------------------
 
 export function installCodexHooks(): void {
-  ensureCodexHooksFeatureFlag();
 
   // P2-60/P1-18: `readJsonSafe` answers `null` for a missing, truncated and
   // unparseable hooks.json alike, and the write below persists what it reads
@@ -158,6 +168,9 @@ export function installCodexHooks(): void {
       return;
     }
   }
+  // After the hooks.json gate (OPEN-54): a corrupt file aborts the install,
+  // and the feature flag must not be left on with no FineVibe hooks behind it.
+  ensureCodexHooksFeatureFlag();
   const existingHooks: HooksConfig = (raw.hooks ?? {}) as HooksConfig;
   const cleaned = cleanHooks(existingHooks, CODEX_HOOK_MARKER);
 

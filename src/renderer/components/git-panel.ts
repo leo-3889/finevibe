@@ -97,8 +97,7 @@ function showGitFileContextMenu(x: number, y: number, entry: GitFileEntry, gitPa
     menu.appendChild(createMenuItem('Discard Changes', async () => {
       const msg = discardConfirmMessage(entry);
       if (confirm(msg)) {
-        await window.finevibe.git.discardFile(gitPath, entry.path, entry.area);
-        afterAction();
+        await runGitAction(() => window.finevibe.git.discardFile(gitPath, entry.path, entry.area), 'Failed to discard');
       }
     }));
   }
@@ -365,8 +364,7 @@ async function loadFiles(body: HTMLElement, gitPath: string): Promise<void> {
           actions.appendChild(createActionButton('Discard Changes', '↩', async () => {
             const msg = discardConfirmMessage(entry);
             if (confirm(msg)) {
-              await window.finevibe.git.discardFile(gitPath, entry.path, entry.area);
-              afterAction();
+              await runGitAction(() => window.finevibe.git.discardFile(gitPath, entry.path, entry.area), 'Failed to discard');
             }
           }));
         }

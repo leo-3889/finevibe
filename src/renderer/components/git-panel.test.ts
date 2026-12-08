@@ -328,4 +328,24 @@ describe('git-panel file rows — path rendering (P2-102)', () => {
     expect(badge.className).toBe('git-file-badge modified');
   });
 
+  it('tells the user why a discard was refused (OPEN-52)', async () => {
+    // Main refuses an untracked folder holding git-ignored files; the panel
+    // used to await the rejecting invoke bare, so the user saw nothing.
+    const discardFile = vi.fn().mockRejectedValue(new Error('Refusing to discard "build": it holds git-ignored files'));
+    (window as unknown as { finevibe: unknown }).finevibe = { git: { getFiles, discardFile } };
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    try {
+      const container = await prime([{ path: 'build/', status: 'untracked', area: 'untracked' }]);
+      const btn = container.querySelector<HTMLButtonElement>('.git-action-btn[title="Discard Changes"]')!;
+      btn.click();
+      await vi.waitFor(() => expect(alertSpy).toHaveBeenCalledTimes(1));
+      expect(discardFile).toHaveBeenCalledWith('/repo', 'build/', 'untracked');
+      expect(alertSpy.mock.calls[0][0]).toMatch(/^Failed to discard: .*git-ignored/);
+    } finally {
+      confirmSpy.mockRestore();
+      alertSpy.mockRestore();
+    }
+  });
+
 });
