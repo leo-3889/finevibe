@@ -1,5 +1,17 @@
 # Performance and resource limits
 
+> **Read this when** changing file-preview/search limits, watcher or cache behavior, persistence throttles, bundle budgets, or paste/PTY output paths, or when asking whether a perf change counts as landed.
+>
+> **Key facts**
+> - Every module-level `Map`/`Set` in `src/main` must be capped, teardown-bound, transient, or bounded-by-construction; `src/main/module-map-governance.test.ts` fails any unbound collection without an allowlist entry.
+> - Renderer persist bursts are throttled: mutations within a 200 ms window coalesce to one serialize + IPC (`src/renderer/state/persist-engine.ts`, flushed at `beforeunload`); a lone mutation never waits behind the window.
+> - No `execSync` belongs on the spawn lane: `spawnPty`/`spawnShellPty` must use the async resolvers (`getFullPathAsync`, `resolveBinaryAsync`, etc.) so nothing blocks the main process between launch request and `pty.spawn` (`src/main/pty-manager.ts`).
+> - Bundle budgets gate the build: entry ≤ 350 KiB and total shipped JS ≤ 1400 KiB in `scripts/build-renderer.mjs`; raising either budget requires a commit explaining the growth.
+> - `loadState()` serves `state.json` from a cache; anything rewriting the state file behind `saveState()`/`saveStateSync()` must call `invalidateStateCache()` first (`src/main/store.ts`).
+> - When extraction semantics change, the search-index directory version (`search-index-v3`) must be bumped to invalidate persisted records (`src/main/session-search-index.ts`).
+> - Main coalesces `pty:data` per session (one message per 4 ms window capped at 64 KiB) and must flush the buffer before sending `pty:exit` so the renderer never tears down a pane before its last data (`src/main/ipc-handlers.ts`).
+> - A performance improvement counts as landed only with A/B evidence: interleaved runs, discarded warmup, median + spread with the difference exceeding the spread; a passing unit test or code-reading estimate is UNVERIFIED.
+
 These behaviours apply to the current source working tree. They have build and automated-test coverage; packaged-app performance has not been measured.
 
 ## File previews and search
@@ -60,9 +72,9 @@ Sources: [Pi-compatible watcher](../src/main/pi-compatible-session-watcher.ts), 
 
 ## Codex rollout attribution scan cost
 
-For hookless Codex tabs, `src/main/codex-session-watcher.ts` scans `~/.codex/sessions/YYYY/MM/DD/` for rollouts to attribute to pending tabs: `fs.watch` events are coalesced into at most one scan per 500 ms, and a 2 s poll fallback keeps scanning while any tab is pending. Four bounds keep a scan cheap:
+For hookless Codex tabs, `src/main/codex-session-watcher.ts` scans `~/.codex/sessions/YYYY/MM/DD/` for rollouts to attribute to pending tabs: `fs.watch` events are coalesced into one scan debounced at 500 ms (`SCAN_DEBOUNCE_MS`), a tree walk runs at most once per second (`SCAN_MIN_SPACING_MS`, `src/main/codex-session-watcher.ts:397`), and a 2 s poll fallback keeps scanning while any tab is pending. Four bounds keep a scan cheap:
 
-- Parsed `session_meta` is cached per path (`metaCache`, capped at `MAX_META_CACHE_ENTRIES = 256`, oldest evicted first, `src/main/codex-session-watcher.ts:69-70`) and invalidated by `(mtimeMs, size)`, so a rollout is read once per change, not once per scan. Before the cache, every scan re-read and re-decompressed every rollout in today's directory up to twice a second for the whole life of a pending tab.
+- Parsed `session_meta` is cached per path (`metaCache`, capped at `MAX_META_CACHE_ENTRIES = 256`, oldest evicted first, `src/main/codex-session-watcher.ts:70`) and invalidated by `(mtimeMs, size)`, so a rollout is read once per change, not once per scan. Before the cache, every scan re-read and re-decompressed every rollout in today's directory up to twice a second for the whole life of a pending tab.
 - A `.jsonl.zst` meta read touches at most a 256 KiB compressed prefix (`META_PREFIX_BYTES`, `:56`) through a head-only read (`readHead`, `:117-125`) — the whole file is never materialized. `session_meta` is the FIRST line of the zstd frame, so the prefix decodes to it, and a rollout mid-append can end mid-frame: a cut frame decodes the blocks it already holds (Node's sync zstd returns the partial output).
 - When the prefix yields no usable meta line, `scheduleFullDecode` (`:162-213`) streams the file through the zstd decoder off the pairing path, stops at the first newline or `META_READ_BYTES` (64 KiB, `:48`) of decompressed output, and publishes the result — nulls included — into `metaCache` for the file's `(mtime, size)`, so a rollout version decodes once, never once per scan. The scheduling scan returns null (the tab stays pending); the 500 ms/2 s cadence picks the cached meta up. `MAX_COMPRESSED_META_FILE_BYTES` (8 MiB compressed, `:60`) gates this fallback (`readSessionMeta` `:230`); the plain `.jsonl` path stays bounded to the 64 KiB head (`readSessionMeta` `:228`).
 - The tree is zero-padded `YYYY/MM/DD` and the walk is newest-first, so year/month/day directories whose names sort below the oldest pending registration (minus the 60 s `MTIME_SKEW_MS` window) are pruned by name — no stat, no readdir. A day directory that survives name pruning and has an older mtime costs one stat. A scan is O(recent days) no matter how much Codex history exists on disk.

@@ -17,13 +17,13 @@ quietly corrected, because a number nobody can re-measure is worse than no numbe
 fresh clone `ls todos/` is empty and there is nothing to audit - say so, and audit git
 history and `docs/` instead.
 
-Measured 2026-12-06 on the owner's tree, which is the only tree that has one:
+Measured 2026-12-09 on the owner's tree, which is the only tree that has one:
 
 ```
 todos/AUDIT_STATUS.md          the only live file
 todos/archives/
-  audit-closed-2026-12-05.md   dated closure copies
-  audit-closed-2026-12-06.md
+  audit-closed-<date>.md       one dated closure copy per audit day
+                               (2026-12-05 through 2026-12-09 so far)
 ```
 
 There is no `todos/features/`, no `archives/README.md` index and no archive subfolders.

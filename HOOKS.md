@@ -1,5 +1,19 @@
 # Hooks & Session State Map
 
+> **Read this when** installing, changing, or debugging Claude Code hook integrations, session status mapping, Stop resolution, or the inspector event timeline.
+>
+> **Key facts**
+> - Treat this file as the payload contract: field names come from the Claude hooks reference, and an invented field name renders a blank timeline row forever; recheck against CLI docs on every hook change.
+> - Hook installation is version-gated (`claude-hook-versions.ts`): events older than the installed binary are dropped, and an undetectable version installs nothing.
+> - `PostToolUse` fires only on success; failed tools fire `PostToolUseFailure`, and calls rejected before execution fire neither.
+> - A `Stop` is not always a completion: `stop_status_writer.py` holds `working` for in-flight `subagent`/`teammate`/`workflow` background tasks, and an empty `background_tasks` array is not proof of idle; the renderer's 10-min `STOP_FALLBACK_MS` backstop is the only guarantee of eventual completion.
+> - Smart transitions in `session-activity.ts`: completed is sticky, stale `working` hooks are ignored while the `interrupted` latch is set, and any non-`working` hook clears it.
+> - Generated hook commands carry the `# finevibe-hook` marker so reinstallation is idempotent and never touches user hooks; every Python hook reads stdin as UTF-8 (`-X utf8`, `sys.stdin.reconfigure` guard).
+> - Delivery timing constants live in `src/main/hook-status.ts`: 150 ms push debounce, 30 s safety-net sweep, 2 s dead-watcher poll, 15 s remote sidecar lane; the status path pins no tighter ceiling.
+> - Never install `WorktreeCreate` or `UserPromptExpansion` — they replace CLI behavior (path replacement / prompt rewriting) rather than observing it.
+> - `INSPECTOR_FIELDS` in `claude-cli.ts` is compile-error-checked against `InspectorEvent` so the copied field list can't drift; strings are truncated at 2000 chars.
+> - StatusLine consent binds to the exact foreign command, not the dir; `recordDirConsent` is the only write site for `statusLineConsentByDir`, and consent is main-owned state the renderer persist load must graft rather than erase.
+
 The Claude payload and installation details below were verified against Claude Code **2.1.238**. Recheck them for newer CLI versions. The cross-provider lifecycle contract lives in [session lifecycle](docs/session-lifecycle.md). The per-event payload schemas below come
 from the [hooks reference](https://code.claude.com/docs/en/hooks); every field name
 FineVibe reads is in that reference. An invented field name costs nothing at write

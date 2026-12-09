@@ -12,6 +12,41 @@ const root = path.resolve(__dirname, '..', '..');
 const docsDir = path.resolve(root, process.argv[2] || 'docs');
 const CODE = /\.(ts|tsx|js|mjs|cjs)$/;
 const lenCache = new Map();
+const textCache = new Map();
+
+function fileLines(p) {
+  if (!textCache.has(p)) {
+    try { textCache.set(p, fs.readFileSync(path.resolve(root, p), 'utf8').split(/\r?\n/)); }
+    catch { textCache.set(p, null); }
+  }
+  return textCache.get(p);
+}
+
+// OPEN-63: a cite that names an UPPER_SNAKE constant must point at a line that
+// holds it. The constant is the nearest backticked one BEFORE the cite on the
+// same doc line (a table row or a sentence), at most 80 chars back, with no
+// file reference or `:N` shorthand in between (that names another target).
+// Cites without one keep the EOF-only check.
+const CONST_RE = /`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)`/g;
+const CITE_RE = /`[\w./-]+\.(?:ts|tsx|js|json|yml|yaml|sh|py)(?::\d+(?:[-,]\d+)*)?`/g;
+function constantBefore(line, citeIndex) {
+  const window = line.slice(Math.max(0, citeIndex - 80), citeIndex);
+  let last = null;
+  for (const m of window.matchAll(CONST_RE)) last = m;
+  if (!last) return null;
+  const between = window.slice(last.index + last[0].length);
+  if (/`[\w./-]+\.(?:ts|tsx|js)\b|`:\d/.test(between)) return null;
+  return last[1];
+}
+
+function citedLines(rangePart) {
+  return rangePart.split(',').flatMap((part) => {
+    const [a, b] = part.split('-').map(Number);
+    const out = [];
+    for (let k = a; k <= (b || a); k++) out.push(k);
+    return out;
+  });
+}
 
 function linesOf(p) {
   if (!lenCache.has(p)) {
@@ -60,7 +95,7 @@ function resolve(cand, docDir) {
   return null;
 }
 
-const missing = [], stale = [], ambiguous = [], dataOnly = new Set();
+const missing = [], stale = [], ambiguous = [], drift = [], dataOnly = new Set();
 let total = 0, code = 0;
 
 function walkDocs(dir) {
@@ -70,7 +105,11 @@ function walkDocs(dir) {
     if (!e.name.endsWith('.md')) continue;
     const docDir = path.dirname(p);
     const text = fs.readFileSync(p, 'utf8');
-    for (const raw of text.match(/`[\w./-]+\.(?:ts|tsx|js|json|yml|yaml|sh|py)(?::\d+(?:[-,]\d+)*)?`/g) || []) {
+    const cites = [];
+    text.split(/\r?\n/).forEach((line, i) => {
+      for (const m of line.matchAll(CITE_RE)) cites.push({ raw: m[0], docLine: i + 1, constant: constantBefore(line, m.index) });
+    });
+    for (const { raw, docLine, constant } of cites) {
       const spec = raw.replace(/`/g, '');
       const [filePart, rangePart] = spec.split(':');
       for (const cand of expandBraces(filePart)) {
@@ -90,7 +129,13 @@ function walkDocs(dir) {
         code++;
         const len = linesOf(r.file);
         const max = Math.max(...rangePart.split(/[-,]/).map(Number));
-        if (max > len) stale.push(`${path.relative(root, p)}: ${spec} — ${r.file} has ${len} lines`);
+        if (max > len) { stale.push(`${path.relative(root, p)}: ${spec} — ${r.file} has ${len} lines`); continue; }
+        const src = constant && fileLines(r.file);
+        if (src && !citedLines(rangePart).some((k) => (src[k - 1] || '').includes(constant))) {
+          const decl = new RegExp(`\\b(?:const|let|var)\\s+${constant}\\b`);
+          const at = src.findIndex((l) => decl.test(l));
+          drift.push(`${path.relative(root, p)}:${docLine}: ${spec} (${constant}) — ${at >= 0 ? `declared at ${r.file}:${at + 1}` : `not declared in ${r.file}`}`);
+        }
       }
     }
   }
@@ -113,10 +158,21 @@ if (fs.existsSync(indexFile)) {
 } else {
   orphans.push(`${path.relative(root, docsDir)}/README.md -- the index itself is missing`);
 }
+// The feature reference is split by topic: every docs/features/*.md file must
+// be routed from FEATURES.md, or an agent following the router never finds it.
+const featuresDir = path.join(docsDir, 'features');
+const featuresRouter = path.join(docsDir, 'FEATURES.md');
+if (fs.existsSync(featuresDir) && fs.existsSync(featuresRouter)) {
+  const router = fs.readFileSync(featuresRouter, 'utf8');
+  for (const name of fs.readdirSync(featuresDir).filter((n) => n.endsWith('.md'))) {
+    if (!router.includes(`features/${name}`)) orphans.push(`${path.relative(root, featuresDir)}/${name} -- not routed from FEATURES.md`);
+  }
+}
 
-console.log(`refs: ${total}  code-range checks: ${code}  unresolvable code pointers: ${uniq(missing).length}  past EOF: ${uniq(stale).length}  ambiguous: ${uniq(ambiguous).length}  orphans: ${orphans.length}  non-code refs: ${dataOnly.size}`);
+console.log(`refs: ${total}  code-range checks: ${code}  unresolvable code pointers: ${uniq(missing).length}  past EOF: ${uniq(stale).length}  ambiguous: ${uniq(ambiguous).length}  constant drift: ${uniq(drift).length}  orphans: ${orphans.length}  non-code refs: ${dataOnly.size}`);
 for (const m of uniq(missing)) console.log(`MISSING    ${m}`);
 for (const s of uniq(stale)) console.log(`STALE      ${s}`);
 for (const a of uniq(ambiguous)) console.log(`AMBIGUOUS  ${a}`);
+for (const d of uniq(drift)) console.log(`DRIFT      ${d}`);
 for (const o of orphans) console.log(`ORPHAN     ${o}`);
-process.exit(uniq(missing).length + uniq(stale).length + orphans.length ? 1 : 0);
+process.exit(uniq(missing).length + uniq(stale).length + uniq(drift).length + orphans.length ? 1 : 0);

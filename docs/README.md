@@ -4,27 +4,57 @@ The contracts this project keeps current. Each file names the code that owns the
 behaviour it describes; when a change invalidates a claim here, that doc is
 updated in the same commit.
 
-| Document | What it pins down |
-|---|---|
-| [FEATURES.md](FEATURES.md) | Every feature with observable behavior, owning module(s), numeric limits and the test files covering it |
-| [provider-contracts.md](provider-contracts.md) | The provider registry, profiles, spawn arguments, transcript and status sources per CLI |
-| [session-lifecycle.md](session-lifecycle.md) | PTY exit, title adoption, Kanban sync, persistence and watchers |
-| [security-boundaries.md](security-boundaries.md) | Renderer/main boundary, path validation, temp dirs, sharing and browser data |
-| [performance.md](performance.md) | Search/preview/cache limits, event retention, boot/bundle instrumentation and the measured budget |
-| [ui-conventions.md](ui-conventions.md) | Renderer components, CSS theme variables, i18n and project layout conventions |
-| [packaging.md](packaging.md) | Artifact matrix, deb build requirements, the release feed and verification |
-| [release.md](release.md) | The release sequence: `workflow_dispatch` inputs, job order, which remote pushes, post-publish verification |
-| [git-history.md](git-history.md) | The standing fork-rebuild constraint: the rebase recipe, the never-force-push branch, which remote pushes |
+**For agents (and anyone short on time):** the docs total about 450 KB, far more
+than one context should hold. Route by task: find your change in the first table,
+read the one or two files it names, and stop. Every contract doc opens with a
+**Read this when** line and its **Key facts**, so the first screen tells you
+whether to keep reading. Sizes are approximate (~4 bytes per token).
+
+## Route by task
+
+| If you are changing … | Read | Then, if needed |
+|---|---|---|
+| A CLI provider, profiles, spawn arguments, env vars | [provider-contracts.md](provider-contracts.md) | [features/providers-status.md](features/providers-status.md) |
+| Session status, hooks, the status rail | [../HOOKS.md](../HOOKS.md) | [features/providers-status.md](features/providers-status.md), [session-lifecycle.md](session-lifecycle.md) |
+| Spawn, exit, resume, history, titles, watchers | [session-lifecycle.md](session-lifecycle.md) | [features/sessions.md](features/sessions.md) |
+| An IPC channel, path handling, temp dirs, sharing, browser data | [security-boundaries.md](security-boundaries.md) | [features/platform-ipc-security.md](features/platform-ipc-security.md) |
+| Caches, caps, polling, scans, anything with a size or time limit | [performance.md](performance.md) | [features/limits.md](features/limits.md) |
+| A renderer component, CSS, i18n strings | [ui-conventions.md](ui-conventions.md) | the matching [feature file](FEATURES.md) |
+| Packaging, installers, artifacts | [packaging.md](packaging.md) | [release.md](release.md) |
+| Cutting a release | [release.md](release.md) | [packaging.md](packaging.md) |
+| Git history, rebasing on upstream, pushing | [git-history.md](git-history.md) | — |
+| A user-facing feature and its tests | [FEATURES.md](FEATURES.md) (router) | one file under [features/](features/) |
+
+## All documents
+
+| Document | What it pins down | Size |
+|---|---|---|
+| [FEATURES.md](FEATURES.md) | Router for the feature reference: which [features/](features/) file holds each section (`§N`), plus the audit-id glossary | 8 KB |
+| [features/](features/) | Ten topic files: every feature with behavior, owning module(s), numeric limits and covering tests | 11–28 KB each |
+| [provider-contracts.md](provider-contracts.md) | The provider registry, profiles, spawn arguments, transcript and status sources per CLI | 32 KB |
+| [session-lifecycle.md](session-lifecycle.md) | PTY exit, resume, title adoption, Kanban sync, persistence and watchers | 30 KB |
+| [security-boundaries.md](security-boundaries.md) | Renderer/main boundary, path validation, temp dirs, sharing and browser data | 34 KB |
+| [performance.md](performance.md) | Search/preview/cache limits, event retention, boot/bundle instrumentation and the measured budget | 54 KB |
+| [ui-conventions.md](ui-conventions.md) | Renderer components, CSS theme variables, i18n and project layout conventions | 16 KB |
+| [packaging.md](packaging.md) | Artifact matrix, deb build requirements, the release feed and verification | 30 KB |
+| [release.md](release.md) | The release sequence: `workflow_dispatch` inputs, job order, which remote pushes, post-publish verification | 7 KB |
+| [git-history.md](git-history.md) | The standing fork-rebuild constraint: the rebase recipe, the never-force-push branch, which remote pushes | 3 KB |
 
 Related files at the repository root:
 
 - [../README.md](../README.md) — what this fork adds, install, known limits
 - [../README.upstream.md](../README.upstream.md) — the upstream product README (snapshot, not verbatim)
 - [../CONTRIBUTING.md](../CONTRIBUTING.md) — setup, the four required checks, commit and PR rules
-- [../HOOKS.md](../HOOKS.md) — Claude hook compatibility: version-specific event payloads and status mapping
+- [../HOOKS.md](../HOOKS.md) — Claude hook compatibility: version-specific event payloads and status mapping (22 KB)
 - [../SECURITY.md](../SECURITY.md) — how to report a vulnerability, scope, known limitations
 - [../CHANGELOG.md](../CHANGELOG.md) — generated by the release workflow; do not hand-edit
 - [../CLAUDE.md](../CLAUDE.md) — contributor guide for AI agents working in this repo
+
+## Keeping docs readable for agents
+
+- A new contract doc opens with the same **Read this when** / **Key facts** header and gets a row in both tables above.
+- A feature goes into the matching [features/](features/) file under the next free `§N`; add the row to the section map in [FEATURES.md](FEATURES.md). Split a topic file that grows past ~30 KB rather than letting it absorb neighbours.
+- Cite code as `path.ts:line` next to the symbol it points at; `npm run docs:check` fails on a cite past EOF or a named constant that is not on the cited line.
 
 One note for readers of a fresh clone: several docs cite `todos/…` paths. That
 directory is the maintainer's **local-only work queue** (gitignored), so those

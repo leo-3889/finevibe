@@ -27,6 +27,8 @@ When work is complete, propose an audit of the work done to the user (what chang
 
 ## Current contracts
 
+Start at [docs/README.md](docs/README.md): it routes each kind of change to the one or two docs to read, and every contract doc opens with **Read this when** / **Key facts**. Do not load all docs; they total ~450 KB.
+
 - [Provider contracts](docs/provider-contracts.md) - registry, profiles, spawn arguments, transcripts and status sources.
 - [Session lifecycle](docs/session-lifecycle.md) - PTY exit, title adoption, Kanban sync, persistence and watchers.
 - [Security boundaries](docs/security-boundaries.md) - renderer/main boundary, paths, sharing and browser data.
@@ -34,7 +36,7 @@ When work is complete, propose an audit of the work done to the user (what chang
 - [UI conventions](docs/ui-conventions.md) - components, widgets, i18n and project layout.
 - [Claude hook compatibility](HOOKS.md) - version-specific event payloads and status mapping.
 - [Packaging and releases](docs/packaging.md) - artifact matrix, deb build requirements and verification.
-- [Feature reference](docs/FEATURES.md) - every feature with behavior, owning module, test mapping, numeric limits and coverage gaps.
+- [Feature reference](docs/FEATURES.md) - router to the ten topic files under `docs/features/` (every feature with behavior, owning module, test mapping); numeric limits and coverage gaps are in `docs/features/limits.md`. A new feature gets the next `§N` in its topic file plus a section-map row.
 - [Git history and remotes](docs/git-history.md) - the standing fork-rebuild constraint: rebase recipe, the never-force-push branch, which remote pushes.
 - Module-level `Map`/`Set` in `src/main` MUST be capped (exported cap constant + LRU/FIFO eviction per the `fs-utils.ts` idiom), teardown-bound, or transient - enforced by `src/main/module-map-governance.test.ts`; a new collection requires an allowlist entry naming its bound class.
 
@@ -85,6 +87,9 @@ whenever the work splits; a lane is worth it when it can finish on its own.
 - **Maximum 4 concurrent lanes.** Eight on one box slowed each child enough to blow caps that a
   solo run met comfortably, which is how a whole audit wave was lost to timeouts rather than to
   findings. Parallelism is a budget, not a free multiplier.
+- **Workers run on the local small model whenever possible.** Delegable lanes (reading, auditing,
+  drafting proposals, cite checks) go to the local small model named in `.pi/ENVIRONMENT.md`,
+  not to a frontier model; the lead verifies every lane claim against the code before applying it.
 - **The lead does what one tool call answers.** Spawning a lane for a question a grep or a single
   command settles is slower and less reliable than doing it directly.
 - **One builder at a time.** Only one lane may run a build or the test suite. Two concurrent

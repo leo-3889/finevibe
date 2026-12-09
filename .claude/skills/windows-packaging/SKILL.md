@@ -125,8 +125,8 @@ stamp landed: `(Get-Item out/win-unpacked/FineVibe.exe).VersionInfo.ProductName`
 `FineVibe`, `FileVersion` is 4-part, and `[System.Drawing.Icon]::ExtractAssociatedIcon`
 renders the dark FineVibe tile (32×32 mean RGB within a few units of `build/icon.png`).
 
-Then smoke on a clean Windows VM (unit tests are not proof of packaged behavior, per
-`CLAUDE.md`): install → first launch (window title/menu say FineVibe) → spawn one PTY per
+Then smoke on a clean Windows VM (unit tests are not proof of packaged behavior):
+install → first launch (window title/menu say FineVibe) → spawn one PTY per
 provider (this exercises the ConPTY path, the least-verified link) → Chrome import (needs
 `better-sqlite3` at the **Electron** ABI, not Node's) → uninstall keeps `%APPDATA%\FineVibe`.
 
@@ -173,7 +173,7 @@ file, `9d7d0987`). The checks are one-liners; run them, then quote the result.
 - Cut a real version: `release.yml` `workflow_dispatch` mints version + changelog + tag;
   a `-dev` suffix becomes `~dev` in deb metadata and is a prerelease everywhere else.
 - CI builds on `windows-2022`, pinned deliberately: the `windows-latest` (2025) image
-  breaks node-gyp's Visual Studio detection when compiling node-pty (`release.yml:474-476`,
+  breaks node-gyp's Visual Studio detection when compiling node-pty (`release.yml:514-516`,
   `ci.yml:17-19`). Don't "modernize" the runner label.
 
 ## Linux cross-build (no Windows host)
@@ -206,8 +206,8 @@ npm run win:verify:setup
   `tsc -p tsconfig.main.json && tsc -p tsconfig.preload.json`; substituting one leg for
   the other is the class of shortcut that ships a working-looking installer with a dead
   IPC layer. `--noCheck` on the *main* leg is legitimate only when the tip carries a
-  known concurrent-edit typecheck split (currently `pty-manager.ts:787` TS2353
-  `storageMode`), and it must be the only diagnostic that leg prints.
+  known concurrent-edit typecheck split (none as of 2026-12-09: `npm run typecheck`
+  is clean), and it must be the only diagnostic that leg prints.
 - **Artifacts land in the project that owns the worktree — `./out` of the build tree**,
   not the shared checkout. Copy `FineVibe-Setup-*.exe{,.blockmap}`,
   `FineVibe-<ver>-win-x64.zip`, `latest.yml` into the repo `out/` and regenerate

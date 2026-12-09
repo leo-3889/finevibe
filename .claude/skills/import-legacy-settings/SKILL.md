@@ -84,8 +84,8 @@ launch a no-op (`alreadyMigrated`). So:
 ### 2. Projects exist on disk but not on the board → use the import UI
 
 The header button `#btn-import-vibeyard` is rendered only when the importer returns a
-non-empty list (`initVibeyardImport()` probes once at startup, sync, and toggles
-`.hidden`), so:
+non-empty list (`initVibeyardImport()` probes once at startup, asynchronously, and
+removes `.hidden` when the list arrives), so:
 
 - **Button visible** → click it, pick the projects, Import. Skips are reported
   (`legacyImport.skippedOne/Other`: "FineVibe already lists it") because a project whose

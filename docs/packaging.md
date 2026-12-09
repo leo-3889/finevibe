@@ -1,5 +1,17 @@
 # Packaging and releases
 
+> **Read this when** changing `package.json` build config, artifact names/templates, release workflows, icons, updater behavior, Linux/Windows packaging, or anything that affects what ships and how users install it.
+>
+> **Key facts**
+> - `package.json` `version` must stay 3-part semver; the 4th segment `${env.FB_BUILD}` belongs ONLY to the NSIS/portable `artifactName` templates — adding it to linux/win/mac templates makes every `npx finevibe` install 404 while CI stays green (`bin/finevibe.js`, `src/main/npm-launcher.test.ts`).
+> - `build.mac` must have NO `artifactName` key: the npm launcher downloads electron-builder's default mac zip names, and a comment key is also fatal (electron-builder rejects extra keys); `npm-launcher.test.ts` pins this.
+> - `build.mac.minimumSystemVersion` ships Electron's macOS floor and is pinned in `src/main/platform.test.ts` — an Electron major bump must revisit it.
+> - Icons are generated: edit `scripts/icon-art.mjs`, run `node scripts/generate-icon.mjs && npm run icons`, and commit the regenerated master plus `build/` assets; `src/renderer/provider-icons.test.ts` fails on any missing/duplicate/malformed provider mark.
+> - Distributions land in `dist/` (compiled code only) and electron-builder artifacts in `out/` (`build.directories.output`); never point CI globs or verification at the wrong tree.
+> - deb must be built on Linux (node-pty compiles from source for the target ABI); a cross-built deb packs host `.node` binaries that crash on Ubuntu. Native modules auto-unpack from asar.
+> - Auto-update is fail-closed: deb (`build.deb.publish: null`) and portable `.exe` are excluded; `initAutoUpdater` (`src/main/auto-updater.ts`) disables itself on a foreign baked feed, and the npm launcher requires `FINEVIBE_RELEASE_REPO`.
+> - Linux posture: AppImage always extract-and-run (`APPIMAGE_EXTRACT_AND_RUN=1`, preserving `--no-sandbox` in the `.desktop` Exec), and never add an Ozone/Wayland hint — the app is intentionally on XWayland until a tested migration.
+
 How FineVibe ships. Build configuration lives in `package.json` under `build`
 (`electron-builder`); release automation lives in
 [`.github/workflows/release.yml`](../.github/workflows/release.yml).

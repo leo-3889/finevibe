@@ -1,5 +1,15 @@
 # Git history and remote constraints
 
+> **Read this when** pushing, rebasing, rewriting history, or touching remotes in this fork — it binds every branch and every push
+>
+> **Key facts**
+> - The fork `leo-3889/finevibe` must always be able to rebuild/rebase onto upstream `origin` (`elirantutia/vibeyard`) if ever asked.
+> - `origin` is fetch-only: `git push origin <anything>` from a developer machine is a constraint violation; local pushes name `fork`.
+> - The Release workflow's `git push origin main` is legitimate — inside a GitHub Actions runner `origin` is the workflow's own repo, not upstream.
+> - NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` or its pre-rename commits; it backs open upstream PR #167.
+> - Keep `origin` fetchable: never prune the remote, its refs, or the fetched objects the fork descends from.
+> - Rebuild recipe: temp branch → `rebase origin/main` → full gate → fast-forward `main` → push to `fork`; needing a force-push or merge commit means the constraint is already broken.
+
 Standing operational constraint, not a one-off task. It binds every branch, every
 history-touching operation, and every push in this repository. Scope: git history and
 remotes only — no code, no tests.
