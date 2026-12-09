@@ -89,3 +89,25 @@ describe('sendDrawToNewSession', () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe('draw error auto-hide timer (OPEN-64)', () => {
+  it('a re-show restarts the timer instead of stacking a second one', async () => {
+    vi.useFakeTimers();
+    try {
+      const { showDrawError } = await import('./draw-mode.js');
+      const el = { textContent: '', style: { display: 'none' } };
+      const instance = makeStubInstance({ drawErrorEl: el });
+      showDrawError(instance, 'first');
+      vi.advanceTimersByTime(3000);
+      showDrawError(instance, 'second');
+      vi.advanceTimersByTime(3000); // the first timer's deadline passes
+      expect(el.style.display).toBe('block');
+      expect(el.textContent).toBe('second');
+      vi.advanceTimersByTime(1001);
+      expect(el.style.display).toBe('none');
+      expect(instance.drawErrorTimer).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

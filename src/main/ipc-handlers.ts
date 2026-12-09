@@ -331,6 +331,8 @@ export function scanUserDataUsage(userDataDir: string): {
 /** Session-id format guard, identical to the session:release partition
  *  lookup below — an iso dir is only ever `finevibe-browser-iso-<that id>`. */
 const ISO_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/** OPEN-58a: a CLI conversation id as it may reach a provider's argv. */
+export const CLI_SESSION_ID_RE = /^(?![.-])[A-Za-z0-9._:-]{1,128}$/;
 const ISO_PARTITION_PREFIX = 'finevibe-browser-iso-';
 
 /**
@@ -468,6 +470,13 @@ export function registerIpcHandlers(): void {
         : undefined;
     if (!isWithinKnownProject(path.resolve(cwd))) {
       rejectLaunch(`Refused to launch: the working directory ${cwd} is not a known project.`);
+      return;
+    }
+    // OPEN-58a: the id reaches the CLI argv (`-r <id>`, Pi `--session <id>`,
+    // which also accepts a PATH). Every provider's conversation id is a bare
+    // token, so a separator, a leading dash (a flag) or a leading dot is refused.
+    if (cliSessionId != null && (typeof cliSessionId !== 'string' || !CLI_SESSION_ID_RE.test(cliSessionId))) {
+      rejectLaunch('Refused to launch: the conversation id to resume is malformed.');
       return;
     }
     if (configDir && !isManagedMcpConfigDir(configDir)) {
@@ -758,9 +767,10 @@ export function registerIpcHandlers(): void {
 
 
   // A5: in-app storage report. `storage:scan` sizes the userData subtrees
-  // (bounded walk, truncated flag on caps); `storage:clear` is the ONLY
-  // renderer-reachable deletion sink in userData-adjacent space and is
-  // allowlist-bound to Chromium caches + import temp dirs (see
+  // (bounded walk, truncated flag on caps); `storage:clear` is the one
+  // renderer-directed deletion sink in userData-adjacent space and is
+  // allowlist-bound to Chromium caches + import temp dirs (`session:release`
+  // also deletes, but only the shape-checked iso partition of one session) (see
   // clearSafeCaches — sessions/Partitions are never deleted, pinned by
   // storage-section.test.ts); `storage:retirement` is a read-only
   // passthrough of the A3 audit log. Renderer passes no paths anywhere:

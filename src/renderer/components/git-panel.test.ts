@@ -348,4 +348,28 @@ describe('git-panel file rows — path rendering (P2-102)', () => {
     }
   });
 
+
+  it('tells the user when a stage fails, and shows main refusing to open an executable (OPEN-59)', async () => {
+    const stageFile = vi.fn().mockRejectedValue(new Error('index.lock exists'));
+    const openInEditor = vi.fn().mockResolvedValue('Refusing to open run.bat: it would run instead of opening in an editor');
+    (window as unknown as { finevibe: unknown }).finevibe = { git: { getFiles, stageFile, openInEditor } };
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    try {
+      const container = await prime([{ path: 'run.bat', status: 'modified', area: 'working' }]);
+      const row = container.querySelector<HTMLElement>('.config-item-clickable')!;
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 1, clientY: 1 }));
+      const item = (label: string) => Array.from(document.querySelectorAll<HTMLElement>('.tab-context-menu-item'))
+        .find((el) => el.textContent?.includes(label))!;
+      item('Stage').click();
+      await vi.waitFor(() => expect(alertSpy).toHaveBeenCalledTimes(1));
+      expect(alertSpy.mock.calls[0][0]).toMatch(/^Failed to stage: .*index\.lock/);
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 1, clientY: 1 }));
+      item('Open in Editor').click();
+      await vi.waitFor(() => expect(alertSpy).toHaveBeenCalledTimes(2));
+      expect(alertSpy.mock.calls[1][0]).toMatch(/would run/);
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
 });

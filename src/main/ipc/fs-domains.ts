@@ -28,7 +28,7 @@ import { canonicalPath, canonicalRoot, expandUserPath, resolveUserPath, isBinary
 import { isMac, isWin } from '../platform';
 import { buildFineVibeIgnoreMatcher } from '../finevibeignore';
 import { getMainWindow } from '../main-window';
-import { isWithinKnownProject } from '../project-gates';
+import { isKnownProjectRoot, isWithinKnownProject } from '../project-gates';
 import { safeOn } from './safe-on';
 import { estimateTokens, TOKEN_COUNT_MAX_CHARS } from '../../shared/token-estimate';
 import { detectGitCheckoutUrl } from '../../shared/git-url';
@@ -117,7 +117,26 @@ function isWithinHomeTree(resolvedPath: string): boolean {
 function isWithinDefaultProjectsFolder(resolvedPath: string): boolean {
   const configured = loadState().preferences?.defaultProjectsFolder;
   if (typeof configured !== 'string' || !configured.trim()) return false;
+  if (!isUsableDefaultProjectsFolder(configured)) return false;
   return isWithin(canonicalRoot(configured), canonicalPath(resolvedPath));
+}
+
+/**
+ * OPEN-58d: the preference is renderer-written (store:save), and it widens the
+ * enumerate tier and the no-confirm fs:ensureDirectory. Only an existing
+ * absolute directory that is not a filesystem root and not the home dir or one
+ * of its ancestors counts; anything else falls back to the stricter gates.
+ */
+export function isUsableDefaultProjectsFolder(configured: string): boolean {
+  if (!path.isAbsolute(configured)) return false;
+  const root = canonicalRoot(configured);
+  if (path.parse(root).root === root || path.dirname(root) === root) return false;
+  if (isWithin(root, canonicalRoot(os.homedir()))) return false;
+  try {
+    return fs.statSync(configured).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function isAllowedEnumeratePath(resolvedPath: string): boolean {
@@ -851,7 +870,12 @@ export function registerFsDomains(): void {
   });
 
   ipcMain.handle('fs:trashItem', (_event, filePath: string) =>
-    withProjectPath('fs:trashItem', filePath, (resolved) => shell.trashItem(resolved)));
+    withProjectPath('fs:trashItem', filePath, async (resolved) => {
+      // OPEN-58f: the gate admits the project root itself; trashing it would
+      // take the whole project, which no file-tree action does.
+      if (isKnownProjectRoot(resolved)) return 'Refusing to move a project folder itself to the trash';
+      await shell.trashItem(resolved);
+    }));
 
   ipcMain.handle('fs:showInFolder', (_event, targetPath: string) =>
     withProjectPath('fs:showInFolder', targetPath, async (resolved) => {

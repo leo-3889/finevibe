@@ -1397,10 +1397,12 @@ class AppState {
     if (userRenamed) session.userRenamed = true;
     // Keep history in sync. A live tab updates its own row (created at
     // spawn); rows closed earlier with the same cliSessionId are immutable
-    // history. Restored tabs (no active row) keep the legacy shared-row sync.
+    // history. Restored tabs (no active row) keep the legacy shared-row sync,
+    // on the NEWEST closed row of that conversation (OPEN-37: rows written
+    // before resume re-used its row can still repeat one cliSessionId).
     if (session.cliSessionId && project.sessionHistory) {
       const historyEntry = findCreateEntry(project, session.id)
-        ?? project.sessionHistory.find((a) => a.cliSessionId === session.cliSessionId && a.state !== 'active');
+        ?? [...project.sessionHistory].reverse().find((a) => a.cliSessionId === session.cliSessionId && a.state !== 'active');
       if (historyEntry) {
         historyEntry.name = session.name;
         this.emit('history-changed', project.id);

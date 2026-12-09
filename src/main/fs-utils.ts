@@ -6,6 +6,17 @@ import { boundedSet } from './bounded-map';
 
 /** `%NAME%` env-var reference, the Windows shell's expansion syntax. */
 const WIN_ENV_REF_RE = /%([^%]+)%/g;
+/**
+ * OPEN-58g: the only `%NAME%` references expanded in a user-typed path. The
+ * result goes back to the renderer (fs:expandPath), so expanding ANY variable
+ * would read secrets such as an API key out of main's environment. Other
+ * names stay literal, as an unknown variable always did.
+ */
+export const PATH_ENV_NAMES: ReadonlySet<string> = new Set([
+  'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
+  'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'PUBLIC', 'TEMP', 'TMP',
+  'SYSTEMDRIVE', 'SYSTEMROOT', 'WINDIR', 'ONEDRIVE', 'USERNAME',
+]);
 
 /**
  * True when `target` is `root` itself or sits under it. Both sides must be
@@ -50,7 +61,8 @@ export function expandUserPath(filePath: string): string {
     if (/[\\/]$/.test(filePath.slice(1))) expanded += path.sep;
   }
   if (isWin && expanded.includes('%')) {
-    expanded = expanded.replace(WIN_ENV_REF_RE, (ref, name: string) => process.env[name] ?? ref);
+    expanded = expanded.replace(WIN_ENV_REF_RE, (ref, name: string) =>
+      PATH_ENV_NAMES.has(name.toUpperCase()) ? (process.env[name] ?? ref) : ref);
   }
   return expanded;
 }

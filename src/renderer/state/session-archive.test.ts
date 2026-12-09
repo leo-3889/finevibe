@@ -399,3 +399,93 @@ describe('resumeSourceSessionId chaining', () => {
     expect(session.resumeSourceSessionId).toBe('ui-gen1');
   });
 });
+
+describe('resume re-uses the conversation row (OPEN-37)', () => {
+  const cost = (usd: number) => ({ totalCostUsd: usd, totalInputTokens: 10, totalOutputTokens: 1, totalDurationMs: 100 });
+
+  /** Spawn tab `tabId` on `cli`, then close it having spent `usd`. */
+  async function runTab(project: ProjectRecord, session: SessionRecord, usd: number): Promise<void> {
+    const { getCost } = await import('../session-cost.js');
+    archiveSessionOnCreate(project, session);
+    vi.mocked(getCost).mockReturnValueOnce(cost(usd) as ReturnType<typeof getCost>);
+    archiveSession(project, session, { finalize: true });
+  }
+
+  it('spawn, close, resume, close, resume, close leaves ONE row', async () => {
+    const project = makeProject();
+    await runTab(project, makeSession({ id: 'tab-1', cliSessionId: 'cli-A' }), 1);
+    const rowId = project.sessionHistory![0].id;
+    await runTab(project, buildResumedSession(project.sessionHistory![0]), 2);
+    await runTab(project, buildResumedSession(project.sessionHistory![0]), 3);
+    const rows = project.sessionHistory!;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: rowId, state: 'closed', cliSessionId: 'cli-A' });
+    // Each generation's spend is folded in, not replaced.
+    expect(rows[0].cost?.totalCostUsd).toBe(6);
+    expect(rows[0].cost?.totalInputTokens).toBe(30);
+  });
+
+  it('the re-opened row is active for the new tab, moved to newest, keeps name and bookmark', () => {
+    const project = makeProject();
+    project.sessionHistory = [
+      { id: 'r1', name: 'Mine', providerId: 'claude', cliSessionId: 'cli-A', createdAt: 't', closedAt: 'c', state: 'closed', liveSessionId: 'tab-1', bookmarked: true, exitReason: 'crash', exitCode: 1, cost: cost(1) },
+      { id: 'r2', name: 'Other', providerId: 'claude', cliSessionId: 'cli-B', createdAt: 't', closedAt: 'c', state: 'closed', liveSessionId: 'tab-2', cost: null },
+    ];
+    archiveSessionOnCreate(project, makeSession({ id: 'tab-3', cliSessionId: 'cli-A', name: 'Mine' }));
+    const rows = project.sessionHistory!;
+    expect(rows.map((r) => r.id)).toEqual(['r2', 'r1']);
+    expect(rows[1]).toMatchObject({ state: 'active', liveSessionId: 'tab-3', bookmarked: true, name: 'Mine' });
+    expect(rows[1].closedAt).toBeUndefined();
+    expect(rows[1].exitReason).toBeUndefined();
+    expect(rows[1].exitCode).toBeUndefined();
+    expect(findCreateEntry(project, 'tab-3')?.id).toBe('r1');
+  });
+
+  it('keeps the Pi transcript chain pointing at the launch that wrote it', () => {
+    const project = makeProject();
+    project.sessionHistory = [
+      { id: 'r1', name: 'Pi', providerId: 'pi', cliSessionId: 'cli-P', createdAt: 't', closedAt: 'c', state: 'closed', liveSessionId: 'ui-original', cost: null },
+    ];
+    const gen2 = buildResumedSession(project.sessionHistory[0]);
+    archiveSessionOnCreate(project, gen2);
+    archiveSession(project, gen2, { finalize: true });
+    const gen3 = buildResumedSession(project.sessionHistory![0]);
+    expect(gen3.resumeSourceSessionId).toBe('ui-original');
+    // A deep-search open carries no chain; the row still keeps the original.
+    archiveSessionOnCreate(project, buildResumedSessionFromCliId('cli-P', 'Pi', 'pi'));
+    expect(project.sessionHistory).toHaveLength(1);
+    expect(project.sessionHistory![0].resumeSourceSessionId).toBe('ui-original');
+  });
+
+  it('does not re-use a row of another provider, or a row that is still active', () => {
+    const project = makeProject();
+    project.sessionHistory = [
+      { id: 'codex', name: 'C', providerId: 'codex', cliSessionId: 'cli-A', createdAt: 't', closedAt: 'c', state: 'closed', liveSessionId: 'tab-1', cost: null },
+      { id: 'live', name: 'L', providerId: 'claude', cliSessionId: 'cli-A', createdAt: 't', state: 'active', liveSessionId: 'tab-2', cost: null },
+    ];
+    archiveSessionOnCreate(project, makeSession({ id: 'tab-3', cliSessionId: 'cli-A' }));
+    expect(project.sessionHistory).toHaveLength(3);
+    expect(project.sessionHistory![2]).toMatchObject({ liveSessionId: 'tab-3', state: 'active' });
+  });
+
+  it('re-opens the NEWEST closed row when older duplicates exist', () => {
+    const project = makeProject();
+    project.sessionHistory = [
+      { id: 'old', name: 'Old', providerId: 'claude', cliSessionId: 'cli-A', createdAt: 't', closedAt: 'c', state: 'closed', liveSessionId: 'tab-1', cost: null },
+      { id: 'new', name: 'New', providerId: 'claude', cliSessionId: 'cli-A', createdAt: 't', closedAt: 'c', state: 'closed', liveSessionId: 'tab-2', cost: null },
+    ];
+    archiveSessionOnCreate(project, makeSession({ id: 'tab-3', cliSessionId: 'cli-A' }));
+    expect(findCreateEntry(project, 'tab-3')?.id).toBe('new');
+    expect(project.sessionHistory).toHaveLength(2);
+  });
+
+  it('a double finalize replaces the cost instead of adding it twice', async () => {
+    const project = makeProject();
+    const s = makeSession({ id: 'tab-1', cliSessionId: 'cli-A' });
+    await runTab(project, s, 2);
+    const { getCost } = await import('../session-cost.js');
+    vi.mocked(getCost).mockReturnValueOnce(cost(2) as ReturnType<typeof getCost>);
+    archiveSession(project, s, { finalize: true });
+    expect(project.sessionHistory![0].cost?.totalCostUsd).toBe(2);
+  });
+});

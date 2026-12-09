@@ -88,8 +88,7 @@ function showGitFileContextMenu(x: number, y: number, entry: GitFileEntry, gitPa
     }));
   } else {
     menu.appendChild(createMenuItem('Stage', async () => {
-      await window.finevibe.git.stageFile(gitPath, entry.path);
-      afterAction();
+      await runGitAction(() => window.finevibe.git.stageFile(gitPath, entry.path), 'Failed to stage');
     }));
   }
 
@@ -105,11 +104,15 @@ function showGitFileContextMenu(x: number, y: number, entry: GitFileEntry, gitPa
   menu.appendChild(createSeparator());
 
   menu.appendChild(createMenuItem('Open in Editor', async () => {
-    await window.finevibe.git.openInEditor(gitPath, entry.path);
+    // openPath reports failure (or main's refusal) as a string, not a throw.
+    await runGitAction(async () => {
+      const error = await window.finevibe.git.openInEditor(gitPath, entry.path);
+      if (error) throw new Error(error);
+    }, 'Failed to open in editor');
   }));
 
   menu.appendChild(createMenuItem('Copy Path', () => {
-    navigator.clipboard.writeText(entry.path);
+    navigator.clipboard.writeText(entry.path).catch((err) => console.warn('Copy Path failed:', err));
   }));
 
   document.body.appendChild(menu);
@@ -356,8 +359,7 @@ async function loadFiles(body: HTMLElement, gitPath: string): Promise<void> {
 
       if (entry.area === 'staged') {
         actions.appendChild(createActionButton('Unstage', '−', async () => {
-          await window.finevibe.git.unstageFile(gitPath, entry.path);
-          afterAction();
+          await runGitAction(() => window.finevibe.git.unstageFile(gitPath, entry.path), 'Failed to unstage');
         }));
       } else {
         if (entry.area !== 'conflicted') {

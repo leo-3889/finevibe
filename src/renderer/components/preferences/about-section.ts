@@ -141,7 +141,7 @@ export function createAboutSection(): SectionController {
 
       window.finevibe.app.getVersion().then((ver) => {
         versionLine.textContent = t('about.versionLoaded', { ver });
-      });
+      }).catch((err: unknown) => console.warn('getVersion failed:', err));
     },
 
     save() {

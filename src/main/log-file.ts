@@ -34,6 +34,10 @@ const io = {
 };
 
 let enabled = false;
+/** The console methods are wrapped at most once per process (OPEN-65): a
+ * reinstall after a write failure must not tee every line twice. */
+let wrapped = false;
+let currentPath = '';
 
 /** Append one console emission: `<ISO> <LEVEL> <formatted args>`. */
 function emit(filePath: string, level: string, args: unknown[]): void {
@@ -70,11 +74,14 @@ export function installLogFile(logDir: string): string | null {
     return null;
   }
   enabled = true;
+  currentPath = filePath;
+  if (wrapped) return filePath;
+  wrapped = true;
   for (const method of METHODS) {
     const original = console[method].bind(console);
     console[method] = (...args: unknown[]) => {
       original(...args);
-      if (enabled) emit(filePath, method.toUpperCase(), args);
+      if (enabled) emit(currentPath, method.toUpperCase(), args);
     };
   }
   return filePath;
@@ -89,4 +96,5 @@ export function _setIoForTesting(overrides: Partial<typeof io> | null): void {
     renameSync: fs.renameSync,
   }, overrides ?? {});
   enabled = false;
+  wrapped = false;
 }

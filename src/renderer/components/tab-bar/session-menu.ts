@@ -84,7 +84,9 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
 
   let providerSnapshot = getProviderAvailabilitySnapshot();
   if (!providerSnapshot) {
-    await loadProviderAvailability();
+    // A failed probe degrades to "no provider info" (handled below) instead
+    // of rejecting and never opening the modal.
+    await loadProviderAvailability().catch((err: unknown) => console.warn('loadProviderAvailability failed:', err));
     providerSnapshot = getProviderAvailabilitySnapshot();
   }
   const providers = providerSnapshot?.providers ?? [];

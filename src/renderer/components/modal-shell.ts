@@ -84,9 +84,13 @@ export function createModalShell({ id, title, wide }: ModalShellOptions): ModalS
     if (!focusOwners.has(existing)) {
       trackFocus(existing, existing.querySelector('.modal-box') as HTMLElement);
     }
+    // OPEN-64: one id can serve several callers (GitHub PRs / Issues
+    // settings), so the cached node must show THIS caller's title.
+    const cachedTitle = existing.querySelector('.modal-title') as HTMLElement | null;
+    if (cachedTitle) cachedTitle.textContent = title;
     return {
       overlay: existing,
-      titleEl: existing.querySelector('.modal-title') as HTMLElement,
+      titleEl: cachedTitle as HTMLElement,
       body: existing.querySelector('.modal-body') as HTMLElement,
       actions: existing.querySelector('.modal-actions') as HTMLElement,
     };

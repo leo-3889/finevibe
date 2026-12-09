@@ -71,7 +71,7 @@ function fnv1aHex(s: string): string {
 function sanitizeUiSessionId(uiSessionId: string): string {
   return UI_SESSION_ID_RE.test(uiSessionId)
     ? uiSessionId
-    : `${uiSessionId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 119)}-${fnv1aHex(uiSessionId)}` || 'session';
+    : `${uiSessionId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 119)}-${fnv1aHex(uiSessionId)}`;
 }
 
 export function launchSessionDir(providerId: LaunchSessionProvider, uiSessionId: string): string {

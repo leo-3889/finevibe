@@ -22,9 +22,13 @@ export function dirname(filePath: string): string {
   const trimmed = filePath.length > 1 && (filePath.endsWith('/') || filePath.endsWith('\\'))
     ? filePath.slice(0, -1)
     : filePath;
+  // OPEN-65: a Windows drive root is its own dirname, and the parent of a file
+  // directly under one keeps the separator (`C:` alone means "cwd on C:").
+  if (/^[A-Za-z]:[\\/]?$/.test(filePath)) return filePath.length === 2 ? filePath + '\\' : filePath;
   const i = lastSeparatorIndex(trimmed);
   if (i === -1) return '.';
   if (i === 0) return trimmed.slice(0, 1); // root: '/' or '\'
+  if (i === 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 3);
   return trimmed.slice(0, i);
 }
 
@@ -80,4 +84,19 @@ export function isPathUnder(child: string, parent: string): boolean {
 export function samePath(a: string, b: string): boolean {
   if (a === b) return true;
   return a.replace(/\\/g, '/') === b.replace(/\\/g, '/');
+}
+
+/**
+ * Directory equality for matching a project folder: `samePath`, plus a
+ * trailing separator is ignored and Windows paths (drive letter or UNC) compare
+ * case-insensitively, as the file system does. POSIX paths stay case-sensitive.
+ */
+export function sameDirPath(a: string, b: string): boolean {
+  if (a === b) return true;
+  const norm = (p: string): string => {
+    let s = p.replace(/\\/g, '/');
+    while (s.length > 1 && s.endsWith('/') && !/^[A-Za-z]:\/$/.test(s)) s = s.slice(0, -1);
+    return /^(?:[A-Za-z]:\/|\/\/)/.test(s) ? s.toLowerCase() : s;
+  };
+  return norm(a) === norm(b);
 }

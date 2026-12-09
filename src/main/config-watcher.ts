@@ -3,15 +3,27 @@ import * as path from 'path';
 import * as os from 'os';
 import type { BrowserWindow } from 'electron';
 import type { ProviderId } from '../shared/types';
+import { isLinux } from './platform';
 
 const DEBOUNCE_MS = 500;
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let watchedFiles: string[] = [];
-let dirWatchers: fs.FSWatcher[] = [];
+/**
+ * OPEN-60: every config dir of the current project, watched or not. A dir that
+ * did not exist at project switch used to be skipped for good, and one deleted
+ * later went silent (`error` swallowed). `rearmTick` re-checks the list on a
+ * timer: a missing dir is watched once it appears, a failed watch is closed
+ * and re-armed when the dir is back. Bounded by the fixed per-provider list.
+ */
+let dirTargets: { dir: string; watcher: fs.FSWatcher | null }[] = [];
+let rearmTimer: ReturnType<typeof setInterval> | null = null;
 let currentProjectPath: string | null = null;
 let currentWin: BrowserWindow | null = null;
 let currentProviderId: ProviderId | null = null;
+
+/** How often a missing or failed config dir is re-checked. */
+export const CONFIG_DIR_REARM_MS = 5000;
 
 function notify(): void {
   if (debounceTimer) clearTimeout(debounceTimer);
@@ -27,14 +39,37 @@ function watchFile(filePath: string): void {
   watchedFiles.push(filePath);
 }
 
-function watchDir(dirPath: string): void {
+function armDir(target: { dir: string; watcher: fs.FSWatcher | null }): boolean {
+  if (target.watcher || !fs.existsSync(target.dir)) return false;
   try {
-    const watcher = fs.watch(dirPath, { recursive: true }, () => notify());
-    watcher.on('error', () => {}); // ignore errors (dir deleted, etc.)
-    dirWatchers.push(watcher);
+    // Linux: Node's recursive watch spends one inotify watch per subdirectory
+    // with no ignore filter (the reason git-watcher avoids it); the top level
+    // is what lists agents/skills/commands, so watch only that there.
+    const watcher = fs.watch(target.dir, { recursive: !isLinux }, () => notify());
+    watcher.on('error', () => {
+      // Deleted or unreadable: drop the handle; the next tick re-arms it.
+      watcher.close();
+      if (target.watcher === watcher) target.watcher = null;
+      notify();
+    });
+    target.watcher = watcher;
+    return true;
   } catch {
-    // Directory doesn't exist — that's fine
+    return false;
   }
+}
+
+function watchDir(dirPath: string): void {
+  const target = { dir: dirPath, watcher: null };
+  dirTargets.push(target);
+  armDir(target);
+}
+
+function rearmTick(): void {
+  let armed = false;
+  for (const target of dirTargets) if (armDir(target)) armed = true;
+  // A dir that just appeared may already hold agents/skills the panel lists.
+  if (armed) notify();
 }
 
 function stopAll(): void {
@@ -42,10 +77,14 @@ function stopAll(): void {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
+  if (rearmTimer) {
+    clearInterval(rearmTimer);
+    rearmTimer = null;
+  }
   for (const f of watchedFiles) fs.unwatchFile(f);
   watchedFiles = [];
-  for (const w of dirWatchers) w.close();
-  dirWatchers = [];
+  for (const t of dirTargets) t.watcher?.close();
+  dirTargets = [];
 }
 
 function setupCopilotWatchers(projectPath: string): void {
@@ -142,6 +181,10 @@ export function startConfigWatcher(win: BrowserWindow, projectPath: string, prov
     setupCopilotWatchers(projectPath);
   } else {
     setupClaudeWatchers(projectPath);
+  }
+  if (dirTargets.length > 0) {
+    rearmTimer = setInterval(rearmTick, CONFIG_DIR_REARM_MS);
+    rearmTimer.unref?.();
   }
 }
 

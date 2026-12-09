@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { basename, dirname, isAbsolutePath, isPathUnder, lastSeparatorIndex, resolveRelativePath, samePath } from './platform';
+import { basename, dirname, isAbsolutePath, isPathUnder, lastSeparatorIndex, resolveRelativePath, samePath, sameDirPath } from './platform';
 
 describe('basename', () => {
   it('extracts last segment from POSIX paths', () => {
@@ -105,6 +105,14 @@ describe('dirname', () => {
     expect(dirname('C:\\Users\\me\\file.ts')).toBe('C:\\Users\\me');
   });
 
+  it('keeps a Windows drive root (OPEN-65)', () => {
+    expect(dirname('C:\\')).toBe('C:\\');
+    expect(dirname('C:/')).toBe('C:/');
+    expect(dirname('C:')).toBe('C:\\');
+    expect(dirname('C:\\file.ts')).toBe('C:\\');
+    expect(dirname('D:/repo')).toBe('D:/');
+  });
+
   it('handles trailing separators', () => {
     expect(dirname('/home/user/project/')).toBe('/home/user');
   });
@@ -196,5 +204,20 @@ describe('samePath', () => {
 
   it('is false for genuinely different paths', () => {
     expect(samePath('/a/b/c.ts', '/a/b/d.ts')).toBe(false);
+  });
+});
+
+describe('sameDirPath (OPEN-37 deep-search project match)', () => {
+  it('ignores Windows case, separator style and a trailing separator', () => {
+    expect(sameDirPath('E:\\AI\\Acme', 'e:/ai/acme/')).toBe(true);
+    expect(sameDirPath('E:\\AI/Acme', 'E:\\AI\\Acme')).toBe(true);
+    expect(sameDirPath('\\\\srv\\Share\\Repo', '//SRV/share/repo')).toBe(true);
+  });
+  it('keeps a drive root and POSIX case', () => {
+    expect(sameDirPath('C:\\', 'c:/')).toBe(true);
+    expect(sameDirPath('/home/me/Repo', '/home/me/repo')).toBe(false);
+    expect(sameDirPath('/home/me/repo/', '/home/me/repo')).toBe(true);
+    expect(sameDirPath('/', '/')).toBe(true);
+    expect(sameDirPath('E:\\AI\\Acme', 'E:\\AI\\Acme2')).toBe(false);
   });
 });

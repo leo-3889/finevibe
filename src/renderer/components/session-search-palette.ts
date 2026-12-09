@@ -2,6 +2,7 @@ import { appState } from '../state.js';
 import { getProviderDisplayName } from '../provider-availability.js';
 import { escapeHtml, escapeRegExp } from './dom-search-backend.js';
 import { deriveProjectName } from '../../shared/project-name.js';
+import { sameDirPath } from '../../shared/platform.js';
 import type { DeepSearchResult, DeepSearchScope, ProjectRecord } from '../../shared/types.js';
 
 interface ResolvedResult extends DeepSearchResult {
@@ -281,7 +282,7 @@ function renderResults(): void {
     const r = resolvedResults[i];
     const isCurrentProject =
       r.projectId === activeProjectId ||
-      (!!activeProjectPath && r.projectCwd === activeProjectPath);
+      (!!activeProjectPath && sameDirPath(r.projectCwd, activeProjectPath));
 
     const item = document.createElement('div');
     item.className = 'session-palette-item';
@@ -342,7 +343,7 @@ function openResult(r: ResolvedResult): void {
   } else {
     // Not in FineVibe — find or create project by cwd, then open session directly.
     // A project-scoped hit may come from a subfolder, so it opens in the scoped project.
-    let project = scopedProject() ?? appState.projects.find(p => p.path === r.projectCwd);
+    let project = scopedProject() ?? appState.projects.find(p => sameDirPath(p.path, r.projectCwd));
     if (!project) {
       const name = deriveProjectName(r.projectCwd, r.projectSlug);
       project = appState.addProject(name, r.projectCwd);

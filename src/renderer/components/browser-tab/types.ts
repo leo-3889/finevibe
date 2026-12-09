@@ -101,6 +101,8 @@ export interface BrowserTabInstance {
   drawInstructionInput: HTMLTextAreaElement;
   drawAttachDimsCheckbox: HTMLInputElement;
   drawErrorEl: HTMLDivElement;
+  /** OPEN-64: the error's auto-hide timer, cleared on re-show and on destroy. */
+  drawErrorTimer?: ReturnType<typeof setTimeout>;
   drawMode: boolean;
   sendMenuOverlay: HTMLDivElement;
   sendMenuEl: HTMLDivElement;

@@ -50,7 +50,6 @@ interface TerminalInstance {
   exited: boolean;
   pendingPrompt: string | null;
   pendingSystemPrompt: string | null;
-  pendingPromptTimer: ReturnType<typeof setTimeout> | null;
   /** `cols`x`rows` last sent to the PTY, so a no-op fit doesn't make the CLI redraw. */
   lastSize: string | null;
   /**
@@ -201,7 +200,6 @@ export function createTerminalPane(
     exited: false,
     pendingPrompt: null,
     pendingSystemPrompt: null,
-    pendingPromptTimer: null,
     lastSize: null,
     peakOutputTokens: 0,
     limitsSeg: null,
@@ -236,7 +234,7 @@ export function createTerminalPane(
     if (repoUrl && instances.get(sessionId)?.terminal === terminal) {
       terminal.registerLinkProvider(new GithubLinkProvider(repoUrl, terminal));
     }
-  });
+  }).catch((err: unknown) => console.warn(`getRemoteUrl failed for ${projectPath}:`, err));
 
   // Handle user input → PTY
   terminal.onData((data) => {
@@ -325,12 +323,6 @@ export function injectPromptIntoRunningSession(sessionId: string, prompt: string
   return true;
 }
 
-function clearPendingPromptTimer(instance: TerminalInstance): void {
-  if (instance.pendingPromptTimer) {
-    clearTimeout(instance.pendingPromptTimer);
-    instance.pendingPromptTimer = null;
-  }
-}
 
 
 export async function spawnTerminal(sessionId: string): Promise<void> {
@@ -579,7 +571,6 @@ export function destroyTerminal(sessionId: string): void {
   // this pane was the outlier. Run it before dispose(): clearing
   // decorations touches the live terminal.
   destroySearchBar(sessionId);
-  clearPendingPromptTimer(instance);
   window.finevibe.pty.kill(sessionId);
   releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();

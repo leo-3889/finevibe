@@ -32,7 +32,8 @@ export function createBrowserSection(ctx: PreferencesContext): SectionController
       clearCookiesBtn.textContent = t('browser.clearButton');
       clearCookiesBtn.addEventListener('click', async () => {
         if (!confirm(t('browser.clearConfirm'))) return;
-        await window.finevibe.chromeImport.clearCookies();
+        await window.finevibe.chromeImport.clearCookies()
+          .catch((err: unknown) => console.warn('clearCookies failed:', err));
         refreshSummary();
       });
       actionsRow.appendChild(clearCookiesBtn);

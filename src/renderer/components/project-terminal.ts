@@ -289,7 +289,7 @@ function closeShell(projectId: string, shellId: string): void {
   const instance = list[idx];
 
   destroySearchBar(instance.sessionId);
-  window.finevibe.pty.kill(instance.sessionId);
+  window.finevibe.pty.kill(instance.sessionId).catch((err: unknown) => console.warn(`pty.kill failed for ${instance.sessionId}:`, err));
   releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
   // C2R-13: the PTY dies here, so its mode-9001 latch entry dies with it.
@@ -363,10 +363,8 @@ function fitActiveShell(): void {
     const size = `${cols}x${rows}`;
     if (size === instance.lastSize) return;
     instance.lastSize = size;
-    // pty.resize is typed void, but the bridge hands back the
-    // ipcRenderer.invoke promise; a rejected resize would otherwise surface
-    // as an unhandled rejection.
-    Promise.resolve(window.finevibe.pty.resize(instance.sessionId, cols, rows)).catch(() => {});
+    // pty.resize is a fire-and-forget ipcRenderer.send (preload.ts): no promise.
+    window.finevibe.pty.resize(instance.sessionId, cols, rows);
   } catch {
     // not visible yet
   }
@@ -414,7 +412,7 @@ function destroyAllShells(projectId: string): void {
   if (!list) return;
   for (const instance of list) {
     destroySearchBar(instance.sessionId);
-    window.finevibe.pty.kill(instance.sessionId);
+    window.finevibe.pty.kill(instance.sessionId).catch((err: unknown) => console.warn(`pty.kill failed for ${instance.sessionId}:`, err));
     releaseTerminalRenderer(instance.terminal);
     instance.terminal.dispose();
     // C2R-13: see closeShell — every killed PTY releases its latch entry.

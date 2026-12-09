@@ -17,7 +17,12 @@ export function initUpdateBanner(): void {
   actionBtn.className = 'update-banner-btn hidden';
   banner.appendChild(actionBtn);
 
+  // OPEN-64: one banner, one auto-hide timer; a newer message must not be
+  // hidden by the timer of an older one.
+  let hideTimer: ReturnType<typeof setTimeout> | undefined;
   function show(msg: string, btn?: { label: string; action: () => void }, autoHideMs?: number): void {
+    clearTimeout(hideTimer);
+    hideTimer = undefined;
     messageSpan.textContent = msg;
     banner.classList.remove('hidden');
 
@@ -30,7 +35,7 @@ export function initUpdateBanner(): void {
     }
 
     if (autoHideMs) {
-      setTimeout(() => banner.classList.add('hidden'), autoHideMs);
+      hideTimer = setTimeout(() => banner.classList.add('hidden'), autoHideMs);
     }
   }
 

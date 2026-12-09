@@ -121,7 +121,7 @@ function renderActiveSessions(): void {
 }
 
 /** One panel row: status glyph, session, project. Exported for tests. */
-export function rowHtml(row: ActiveSessionRow): string {
+function rowHtml(row: ActiveSessionRow): string {
   // The bare project name. There is no host or remote branch here: multi-host
   // SSH was extracted out of the product, and this row never carried a suffix.
   const title = row.projectName;

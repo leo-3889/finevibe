@@ -20,3 +20,13 @@ export function isWithinKnownProject(resolvedPath: string): boolean {
   const paths = getKnownProjectPaths();
   return paths.some(p => isWithin(canonicalRoot(p), target));
 }
+
+/**
+ * OPEN-58f: true when `resolvedPath` IS a known project root (not merely
+ * inside one). Deleting the root through the project gate would trash the
+ * whole project, which no file-tree action asks for.
+ */
+export function isKnownProjectRoot(resolvedPath: string): boolean {
+  const target = canonicalPath(resolvedPath);
+  return getKnownProjectPaths().some(p => canonicalRoot(p) === target);
+}

@@ -117,4 +117,11 @@ describe('modal shell focus ownership', () => {
     overlay.style.display = 'none';
     await vi.waitFor(() => expect(document.activeElement).toBe(field));
   });
+
+  it('a cached shell shows the title of the caller re-using its id (OPEN-64)', async () => {
+    const { createModalShell } = await import('./modal-shell.js');
+    createModalShell({ id: 'shell-shared', title: 'Recent PRs Settings' });
+    const second = createModalShell({ id: 'shell-shared', title: 'Recent Issues Settings' });
+    expect(second.titleEl.textContent).toBe('Recent Issues Settings');
+  });
 });

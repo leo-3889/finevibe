@@ -45,7 +45,9 @@ export function registerAppDomains(deps: AppDomainsDeps): void {
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       throw new Error('Only HTTP(S) URLs are allowed');
     }
-    return shell.openExternal(url);
+    // OPEN-58b: open what was validated, the parser's serialization, not the
+    // raw string (they can differ: whitespace, control characters).
+    return shell.openExternal(parsed.href);
   });
 
   ipcMain.handle('github:isAvailable', () => isGhAvailable());
@@ -60,6 +62,11 @@ export function registerAppDomains(deps: AppDomainsDeps): void {
   );
 
   ipcMain.handle('mcp:addServer', (_event, name: string, config: McpServerConfig, scope: 'user' | 'project', projectPath?: string, configDir?: string) => {
+    // OPEN-58c: same project gate as mcp:removeServer below; the project key
+    // names where the CLI will load the server's command from.
+    if (scope === 'project' && (!projectPath || !deps.isWithinKnownProject(path.resolve(projectPath)))) {
+      return { success: false, error: 'Path is not within a known project' };
+    }
     try {
       addMcpServer(name, config, scope, projectPath, configDir);
       return { success: true };

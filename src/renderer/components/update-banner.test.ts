@@ -98,4 +98,14 @@ describe('update-banner (J-matrix #12)', () => {
     vi.advanceTimersByTime(5001);
     expect(isHidden()).toBe(true);
   });
+
+  it('an older auto-hide timer never hides a newer message (OPEN-64)', () => {
+    initUpdateBanner();
+    listeners.onAvailable!({ version: '1.2.3' });
+    listeners.onError!({});              // arms the 5 s auto-hide
+    vi.advanceTimersByTime(4000);
+    listeners.onAvailable!({ version: '1.2.4' }); // a new download starts
+    vi.advanceTimersByTime(2000);        // the old timer's deadline passes
+    expect(isHidden()).toBe(false);
+  });
 });

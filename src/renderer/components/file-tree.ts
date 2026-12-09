@@ -582,7 +582,8 @@ function showInFolderMenuOption(entry: DirEntry): MenuOption {
   return {
     label: `${entry.isDirectory ? 'Open' : 'Reveal'} in ${FILE_MANAGER}`,
     action: async () => {
-      const result = await window.finevibe.fs.showInFolder(entry.path);
+      const result = await window.finevibe.fs.showInFolder(entry.path)
+        .catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
       if (!result.ok) {
         rlog('warn', `Failed to show ${entry.path} in ${FILE_MANAGER}: ${result.error ?? 'unknown error'}`);
       }

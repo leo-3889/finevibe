@@ -220,7 +220,8 @@ export function createGeneralSection(ctx: PreferencesContext): SectionController
       folderClear.className = 'modal-field-btn';
       folderClear.textContent = t('general.defaultProjectsFolderClear');
       folderBrowse.addEventListener('click', async () => {
-        const dir = await window.finevibe.fs.browseDirectory();
+        const dir = await window.finevibe.fs.browseDirectory()
+          .catch((err: unknown) => { console.warn('browseDirectory failed:', err); return null; });
         if (dir) {
           projectsFolderValue = dir;
           renderFolderValue();

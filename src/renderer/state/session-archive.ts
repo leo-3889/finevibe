@@ -16,6 +16,7 @@ const BOOKMARK_EXEMPT = 50;
 export function archiveSessionOnCreate(project: ProjectRecord, session: SessionRecord): void {
   if (!project.sessionHistory) project.sessionHistory = [];
   if (project.sessionHistory.some((a) => a.liveSessionId === session.id)) return;
+  if (reopenConversationRow(project, session)) return;
   project.sessionHistory.push({
     id: crypto.randomUUID(),
     liveSessionId: session.id,
@@ -28,6 +29,46 @@ export function archiveSessionOnCreate(project: ProjectRecord, session: SessionR
     profileId: session.profileId,
     cost: null,
   });
+}
+
+/**
+ * OPEN-37: a session that resumes a known conversation (resume from history,
+ * deep-search open) re-opens that conversation's closed row instead of adding a
+ * second one. The newest closed row of the same provider and `cliSessionId` is
+ * made `active` for the new tab, moved to the end (newest, as a fresh spawn
+ * would be) and keeps its id, name, bookmark and cost; `archiveSession` then
+ * finalizes it by the new `liveSessionId` and folds the new tab's cost in.
+ * Returns false when there is no such row.
+ */
+function reopenConversationRow(project: ProjectRecord, session: SessionRecord): boolean {
+  const history = project.sessionHistory;
+  if (!history || !session.cliSessionId) return false;
+  const providerId = session.providerId || 'claude';
+  let index = -1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const a = history[i];
+    if (a.state !== 'active' && a.cliSessionId === session.cliSessionId && (a.providerId || 'claude') === providerId) {
+      index = i;
+      break;
+    }
+  }
+  if (index === -1) return false;
+  const [row] = history.splice(index, 1);
+  // Pi family: the transcript lives in the dir of the launch that wrote it, so
+  // the chain must keep pointing there once `liveSessionId` names the new tab.
+  const source = session.resumeSourceSessionId ?? row.resumeSourceSessionId ?? row.liveSessionId;
+  if (source) row.resumeSourceSessionId = source;
+  row.liveSessionId = session.id;
+  row.state = 'active';
+  if (session.profileId !== undefined) row.profileId = session.profileId;
+  if (session.teamMemberId) row.teamMemberId = session.teamMemberId;
+  delete row.closedAt;
+  delete row.exitReason;
+  delete row.exitCode;
+  delete row.exitSignal;
+  delete row.processId;
+  history.push(row);
+  return true;
 }
 
 /** Active entry mirroring a live session, if one was recorded at creation. */
@@ -150,35 +191,51 @@ export function archiveSession(
   if (existingIndex === -1) {
     project.sessionHistory.push(archived);
   } else {
-    project.sessionHistory[existingIndex].closedAt = archived.closedAt;
-    project.sessionHistory[existingIndex].state = 'closed';
-    if (archived.cliSessionId) project.sessionHistory[existingIndex].cliSessionId = archived.cliSessionId;
-    if (archived.cost) project.sessionHistory[existingIndex].cost = archived.cost;
-    if (archived.name !== project.sessionHistory[existingIndex].name) {
-      project.sessionHistory[existingIndex].name = archived.name;
+    const row = project.sessionHistory[existingIndex];
+    // Closing the tab of an active row: the row's stored cost is what earlier
+    // generations of the conversation spent (null on a fresh row), so add this
+    // tab's spend to it. A finalize of an already-closed row (double close)
+    // and a `/clear` segment keep the replace semantics.
+    const foldCost = opts?.finalize && row.state === 'active' && row.liveSessionId === session.id;
+    row.closedAt = archived.closedAt;
+    row.state = 'closed';
+    if (archived.cliSessionId) row.cliSessionId = archived.cliSessionId;
+    if (archived.cost) row.cost = foldCost ? addCost(row.cost, archived.cost) : archived.cost;
+    if (archived.name !== row.name) {
+      row.name = archived.name;
     }
     if (archived.teamMemberId) {
-      project.sessionHistory[existingIndex].teamMemberId = archived.teamMemberId;
+      row.teamMemberId = archived.teamMemberId;
     }
     // Always sync (not just when truthy) so clearing a session's profile is reflected.
-    project.sessionHistory[existingIndex].profileId = archived.profileId;
+    row.profileId = archived.profileId;
     // Forward-only: a row that already carries a resume chain keeps it when the
     // archiving session has none (a `/clear` segment attaches to the closed row).
     if (archived.resumeSourceSessionId) {
-      project.sessionHistory[existingIndex].resumeSourceSessionId = archived.resumeSourceSessionId;
+      row.resumeSourceSessionId = archived.resumeSourceSessionId;
     }
     if (opts?.exitReason) {
-      project.sessionHistory[existingIndex].exitReason = opts.exitReason;
-      project.sessionHistory[existingIndex].exitCode = opts.exitCode;
-      project.sessionHistory[existingIndex].exitSignal = opts.exitSignal;
-      project.sessionHistory[existingIndex].processId = opts.processId;
+      row.exitReason = opts.exitReason;
+      row.exitCode = opts.exitCode;
+      row.exitSignal = opts.exitSignal;
+      row.processId = opts.processId;
     }
     if (opts?.transcriptAvailable !== undefined) {
-      project.sessionHistory[existingIndex].transcriptAvailable = opts.transcriptAvailable;
+      row.transcriptAvailable = opts.transcriptAvailable;
     }
   }
 
   enforceHistoryCap(project);
+}
+
+function addCost(base: ArchivedSession['cost'], add: NonNullable<ArchivedSession['cost']>): NonNullable<ArchivedSession['cost']> {
+  if (!base) return add;
+  return {
+    totalCostUsd: base.totalCostUsd + add.totalCostUsd,
+    totalInputTokens: base.totalInputTokens + add.totalInputTokens,
+    totalOutputTokens: base.totalOutputTokens + add.totalOutputTokens,
+    totalDurationMs: base.totalDurationMs + add.totalDurationMs,
+  };
 }
 
 /** Build a fresh SessionRecord that resumes a previously archived CLI session. */

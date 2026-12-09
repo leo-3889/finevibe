@@ -42,6 +42,10 @@ import { getMainWindow } from '../main-window';
 import { canonicalPath, canonicalRoot, isWithin } from '../fs-utils';
 import { isWithinKnownProject } from '../project-gates';
 import { safeOn } from './safe-on';
+import { isWin } from '../platform';
+
+/** Windows extensions `shell.openPath` would execute rather than open (OPEN-58e). */
+export const WIN_EXECUTABLE_EXT_RE = /\.(?:exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|msi|msp|scr|pif|lnk|hta|cpl|reg|url|appref-ms)$/i;
 
 export interface GitDomainsDeps {
   /** Debounced git:changed emitter (git-watcher.ts); see the header note. */
@@ -176,6 +180,11 @@ export function registerGitDomains(deps: GitDomainsDeps): void {
   ipcMain.handle('git:openInEditor', (_event, projectPath: string, filePath: string) => {
     const root = requireGitRoot('git:openInEditor', projectPath);
     const fullPath = path.join(root, requireGitFilePath('git:openInEditor', root, filePath));
+    // OPEN-58e: openPath hands the file to its OS association, and on Windows
+    // that RUNS a script or program. "Open in editor" never means execute.
+    if (isWin && WIN_EXECUTABLE_EXT_RE.test(fullPath)) {
+      return `Refusing to open ${path.basename(fullPath)}: it would run instead of opening in an editor`;
+    }
     return shell.openPath(fullPath);
   });
 }

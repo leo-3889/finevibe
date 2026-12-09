@@ -4,6 +4,7 @@ vi.mock('fs', () => ({
   watchFile: vi.fn(),
   unwatchFile: vi.fn(),
   watch: vi.fn(),
+  existsSync: vi.fn(),
 }));
 
 vi.mock('os', () => ({
@@ -16,7 +17,7 @@ vi.mock('electron', () => ({
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { startConfigWatcher, stopConfigWatcher } from './config-watcher';
+import { CONFIG_DIR_REARM_MS, startConfigWatcher, stopConfigWatcher } from './config-watcher';
 
 const n = (p: string) => p.replace(/\\/g, '/');
 
@@ -45,6 +46,7 @@ beforeEach(() => {
       return {} as any;
     });
   vi.mocked(fs.unwatchFile).mockImplementation(vi.fn() as any);
+  vi.mocked(fs.existsSync).mockReturnValue(true);
   vi.mocked(fs.watch as unknown as (dirPath: string, opts: unknown, cb: unknown) => unknown)
     .mockImplementation((dirPath: string, _opts: unknown, cb: unknown) => {
       watchDirCallbacks.set(n(String(dirPath)), cb as () => void);
@@ -242,5 +244,55 @@ describe('config-watcher', () => {
     expect(fs.watchFile).toHaveBeenCalledTimes(2);
     expect(fs.watch).toHaveBeenCalledTimes(4);
     expect(watchFileCallbacks.has('/home/testuser/.codex/config.toml')).toBe(true);
+  });
+
+  describe('dirs that appear or vanish later (OPEN-60)', () => {
+    const agents = () => n(path.join('/home/testuser', '.claude', 'agents'));
+
+    it('starts watching a config dir created after the project switch, and notifies', () => {
+      vi.mocked(fs.existsSync).mockImplementation((p) => n(String(p)) !== agents());
+      startConfigWatcher(createMockWin(), '/proj', 'claude');
+      expect(watchDirCallbacks.has(agents())).toBe(false);
+
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.advanceTimersByTime(CONFIG_DIR_REARM_MS);
+      expect(watchDirCallbacks.has(agents())).toBe(true);
+      vi.advanceTimersByTime(500);
+      expect(mockSend).toHaveBeenCalledWith('config:changed');
+    });
+
+    it('re-arms a dir whose watcher errored (deleted, then recreated)', () => {
+      const errorHandlers = new Map<string, () => void>();
+      vi.mocked(fs.watch as unknown as (dirPath: string, opts: unknown, cb: unknown) => unknown)
+        .mockImplementation((dirPath: string, _opts: unknown, cb: unknown) => {
+          watchDirCallbacks.set(n(String(dirPath)), cb as () => void);
+          const w = { close: mockClose, on: vi.fn((ev: string, h: () => void) => { if (ev === 'error') errorHandlers.set(n(String(dirPath)), h); return w; }) };
+          return w as any;
+        });
+      vi.mocked(fs.watch).mockClear();
+      startConfigWatcher(createMockWin(), '/proj', 'claude');
+      const before = vi.mocked(fs.watch).mock.calls.filter((c) => n(String(c[0])) === agents()).length;
+      expect(before).toBe(1);
+
+      vi.mocked(fs.existsSync).mockImplementation((p) => n(String(p)) !== agents());
+      errorHandlers.get(agents())!();      // dir deleted
+      expect(mockClose).toHaveBeenCalled();
+      vi.advanceTimersByTime(CONFIG_DIR_REARM_MS);
+      expect(vi.mocked(fs.watch).mock.calls.filter((c) => n(String(c[0])) === agents())).toHaveLength(1);
+
+      vi.mocked(fs.existsSync).mockReturnValue(true); // recreated
+      vi.advanceTimersByTime(CONFIG_DIR_REARM_MS);
+      expect(vi.mocked(fs.watch).mock.calls.filter((c) => n(String(c[0])) === agents())).toHaveLength(2);
+    });
+
+    it('stop clears the re-arm timer', () => {
+      vi.mocked(fs.existsSync).mockReturnValue(false);
+      startConfigWatcher(createMockWin(), '/proj', 'claude');
+      stopConfigWatcher();
+      vi.mocked(fs.watch).mockClear();
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.advanceTimersByTime(CONFIG_DIR_REARM_MS * 3);
+      expect(fs.watch).not.toHaveBeenCalled();
+    });
   });
 });

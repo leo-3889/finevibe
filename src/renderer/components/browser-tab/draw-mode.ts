@@ -45,6 +45,8 @@ export function dismissDraw(instance: BrowserTabInstance): void {
 
 /** @internal Exported for testing */
 export function hideDrawError(instance: BrowserTabInstance): void {
+  clearTimeout(instance.drawErrorTimer);
+  instance.drawErrorTimer = undefined;
   instance.drawErrorEl.style.display = 'none';
   instance.drawErrorEl.textContent = '';
 }
@@ -53,7 +55,8 @@ export function hideDrawError(instance: BrowserTabInstance): void {
 export function showDrawError(instance: BrowserTabInstance, message: string): void {
   instance.drawErrorEl.textContent = message;
   instance.drawErrorEl.style.display = 'block';
-  setTimeout(() => hideDrawError(instance), 4000);
+  clearTimeout(instance.drawErrorTimer);
+  instance.drawErrorTimer = setTimeout(() => hideDrawError(instance), 4000);
 }
 
 /** @internal Exported for testing */

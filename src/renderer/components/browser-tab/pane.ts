@@ -834,6 +834,7 @@ export function destroyBrowserTabPane(sessionId: string): void {
   instances.delete(sessionId);
   // P2-68: stop in-flight async setup (getPreloadPath) from arming the guest.
   instance.destroyed = true;
+  clearTimeout(instance.drawErrorTimer);
 
   document.removeEventListener('mousedown', instance.viewportOutsideClickHandler);
   try { dismissSendMenu(instance); } catch { /* menu already torn down */ }

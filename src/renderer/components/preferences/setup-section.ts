@@ -103,13 +103,21 @@ async function fetchProviderStatuses(ctx: PreferencesContext): Promise<ProviderS
 
 /** On-open badge check — independent of rendering the Setup section. */
 export async function updateSetupBadge(ctx: PreferencesContext): Promise<void> {
-  const results = await fetchProviderStatuses(ctx);
-  ctx.setSetupBadge(results.some(hasProviderIssue));
+  try {
+    const results = await fetchProviderStatuses(ctx);
+    ctx.setSetupBadge(results.some(hasProviderIssue));
+  } catch (err) {
+    console.warn('setup badge check failed:', err);
+  }
 }
 
 export function createSetupSection(ctx: PreferencesContext): SectionController {
   async function fixAndRerender(providerId?: ProviderId, projectPath?: string) {
-    await window.finevibe.settings.reinstall(providerId, undefined, projectPath);
+    try {
+      await window.finevibe.settings.reinstall(providerId, undefined, projectPath);
+    } catch (err) {
+      console.warn(`reinstall failed for ${providerId ?? 'all providers'}:`, err);
+    }
     ctx.rerenderSection('setup');
   }
 

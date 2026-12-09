@@ -69,3 +69,13 @@ describe('installLogFile', () => {
     expect(io.appendFileSync).not.toHaveBeenCalled();
   });
 });
+
+describe('reinstall (OPEN-65)', () => {
+  it('a second install does not tee each line twice', () => {
+    installLogFile('/logs');
+    installLogFile('/logs'); // already enabled: no-op
+    io.appendFileSync.mockClear();
+    console.error('once');
+    expect(io.appendFileSync).toHaveBeenCalledTimes(1);
+  });
+});

@@ -203,7 +203,7 @@ vi.mock('./claude-keychain', autoStub);
 vi.mock('../shared/token-estimate', autoStub);
 
 import {
-  registerIpcHandlers, uidScopedTempDir,
+  registerIpcHandlers, uidScopedTempDir, CLI_SESSION_ID_RE,
 } from './ipc-handlers';
 // Row 26 slice 5: the fs gates, consent cache and enumeration caches moved to
 // ipc/fs-domains.ts with the fs:* handlers; the tests reach them there (the
@@ -514,6 +514,11 @@ describe('fs:trashItem / fs:showInFolder shell wiring', () => {
   });
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('refuses to trash the project root itself (OPEN-58)', async () => {
+    expect(await handlers.get('fs:trashItem')!({}, root)).toEqual({ ok: false, error: expect.stringContaining('project folder') });
+    expect(shell.trashItem).not.toHaveBeenCalled();
   });
 
   it('surfaces an EXDEV trash rejection to the caller as { ok:false, error }', async () => {
@@ -901,6 +906,22 @@ describe('pty launch path gate (P1-15)', () => {
       expect(fakeWin.webContents.send).toHaveBeenCalledWith('pty:exit', 'ui-1', 1, undefined, SPAWN_REJECTED_EXIT_REASON, undefined);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['../../etc/x', '/abs/transcript.jsonl', '--dangerously-skip-permissions', '.hidden', 'a b', ''])(
+    'refuses a malformed conversation id %j before any side effect (OPEN-58)',
+    async (bad) => {
+      await create('ui-1', bad, { isResume: true, providerId: 'claude' });
+      expect(mockSpawnPty).not.toHaveBeenCalled();
+      expect(fakeWin.webContents.send).toHaveBeenCalledWith('pty:data', 'ui-1', expect.stringContaining('conversation id'));
+      expect(fakeWin.webContents.send).toHaveBeenCalledWith('pty:exit', 'ui-1', 1, undefined, SPAWN_REJECTED_EXIT_REASON, undefined);
+    },
+  );
+
+  it('accepts the id shapes the providers use (OPEN-58)', () => {
+    for (const ok of ['3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f', '01HZX3Q9V8K7M6N5P4R3S2T1', 'rollout-2026-01-01T10:00:00-abc']) {
+      expect(CLI_SESSION_ID_RE.test(ok)).toBe(true);
     }
   });
 
@@ -3291,6 +3312,34 @@ describe('P2-110: the five channels the coverage map overclaimed', () => {
 
     await handlers.get('app:openExternal')!({}, 'https://example.com/x');
     expect(spy).toHaveBeenCalledWith('https://example.com/x');
+    // OPEN-58b: what opens is the validated serialization, not the raw string.
+    await handlers.get('app:openExternal')!({}, '  https://example.com/a b\t');
+    expect(spy).toHaveBeenLastCalledWith('https://example.com/a%20b');
+  });
+
+  it('mcp:addServer refuses a project scope outside every known project (OPEN-58)', () => {
+    expect(handlers.get('mcp:addServer')!({}, 'srv', { command: 'x' }, 'project', '/not/a/project'))
+      .toEqual({ success: false, error: 'Path is not within a known project' });
+    expect(handlers.get('mcp:addServer')!({}, 'srv', { command: 'x' }, 'project', undefined))
+      .toEqual({ success: false, error: 'Path is not within a known project' });
+  });
+
+  it('git:openInEditor refuses a file Windows would execute (OPEN-58)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-openexe-'));
+    try {
+      knownPaths.push(root);
+      platformState.os = 'win32';
+      for (const f of ['run.bat', 'tool.EXE', 'x.ps1', 'a.lnk']) {
+        expect(await handlers.get('git:openInEditor')!({}, root, f)).toMatch(/would run/);
+      }
+      expect(shell.openPath).not.toHaveBeenCalled();
+      platformState.os = 'linux';
+      await handlers.get('git:openInEditor')!({}, root, 'run.bat');
+      expect(shell.openPath).toHaveBeenCalledWith(path.join(root, 'run.bat'));
+    } finally {
+      platformState.os = 'win32';
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('app:getBrowserPreloadPath resolves to the browser-tab preload next to the build', () => {

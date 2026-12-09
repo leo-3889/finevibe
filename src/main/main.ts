@@ -20,6 +20,7 @@ import { isMac, isWin, shouldDisableHardwareAcceleration } from './platform';
 import { APP_INDEX_URL, installAppScheme, isAppDocumentUrl, registerAppScheme } from './app-scheme';
 import { isCloseConfirmed, setCloseConfirmed } from './close-state';
 import { pinWebviewGuest } from './webview-guest-pin';
+import { createRendererCrashHandler } from './renderer-crash';
 import type { CliProvider } from './providers/provider';
 import { isHttpUrl } from '../shared/url';
 import { migrateLegacyUserData, retireLegacyUserData } from './userdata-migration';
@@ -169,10 +170,28 @@ function createWindow(): void {
   loadRenderer();
 
   // C4S-08: a renderer-process death (crash, OOM, GPU-loss kill) used to
-  // leave a dead frame until the user restarted. Reload the same entry on
-  // any non-clean exit.
+  // leave a dead frame until the user restarted. OPEN-40: reload, but at most
+  // RENDERER_RELOAD_LIMIT times per window, log each death, and stop every
+  // PTY first so no CLI keeps running without a tab (renderer-crash.ts).
+  const win = mainWindow;
+  const onRendererGone = createRendererCrashHandler({
+    log: (line) => console.error(line),
+    killAllPtys,
+    reload: loadRenderer,
+    quit: () => app.quit(),
+    notify: (message) => {
+      void dialog.showMessageBox(win, { type: 'warning', title: 'FineVibe', message }).catch(() => {});
+    },
+    askReload: async (message) => {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'error', title: 'FineVibe', message, buttons: ['Reload', 'Quit'], defaultId: 0, cancelId: 1, noLink: true,
+      });
+      return response === 0;
+    },
+    isWindowAlive: () => !win.isDestroyed(),
+  });
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    if (details.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) loadRenderer();
+    void onRendererGone(details).catch((err: unknown) => console.error('[renderer] crash handling failed', err));
   });
 
   // Open external links in default browser instead of inside the app

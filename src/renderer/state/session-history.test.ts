@@ -233,40 +233,44 @@ describe('archiveSession via removeSession()', () => {
     expect(appState.getSessionHistory(project.id)).toHaveLength(0);
   });
 
-  it('keeps one row per session lifecycle sharing a cliSessionId', () => {
+  it('keeps ONE row per conversation across resume -> close -> resume -> close (OPEN-37)', () => {
     const project = addProject();
     const session = appState.addSession(project.id, 'S1')!;
     activateSession(project.id, session.id, 'cli-abc');
     appState.removeSession(project.id, session.id);
     expect(appState.getSessionHistory(project.id)).toHaveLength(1);
+    const rowId = appState.getSessionHistory(project.id)[0].id;
 
-    // Resume and close again: the resumed tab is its own lifecycle with its own row.
-    const resumed = appState.resumeFromHistory(project.id, appState.getSessionHistory(project.id)[0].id)!;
-    appState.removeSession(project.id, resumed.id);
+    // Resuming re-opens the conversation's row; closing finalizes that same row.
+    for (let i = 0; i < 2; i++) {
+      const resumed = appState.resumeFromHistory(project.id, rowId)!;
+      expect(appState.getSessionHistory(project.id)).toHaveLength(1);
+      expect(appState.getSessionHistory(project.id)[0].state).toBe('active');
+      appState.removeSession(project.id, resumed.id);
+    }
     const history = appState.getSessionHistory(project.id);
-    expect(history).toHaveLength(2);
-    expect(history.every((a) => a.cliSessionId === 'cli-abc' && a.state === 'closed')).toBe(true);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ id: rowId, cliSessionId: 'cli-abc', state: 'closed' });
   });
 
-  it('records cost on the resumed lifecycle row', () => {
+  it('records cost on the resumed conversation row', () => {
     const project = addProject();
     const session = appState.addSession(project.id, 'S1')!;
     activateSession(project.id, session.id, 'cli-abc');
     appState.removeSession(project.id, session.id);
     expect(appState.getSessionHistory(project.id)[0].cost).toBeNull();
 
-    // Resume with cost data — the cost lands on the resumed row, not the original.
+    // Resume with cost data — the cost lands on the conversation's one row.
     const resumed = appState.resumeFromHistory(project.id, appState.getSessionHistory(project.id)[0].id)!;
     mockCostData();
     appState.removeSession(project.id, resumed.id);
     const history = appState.getSessionHistory(project.id);
-    expect(history).toHaveLength(2);
-    expect(history[0].cost).toBeNull();
-    expect(history[1].cost).not.toBeNull();
-    expect(history[1].cost!.totalCostUsd).toBe(0.42);
+    expect(history).toHaveLength(1);
+    expect(history[0].cost).not.toBeNull();
+    expect(history[0].cost!.totalCostUsd).toBe(0.42);
   });
 
-  it('records the renamed name on the resumed lifecycle row', () => {
+  it('records the renamed name on the resumed conversation row', () => {
     const project = addProject();
     const session = appState.addSession(project.id, 'Original')!;
     activateSession(project.id, session.id, 'cli-abc');
@@ -276,9 +280,8 @@ describe('archiveSession via removeSession()', () => {
     appState.renameSession(project.id, resumed.id, 'Renamed');
     appState.removeSession(project.id, resumed.id);
     const history = appState.getSessionHistory(project.id);
-    expect(history).toHaveLength(2);
-    expect(history[0].name).toBe('Original');
-    expect(history[1].name).toBe('Renamed');
+    expect(history).toHaveLength(1);
+    expect(history[0].name).toBe('Renamed');
   });
 
   it('caps history at 500 entries', () => {
@@ -805,8 +808,9 @@ describe('resumeFromHistorySafe()', () => {
     const resumed = await appState.resumeFromHistorySafe(project.id, archived.id);
     expect(resumed).toBeDefined();
     expect(resumed!.cliSessionId).toBe('cli-exists');
-    // The resumed tab owns a new active row alongside the closed original.
-    expect(appState.getSessionHistory(project.id)).toHaveLength(2);
+    // The resumed tab re-opens the conversation's row (OPEN-37).
+    expect(appState.getSessionHistory(project.id)).toHaveLength(1);
+    expect(appState.getSessionHistory(project.id)[0]).toMatchObject({ id: archived.id, state: 'active', liveSessionId: resumed!.id });
   });
 
   it('marks the stale row transcriptAvailable=false, persists and emits transcript-missing instead of deleting', async () => {
@@ -887,10 +891,10 @@ describe('renameSession() history sync', () => {
 
     const resumed = appState.resumeFromHistory(project.id, appState.getSessionHistory(project.id)[0].id)!;
     appState.renameSession(project.id, resumed.id, 'Updated');
-    // A live tab renames its own (active) row; closed rows are immutable history.
+    // A live tab renames its own (active) row: the conversation's one row.
     const history = appState.getSessionHistory(project.id);
-    expect(history.find((a) => a.state === 'active')!.name).toBe('Updated');
-    expect(history[0].name).toBe('Original');
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ state: 'active', name: 'Updated' });
   });
 
   it('emits history-changed on rename', () => {

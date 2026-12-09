@@ -93,7 +93,8 @@ export interface FinevibeApi {
     stageFile(path: string, file: string): Promise<void>;
     unstageFile(path: string, file: string): Promise<void>;
     discardFile(path: string, file: string, area: string): Promise<void>;
-    openInEditor(path: string, file: string): Promise<void>;
+    /** Resolves to "" when opened, or the reason it was not (shell.openPath / OPEN-58e). */
+    openInEditor(path: string, file: string): Promise<string>;
     listBranches(path: string): Promise<{ name: string; current: boolean }[]>;
     checkoutBranch(path: string, branch: string): Promise<void>;
     createBranch(path: string, branch: string): Promise<void>;

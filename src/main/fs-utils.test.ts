@@ -84,11 +84,20 @@ describe('expandUserPath', () => {
 });
 
 describe('expandUserPath Windows %VAR% expansion', () => {
-  const ENV = 'FINEVIBE_TEST_ENV';
+  // An allowlisted path variable (OPEN-58g); its real value is restored after.
+  const ENV = 'LOCALAPPDATA';
+  const saved = process.env[ENV];
   beforeEach(() => { delete process.env[ENV]; });
   afterEach(() => {
-    delete process.env[ENV];
+    if (saved === undefined) delete process.env[ENV]; else process.env[ENV] = saved;
+    delete process.env.FINEVIBE_TEST_SECRET;
     platformStub.isWin = false;
+  });
+
+  it('leaves a variable outside the path allowlist literal, so no secret leaves main (OPEN-58)', () => {
+    platformStub.isWin = true;
+    process.env.FINEVIBE_TEST_SECRET = 'sk-secret';
+    expect(expandUserPath('%FINEVIBE_TEST_SECRET%\\x')).toBe('%FINEVIBE_TEST_SECRET%\\x');
   });
 
   it('leaves %VAR% literal on POSIX (POSIX shells expand before main sees the path)', () => {
@@ -384,9 +393,11 @@ describe('resolveUserPath', () => {
 });
 
 describe('resolveUserPath Windows spellings', () => {
-  const ENV = 'FINEVIBE_TEST_ENV';
+  // An allowlisted path variable (OPEN-58g); its real value is restored after.
+  const ENV = 'APPDATA';
+  const saved = process.env[ENV];
   afterEach(() => {
-    delete process.env[ENV];
+    if (saved === undefined) delete process.env[ENV]; else process.env[ENV] = saved;
     platformStub.isWin = false;
   });
 
