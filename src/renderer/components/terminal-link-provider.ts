@@ -1,6 +1,7 @@
 import type { ILinkProvider, ILink, IBufferRange, Terminal } from '@xterm/xterm';
 import { openFileReaderChecked } from '../open-file-reader.js';
 import { openExternal } from '../open-external.js';
+import { isMac } from '../platform.js';
 
 // Matches GitHub issue/PR references like #123
 const GITHUB_REF_RE = /#(\d+)/g;
@@ -86,7 +87,9 @@ export class FilePathLinkProvider implements ILinkProvider {
         range,
         text: fullMatchText,
         activate: (event: MouseEvent, _text: string) => {
-          if (!event.metaKey) return;
+          // OPEN-67: the platform's link modifier - Cmd on macOS, Ctrl elsewhere
+          // (metaKey on Windows/Linux is the Win/Super key, which never reaches here).
+          if (!(isMac ? event.metaKey : event.ctrlKey)) return;
           // Paths scraped from terminal output go stale constantly (deleted
           // files, a different cwd), so validate before opening — see
           // openFileReaderChecked for why opening first is not recoverable.

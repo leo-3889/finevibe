@@ -8,14 +8,22 @@ export function initInsightAlert(): void {
   onAlert((projectId, results) => {
     const result = results[0];
     if (!result) return;
-    requestAnimationFrame(() => showInsightBanner(projectId, result));
+    requestAnimationFrame(() => {
+      // OPEN-68: the banner renders over the ACTIVE session's pane, so an
+      // alert for a project the user has switched away from would sit on an
+      // unrelated session. Show it only while its own project is in front.
+      if (appState.activeProject?.id !== projectId) return;
+      showInsightBanner(projectId, result);
+    });
   });
 }
 
-function handleInsightAction(result: InsightResult): void {
+function handleInsightAction(projectId: string, result: InsightResult): void {
   if (!result.action) return;
 
-  const project = appState.activeProject;
+  // OPEN-68: act on the project that raised the alert, never on whichever
+  // project happens to be active when the button is clicked.
+  const project = appState.projects.find((p) => p.id === projectId);
   if (!project) return;
 
   const session = appState.addPlanSession(project.id, 'Fix Pre-Context');
@@ -32,7 +40,7 @@ function showInsightBanner(projectId: string, result: InsightResult): void {
     message: result.description,
     cta: result.action ? {
       label: result.action.label,
-      onClick: () => handleInsightAction(result),
+      onClick: () => handleInsightAction(projectId, result),
     } : undefined,
     onDismiss: () => dismissInsight(projectId, result.id),
   });

@@ -798,6 +798,7 @@
       "exportSaved": "Export saved: {path}",
       "exportFailed": "Export failed: {err}",
       "resume": "Resume",
+      "resumeWithProvider": "Resume with {provider}",
       "transcriptMissing": "Transcript no longer on disk",
       "transcriptMissingToast": "Can't resume \"{name}\": its transcript is no longer on disk.",
       "removeFromHistory": "Remove from history",

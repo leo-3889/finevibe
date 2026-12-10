@@ -3,11 +3,14 @@ import type { ILink, Terminal } from '@xterm/xterm';
 
 const openFileReaderChecked = vi.fn();
 vi.mock('../open-file-reader.js', () => ({ openFileReaderChecked }));
+const { mockPlatform } = vi.hoisted(() => ({ mockPlatform: { isMac: true } }));
+vi.mock('../platform.js', () => ({ get isMac() { return mockPlatform.isMac; } }));
 
 const { FilePathLinkProvider } = await import('./terminal-link-provider.js');
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockPlatform.isMac = true;
   openFileReaderChecked.mockResolvedValue(true);
 });
 
@@ -25,9 +28,10 @@ function linksFor(lineText: string): ILink[] {
   return links ?? [];
 }
 
-// The provider only reads `metaKey`, so a literal keeps this suite DOM-free.
-const cmdClick = { metaKey: true } as MouseEvent;
-const plainClick = { metaKey: false } as MouseEvent;
+// The provider only reads `metaKey`/`ctrlKey`, so literals keep this suite DOM-free.
+const cmdClick = { metaKey: true, ctrlKey: false } as MouseEvent;
+const ctrlClick = { metaKey: false, ctrlKey: true } as MouseEvent;
+const plainClick = { metaKey: false, ctrlKey: false } as MouseEvent;
 
 describe('FilePathLinkProvider', () => {
   it('routes a cmd+click through the checked opener instead of opening blind', () => {
@@ -50,6 +54,23 @@ describe('FilePathLinkProvider', () => {
   it('ignores a plain click', () => {
     const [link] = linksFor('see src/foo/bar.ts');
     link.activate(plainClick, link.text);
+    expect(openFileReaderChecked).not.toHaveBeenCalled();
+  });
+
+  // OPEN-67: on Windows/Linux the link modifier is Ctrl; metaKey there is the
+  // Win/Super key, so a metaKey-only check made file links unopenable.
+  it('opens on ctrl+click and ignores the meta key off macOS', () => {
+    mockPlatform.isMac = false;
+    const [link] = linksFor('see src/foo/bar.ts:7');
+    link.activate(cmdClick, link.text);
+    expect(openFileReaderChecked).not.toHaveBeenCalled();
+    link.activate(ctrlClick, link.text);
+    expect(openFileReaderChecked).toHaveBeenCalledWith('p1', 'src/foo/bar.ts', 7);
+  });
+
+  it('ignores ctrl+click on macOS (Cmd is the link modifier there)', () => {
+    const [link] = linksFor('see src/foo/bar.ts');
+    link.activate(ctrlClick, link.text);
     expect(openFileReaderChecked).not.toHaveBeenCalled();
   });
 
