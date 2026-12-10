@@ -13,12 +13,13 @@ import { startPiBoltSessionWatcher, registerPendingPiBoltSession, unregisterPiBo
  *
  * So the only deltas from Pi are its name and its search corpus (row 27
  * collapsed the two 250-line clones onto providers/pi-compatible-provider.ts):
- *  - its own per-launch base `pi-bolt-sessions`, so FineVibe-launched Pi-Bolt
- *    sessions stay owned distinctly from Pi launches;
+ *  - its own per-launch base `pi-bolt-sessions` (FineVibe's per-tab files and
+ *    pre-move transcripts); its new transcripts go to the shared Pi store;
  *  - `discoverSharedRoots: false` — enumerating the shared `~/.pi/agent` tree
  *    here would double-list Pi's corpus (the Pi provider owns it), so
- *    Pi-Bolt's global-search corpus is ONLY the launches this app created,
- *    while a terminal Pi-Bolt run stays attributed to the Pi provider
+ *    Pi-Bolt's global-search corpus is ONLY its pre-move launch dirs, while
+ *    every Pi-Bolt transcript in the shared store (a FineVibe tab's since the
+ *    move to the CLI default store, or a terminal run) is listed by the Pi provider
  *    (docs/provider-contracts.md "Known limits").
  *  - Plan mode: permanent non-support, inherited from the Pi author's
  *    explicit non-goal verbatim (it is a Pi fork).
@@ -36,7 +37,8 @@ export class PiBoltProvider extends createPiCompatibleProvider({
   sessionsRoot: piSessionsRoot,
   mcpConfigDir: piAgentDir,
   readTitle: readTranscriptTitleWithSessionInfoSync,
-  pinsSessionId: true,
+  readsSettingsSessionDir: true,
+  copiesLegacyTranscripts: true,
   resumeFlag: '--session',
   discoverSharedRoots: false,
 }) {}

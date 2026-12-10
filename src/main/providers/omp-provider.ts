@@ -10,9 +10,10 @@ import { startOmpSessionWatcher, registerPendingOmpSession, unregisterOmpSession
  *  - Binary `omp`, agent tree `~/.omp/agent` (it honors Pi's
  *    PI_CODING_AGENT_DIR), transcripts in `<agentDir>/sessions`, and its own
  *    `OMP_PROFILE` selector on top of Pi's (`extraEnvKeysToRemove`).
- *  - No `--session-id` flag: the CLI generates the id, so a fresh launch is
- *    owned by its exclusive `--session-dir` alone and the watcher adopts the
- *    first transcript that appears there. Resumes use `--resume <path|id>`.
+ *  - No `--session-id` flag: the CLI generates the id and the session-report
+ *    extension names it (`session_start`, then `session_switch` on `/new`).
+ *    Only the PI_CODING_AGENT_SESSION_DIR override applies (no settings.json).
+ *    Resumes use `--resume <path|id>`.
  *  - Config is `config.yml` (YAML): nothing the ProviderConfig shape can
  *    surface without a parser, so `mcpConfigDir` stays unset, which also
  *    clears the `configReading` capability.
@@ -46,7 +47,8 @@ export class OmpProvider extends createPiCompatibleProvider({
   sessionsRoot: ompSessionsRoot,
   mcpConfigDir: undefined,
   readTitle: readTranscriptTitleSync,
-  pinsSessionId: false,
+  readsSettingsSessionDir: false,
+  copiesLegacyTranscripts: false,
   resumeFlag: '--resume',
   discoverSharedRoots: true,
   extraEnvKeysToRemove: ['OMP_PROFILE'],

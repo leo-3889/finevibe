@@ -15,6 +15,9 @@ import type { Stats, ReadStream } from 'fs';
 
 const profiles = vi.hoisted(() => ({ list: [] as Array<{ id: string; providerId: string; configDir: string }> }));
 
+// P4 copy markers are covered in pi-compatible-provider.test; the fs mock
+// here answers existsSync=true, which would read every dir as copied.
+vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null }));
 vi.mock('fs', () => ({
   existsSync: vi.fn(() => true),
   readdirSync: vi.fn(),
@@ -104,33 +107,48 @@ function mockAsyncHeader(firstLine: string): void {
 }
 
 describe('PiBoltProvider.getTranscriptPath()', () => {
-  it('resolves the launch dir first (flat layout, authoritative cwd)', () => {
+  it('prefers the CLI store over a legacy launch dir: the P4 copy is the live transcript', () => {
     const sessionDir = path.join(BASE, 'ui-pb1');
-    mockReaddirSync.mockReturnValueOnce([FILE_NAME, 'notes.txt'] as any);
+    mockReaddirSync
+      .mockReturnValueOnce(['--C--Users-me--'] as any) // shared sessions/
+      .mockReturnValueOnce([FILE_NAME] as any); // project dir
     mockSyncHeader(header(SID, 'C:\\Users\\me'));
 
     const p = new PiBoltProvider().getTranscriptPath(SID, 'C:\\Users\\me', undefined, sessionDir);
-    expect(p).toBe(path.join(sessionDir, FILE_NAME));
-    // The exclusive dir answered: the shared Pi tree was never walked.
-    expect(mockReaddirSync).toHaveBeenCalledTimes(1);
+    expect(p).toContain(FILE_NAME);
+    expect(p).not.toContain('pi-bolt-sessions');
+    // The store answered: the legacy dir was never listed.
+    expect(mockReaddirSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to the legacy launch dir when the store has no copy (OMP, or not copied yet)', () => {
+    const sessionDir = path.join(BASE, 'ui-pb3');
+    mockExistsSync.mockReturnValueOnce(false); // no shared sessions/ root
+    mockReaddirSync.mockReturnValueOnce([FILE_NAME, 'notes.txt'] as any); // flat launch dir
+    mockSyncHeader(header(SID, 'C:\\Users\\me'));
+
+    expect(new PiBoltProvider().getTranscriptPath(SID, 'C:\\Users\\me', undefined, sessionDir))
+      .toBe(path.join(sessionDir, FILE_NAME));
   });
 
   it('resolves a cwd-mismatched file in the exclusive launch dir (a moved project keeps working)', () => {
     const sessionDir = path.join(BASE, 'ui-pb2');
+    mockExistsSync.mockReturnValueOnce(false); // no shared sessions/ root
     mockReaddirSync.mockReturnValueOnce([FILE_NAME] as any); // flat launch dir
     mockSyncHeader(header(SID, 'C:\\Users\\elsewhere'));
 
     // The launch dir is named after the FineVibe session id, so only that session
     // ever wrote into it: the id in the filename is the ownership proof, and a cwd
-    // check on top could only freeze a project that was moved or renamed (icon AND
-    // title stalled behind a 2 s-to-60 s resolve backoff).
+    // check on top could only freeze a project that was moved or renamed.
     const p = new PiBoltProvider().getTranscriptPath(SID, 'C:\\Users\\me', undefined, sessionDir);
     expect(p).toContain(FILE_NAME);
   });
 
   it('still refuses a cwd-mismatched file in the SHARED tree', () => {
     const sessionDir = path.join(BASE, 'ui-pb2b');
-    mockExistsSync.mockReturnValueOnce(false); // no launch dir
+    mockExistsSync
+      .mockReturnValueOnce(true) // shared sessions/ root
+      .mockReturnValueOnce(false); // no launch dir
     mockReaddirSync
       .mockReturnValueOnce(['--C--Users-elsewhere--'] as any) // shared sessions/
       .mockReturnValueOnce([FILE_NAME] as any); // a project dir that is not ours
@@ -139,20 +157,6 @@ describe('PiBoltProvider.getTranscriptPath()', () => {
     // The shared ~/.pi/agent tree has no exclusivity, so the cwd rule still guards
     // it: another project's transcript is never adopted by id alone.
     expect(new PiBoltProvider().getTranscriptPath(SID, 'C:\\Users\\me', undefined, sessionDir)).toBeNull();
-  });
-
-  it('falls back to the shared Pi tree when the launch dir misses (Pi-Bolt shares ~/.pi/agent)', () => {
-    const sessionDir = path.join(BASE, 'ui-pb3');
-    mockExistsSync.mockReturnValueOnce(false); // launch dir absent
-    mockReaddirSync
-      .mockReturnValueOnce(['--C--Users-me--'] as any) // shared sessions/
-      .mockReturnValueOnce([FILE_NAME] as any); // project dir
-    mockSyncHeader(header(SID, 'C:\\Users\\me'));
-
-    const p = new PiBoltProvider().getTranscriptPath(SID, 'C:\\Users\\me', undefined, sessionDir);
-    expect(p).not.toBeNull();
-    expect(p).toContain(FILE_NAME);
-    expect(p).not.toContain('pi-bolt-sessions');
   });
 });
 

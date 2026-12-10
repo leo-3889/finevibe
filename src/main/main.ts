@@ -430,6 +430,24 @@ function runPreIpcBootSweeps(): void {
   // enumeration-cache TTL sweep on every daily tick.
   startSessionRetentionSweeps(sweepEnumerationCaches);
   initProviders();
+  // P4: copy Pi/Pi-Bolt transcripts from the legacy per-launch dirs into the
+  // CLI's own store (copy-only, idempotent, marked per dir). Sequential and
+  // off the boot path; a resume that needs a not-yet-copied file copies it
+  // itself (pi-compatible-provider onSessionResumed).
+  setImmediate(() => {
+    void (async () => {
+      for (const provider of getAllProviders()) {
+        try {
+          const r = await provider.copyLegacyTranscripts?.();
+          if (r && (r.copied || r.pending)) {
+            console.log(`[legacy-copy] ${provider.meta.id}: ${r.copied} transcript(s) copied, ${r.dirs} dir(s) done, ${r.pending} pending`);
+          }
+        } catch (err) {
+          console.warn(`[legacy-copy] ${provider.meta.id} failed:`, err);
+        }
+      }
+    })();
+  });
   markBoot('sweeps');
 }
 

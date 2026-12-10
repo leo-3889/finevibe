@@ -9,7 +9,8 @@ import {
   readTranscriptTitleWithSessionInfoSync,
   transcriptStatusFromTail,
   readTranscriptStatusSync,
-  seedLaunchTranscript,
+  sessionDirOverride,
+  findTranscriptPathInFlatDir,
   sessionExitReasonFromTail,
   readSessionExitReasonSync,
   findTranscriptPathSync,
@@ -489,40 +490,77 @@ describe('readSessionExitReasonSync', () => {
   });
 });
 
-describe('seedLaunchTranscript', () => {
-  it('writes a header the CLI lookup and the watcher accept, exactly once', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-seed-'));
+describe('sessionDirOverride', () => {
+  const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-override-'));
+
+  it('is undefined when nothing is set: the CLI default per-cwd store applies', () => {
+    const agent = tmp();
     try {
-      seedLaunchTranscript(dir, 'a2ca84bd-a54d-45ff-a407-cf4f62c2c9c2', dir);
-      const names = fs.readdirSync(dir);
-      expect(names).toHaveLength(1);
-      // Watcher filename contract: <ISO ts with :. as ->_<id>.jsonl
-      expect(names[0]).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_a2ca84bd-a54d-45ff-a407-cf4f62c2c9c2\.jsonl$/);
-      const seeded = path.join(dir, names[0]);
-      // CLI lookup contract: header line with matching id and cwd.
-      const header = readSessionHeaderSync(seeded);
-      expect(header).toMatchObject({
-        id: 'a2ca84bd-a54d-45ff-a407-cf4f62c2c9c2',
-        cwd: path.resolve(dir),
-      });
-      // Audit 109v (accepted limit): the version is the pinned CLI constant, not
-      // a probed value — bump SEED_SESSION_VERSION with the CLI's
-      // CURRENT_SESSION_VERSION. Asserted as the LITERAL the docs name, so a
-      // silent constant bump (and the doc drift it causes) fails here.
-      expect(JSON.parse(fs.readFileSync(seeded, 'utf8').split('\n')[0]).version).toBe(3);
-      // wx: a seed never clobbers an existing transcript file.
-      // Pin the clock to the first seed's timestamp (parsed from the
-      // filename) so the second seed computes the same filename.
-      const seededAt = Date.parse(
-        names[0].slice(0, names[0].indexOf('_')).replace(/T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/, 'T$1:$2:$3.$4Z'));
-      vi.useFakeTimers();
-      vi.setSystemTime(seededAt);
-      try {
-        expect(() => seedLaunchTranscript(dir, 'a2ca84bd-a54d-45ff-a407-cf4f62c2c9c2', dir)).toThrow();
-        expect(fs.readdirSync(dir)).toHaveLength(1);
-      } finally {
-        vi.useRealTimers();
-      }
+      expect(sessionDirOverride(agent, agent, true, {})).toBeUndefined();
+    } finally {
+      fs.rmSync(agent, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers PI_CODING_AGENT_SESSION_DIR over every settings file', () => {
+    const agent = tmp();
+    try {
+      fs.writeFileSync(path.join(agent, 'settings.json'), JSON.stringify({ sessionDir: path.join(agent, 'from-settings') }));
+      expect(sessionDirOverride(agent, agent, true, { PI_CODING_AGENT_SESSION_DIR: path.join(agent, 'from-env') }))
+        .toBe(path.join(agent, 'from-env'));
+    } finally {
+      fs.rmSync(agent, { recursive: true, force: true });
+    }
+  });
+
+  it('reads the project .pi/settings.json before the agent settings.json (Pi settings readers only)', () => {
+    const agent = tmp();
+    const project = tmp();
+    try {
+      fs.writeFileSync(path.join(agent, 'settings.json'), JSON.stringify({ sessionDir: 'global-sessions' }));
+      expect(sessionDirOverride(agent, project, true, {})).toBe(path.join(agent, 'global-sessions'));
+      fs.mkdirSync(path.join(project, '.pi'));
+      fs.writeFileSync(path.join(project, '.pi', 'settings.json'), JSON.stringify({ sessionDir: 'local-sessions' }));
+      expect(sessionDirOverride(agent, project, true, {})).toBe(path.join(project, 'local-sessions'));
+      // OMP reads no settings.json sessionDir: only the env var applies.
+      expect(sessionDirOverride(agent, project, false, {})).toBeUndefined();
+    } finally {
+      fs.rmSync(agent, { recursive: true, force: true });
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('expands a leading ~ to the home dir', () => {
+    expect(sessionDirOverride(os.tmpdir(), undefined, false, { PI_CODING_AGENT_SESSION_DIR: '~/pi-sessions' }))
+      .toBe(path.join(os.homedir(), 'pi-sessions'));
+  });
+
+  it('resolves a relative env value against the project cwd, as the CLI does (audit 2026-12-10)', () => {
+    const project = path.resolve('/proj');
+    expect(sessionDirOverride(os.tmpdir(), project, false, { PI_CODING_AGENT_SESSION_DIR: 'my-sessions' }))
+      .toBe(path.join(project, 'my-sessions'));
+    // Without a cwd (global search) a relative value names no single folder.
+    expect(sessionDirOverride(os.tmpdir(), undefined, false, { PI_CODING_AGENT_SESSION_DIR: 'my-sessions' })).toBeUndefined();
+  });
+
+  it('expands only ~ and ~/..., never ~user', () => {
+    const project = path.resolve('/proj');
+    expect(sessionDirOverride(os.tmpdir(), project, false, { PI_CODING_AGENT_SESSION_DIR: '~bob/x' }))
+      .toBe(path.join(project, '~bob', 'x'));
+  });
+});
+
+describe('findTranscriptPathInFlatDir requireCwd (shared override folder)', () => {
+  it('matches the header cwd only when asked to', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-flat-'));
+    try {
+      const id = 'a2ca84bd-a54d-45ff-a407-cf4f62c2c9c2';
+      const projA = path.join(dir, 'proj-a');
+      fs.writeFileSync(path.join(dir, `2026-12-10T00-00-00-000Z_${id}.jsonl`),
+        JSON.stringify({ type: 'session', version: 3, id, timestamp: 't', cwd: projA }) + '\n');
+      expect(findTranscriptPathInFlatDir(dir, id, path.join(dir, 'proj-b'))).not.toBeNull();
+      expect(findTranscriptPathInFlatDir(dir, id, path.join(dir, 'proj-b'), true)).toBeNull();
+      expect(findTranscriptPathInFlatDir(dir, id, projA, true)).not.toBeNull();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

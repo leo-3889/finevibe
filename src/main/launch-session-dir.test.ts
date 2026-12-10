@@ -112,10 +112,21 @@ describe('launchSessionBaseDir/launchSessionDir', () => {
 });
 
 describe('pruneLaunchSessionDirs()', () => {
-  it('removes a dir whose sidecar, transcripts and dir mtime are all past the window', () => {
-    const dead = makeDir('dead', { createdAt: OLD, transcripts: [OLD], dirMtime: OLD });
+  it('removes a transcript-less dir whose sidecar and dir mtime are both past the window', () => {
+    const dead = makeDir('dead', { createdAt: OLD, dirMtime: OLD });
     expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
     expect(fs.existsSync(dead)).toBe(false);
+  });
+
+  it('P0: keeps a 40-day-old dir holding a transcript (the only copy of the conversation)', () => {
+    // Fail-before: every timestamp past the window, so the sweep deleted the
+    // dir and with it the transcript (these dirs never enter the CLI store).
+    const forty = Date.now() - 40 * DAY_MS;
+    const kept = makeDir('kept', { createdAt: forty, transcripts: [forty], dirMtime: forty });
+    const empty = makeDir('empty', { createdAt: forty, dirMtime: forty });
+    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
+    expect(fs.existsSync(path.join(kept, 'kept.jsonl'))).toBe(true);
+    expect(fs.existsSync(empty)).toBe(false);
   });
 
   it('keeps a dir with a transcript inside the window even when the sidecar is old', () => {
@@ -132,10 +143,16 @@ describe('pruneLaunchSessionDirs()', () => {
   });
 
   it('prunes a pre-sidecar dir (no .finevibe.json) from its dir mtime alone', () => {
-    const legacy = makeDir('legacy', { transcripts: [OLD], dirMtime: OLD });
+    const legacy = makeDir('legacy', { dirMtime: OLD });
     expect(fs.existsSync(path.join(legacy, '.finevibe.json'))).toBe(false);
     expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
     expect(fs.existsSync(legacy)).toBe(false);
+  });
+
+  it('P0: keeps a pre-sidecar dir holding an old transcript', () => {
+    const legacy = makeDir('legacy', { transcripts: [OLD], dirMtime: OLD });
+    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(0);
+    expect(fs.existsSync(path.join(legacy, 'legacy.jsonl'))).toBe(true);
   });
 
   it('keeps an empty dir whose age it cannot establish', () => {
@@ -254,8 +271,13 @@ describe('listLaunchSessionDirs()', () => {
     expect(entries[0].mtimeMs).toBeCloseTo(fs.lstatSync(live).mtimeMs, 0);
   });
 
-  it('drops dirs whose activity is entirely outside the retention window', async () => {
-    makeDir('dead', { createdAt: OLD, transcripts: [OLD], dirMtime: OLD });
+  it('P0: lists a dir holding an old transcript — it is kept, so it stays searchable', async () => {
+    const old = makeDir('old', { createdAt: OLD, transcripts: [OLD], dirMtime: OLD });
+    expect(dirsOf(await listLaunchSessionDirs(base))).toEqual([old]);
+  });
+
+  it('drops transcript-less dirs whose activity is entirely outside the retention window', async () => {
+    makeDir('dead', { createdAt: OLD, dirMtime: OLD });
     const live = makeDir('live', { createdAt: OLD, transcripts: [RECENT], dirMtime: OLD });
     // The dir mtime is old (coarse filesystem, restored backup): the newest
     // transcript mtime keeps the dir visible to search.
@@ -443,6 +465,17 @@ describe('enforceLaunchSessionQuota() (A4)', () => {
     expect(fs.existsSync(dead1)).toBe(false);
     expect(fs.existsSync(dead2)).toBe(false);
     expect(fs.existsSync(young)).toBe(true);
+  });
+
+  it('P0: an over-quota base never evicts a dir holding a transcript', () => {
+    const withTranscript = makeSizedDir('a-transcript', 3000, OLD - 9 * DAY_MS);
+    fs.writeFileSync(path.join(withTranscript, 'conv.jsonl'), '{"type":"session"}\n');
+    fs.utimesSync(path.join(withTranscript, 'conv.jsonl'), new Date(OLD - 9 * DAY_MS), new Date(OLD - 9 * DAY_MS));
+    fs.utimesSync(withTranscript, new Date(OLD - 9 * DAY_MS), new Date(OLD - 9 * DAY_MS));
+    const dead = makeSizedDir('z-dead', 1000, OLD);
+    expect(enforceLaunchSessionQuota(base, 1500)).toBe(1);
+    expect(fs.existsSync(path.join(withTranscript, 'conv.jsonl'))).toBe(true);
+    expect(fs.existsSync(dead)).toBe(false);
   });
 
   it('P1-16: a protected launch dir is never a quota eviction candidate', () => {

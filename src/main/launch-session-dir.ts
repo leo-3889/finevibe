@@ -5,25 +5,31 @@ import { isWin } from './platform';
 import { loadState } from './store';
 
 /**
- * Per-launch session storage for the Pi-compatible CLIs (Pi and OMP).
+ * Per-launch directories for the Pi-compatible CLIs (Pi, Pi-Bolt, OMP).
  *
- * Every Pi/OMP launch gets a directory of its own; the CLI is pointed at it
- * with `--session-dir`, so the transcripts a launch produces can ONLY appear
- * in that directory. That directory is the process-scoped ownership signal
- * the sessions watcher adopts by: a file in the directory belongs to the
- * session that owns the directory — no cwd matching, no timestamp freshness
- * window, no cross-tab ambiguity.
+ * Every launch gets a directory of its own under userData, holding
+ * FineVibe's per-tab files: the `.finevibe.json` sidecar (profile/cwd), the
+ * session-report file the CLI's FineVibe extension appends to
+ * (session-report-extension.ts - the ownership signal the watcher adopts
+ * by), and the Windows `--append-system-prompt` file. The CLI's transcripts
+ * go to its own default store (todos plan "pi-family default session store").
+ *
+ * Until 2026-12-10 the CLI was pointed here with `--session-dir`, so older
+ * dirs also hold transcripts - for many, the only copy. Those stay
+ * discoverable (search, history, resume) and are never pruned (P0).
  *
  * The directory is derived from the UI session id (deterministic), so it
- * survives a restart without any persisted mapping: a resumed tab recomputes
- * the same directory and finds its own transcripts there. A sidecar
- * (`.finevibe.json`) records the launch's profile/cwd so global session
- * search can surface these transcripts with the right profile.
+ * survives a restart without any persisted mapping.
  *
  * Retention: dirs under a base are swept by pruneLaunchSessionDirs() —
  * at most once per base per process, deferred off the spawn path — when
  * EVERY timestamp they expose (sidecar `createdAt`, newest transcript,
- * dir mtime) is older than LAUNCH_SESSION_RETENTION_MS. The sweep NEVER
+ * dir mtime) is older than LAUNCH_SESSION_RETENTION_MS. A dir holding a
+ * `*.jsonl` transcript is NEVER deleted, by the window or by the quota:
+ * these dirs never enter the CLI store, so the transcript is the
+ * conversation's only copy (todos plan "Pi family default session store",
+ * P0). Only transcript-less dirs (aborted launches, sidecar/prompt files)
+ * are collected. The sweep NEVER
  * deletes a dir registered with protectLaunchSessionDir(): a resumed
  * tab's dir is pre-existing and fully expired (its transcript lives in
  * the 30-60-day window), so without that exclusion the sweep scheduled
@@ -234,8 +240,9 @@ function pruneLaunchSessionDirsOnce(base: string): void {
 }
 
 /**
- * Delete per-launch dirs under `base` with no activity inside the retention
- * window. Returns the number removed.
+ * Delete transcript-less per-launch dirs under `base` with no activity inside
+ * the retention window. A dir holding any `*.jsonl` is kept regardless of
+ * age (P0). Returns the number removed.
  *
  * A dir is expired only when EVERY timestamp it exposes is older than the
  * window: the sidecar's `createdAt`, the newest `*.jsonl` mtime, and the dir's
@@ -277,8 +284,10 @@ export function pruneLaunchSessionDirs(base: string, now = Date.now()): number {
     // P1-16: the dir of a live (or just-resumed) launch is never expired —
     // its launch, not its mtimes, owns it.
     if (protectedLaunchDirs.has(launchDirKey(dir))) continue;
-    const created = Date.parse(readLaunchSessionMeta(dir)?.createdAt ?? '');
     const newest = newestTranscriptMtime(dir);
+    // P0: a transcript is the conversation's only copy — never expired.
+    if (newest > 0) continue;
+    const created = Date.parse(readLaunchSessionMeta(dir)?.createdAt ?? '');
     // 0 = "no transcripts" sentinel from newestTranscriptMtime(); a real mtime
     // is always > 0, so it must not read as a (very old) age.
     const ages = [created, newest, dirStat.mtimeMs].filter(a => Number.isFinite(a) && a > 0);
@@ -384,13 +393,16 @@ export function enforceLaunchSessionQuota(
       continue;
     }
     if (!dirStat.isDirectory()) continue;
-    const created = Date.parse(readLaunchSessionMeta(dir)?.createdAt ?? '');
     const newest = newestTranscriptMtime(dir);
-    const ages = [created, newest, dirStat.mtimeMs].filter((a) => Number.isFinite(a) && a > 0);
+    // P0: the quota never evicts a transcript either — over-quota bases
+    // keep their conversations and only shed transcript-less dirs.
+    if (newest > 0) continue;
+    const created = Date.parse(readLaunchSessionMeta(dir)?.createdAt ?? '');
+    const ages = [created, dirStat.mtimeMs].filter((a) => Number.isFinite(a) && a > 0);
     // Deletion requires EVERY timestamp past the window — the exact
     // window-sweep predicate, quota included.
     if (!ages.length || ages.some((a) => a > cutoff)) continue;
-    const age = Number.isFinite(created) ? created : newest > 0 ? newest : dirStat.mtimeMs;
+    const age = Number.isFinite(created) ? created : dirStat.mtimeMs;
     candidates.push({ dir, age, size: dirSizeBytes(dir) });
   }
   candidates.sort((a, b) => a.age - b.age);
@@ -599,11 +611,10 @@ export async function readLaunchSessionMetaCached(sessionDir: string, dirMtimeMs
  * with the lstat mtime the retention gate already paid for (the meta cache
  * key, PA-19).
  *
- * Runs on every global session search, so dirs with no recent activity are
- * filtered here by the same rule pruneLaunchSessionDirs() deletes on: their
- * transcripts are all older than the window, so search could only surface
- * entries retention is about to remove — while paying a stat per dir for
- * thousands of them. All fs calls are async (PA-19): the old readdirSync +
+ * Runs on every global session search. A dir with an in-window mtime, or
+ * holding any transcript, is listed: transcripts are never pruned (P0), so
+ * an old conversation stays searchable. Only transcript-less dirs past the
+ * window are skipped — they have nothing to surface. All fs calls are async (PA-19): the old readdirSync +
  * lstatSync sweep blocked main for hundreds of ms per query.
  */
 export async function listLaunchSessionDirs(base: string, maxAgeMs = LAUNCH_SESSION_RETENTION_MS): Promise<Array<{ dir: string; mtimeMs: number }>> {
@@ -628,7 +639,7 @@ export async function listLaunchSessionDirs(base: string, maxAgeMs = LAUNCH_SESS
         const st = await fs.promises.lstat(dir);
         if (!st.isDirectory()) return null;
         if (st.mtimeMs > cutoff) return { dir, mtimeMs: st.mtimeMs };
-        return (await newestTranscriptMtimeAsync(dir)) > cutoff ? { dir, mtimeMs: st.mtimeMs } : null;
+        return (await newestTranscriptMtimeAsync(dir)) > 0 ? { dir, mtimeMs: st.mtimeMs } : null;
       } catch {
         // Vanished between readdir and stat — skip.
         return null;

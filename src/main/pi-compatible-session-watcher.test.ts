@@ -1,672 +1,245 @@
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { EventEmitter } from 'events';
-vi.mock('fs', () => ({
-  readdirSync: vi.fn(),
-  statSync: vi.fn(),
-  openSync: vi.fn(),
-  readSync: vi.fn(),
-  closeSync: vi.fn(),
-  writeFileSync: vi.fn(),
-  mkdirSync: vi.fn(),
-  watch: vi.fn(),
-}));
-
-vi.mock('os', () => ({
-  homedir: () => '/mock/home',
-  tmpdir: () => '/tmp',
-}));
-
-const electronMock = vi.hoisted(() => ({ windows: [] as { isDestroyed(): boolean }[] }));
-vi.mock('electron', () => ({
-  BrowserWindow: { getAllWindows: () => electronMock.windows },
-}));
-
-const { STATUS_DIR: MOCK_STATUS_DIR } = vi.hoisted(() => {
-  const path = require('path');
-  return { STATUS_DIR: path.join('/tmp', 'finevibe') };
-});
-
-const onAdopted = vi.hoisted(() => vi.fn());
-
-vi.mock('./hook-status', () => ({
-  STATUS_DIR: MOCK_STATUS_DIR,
-  writeCliSessionId: vi.fn(),
-}));
-
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
-import * as fs from 'fs';
+const electronMock = vi.hoisted(() => ({ destroyed: false }));
+vi.mock('./main-window', () => ({
+  getMainWindow: () => ({ isDestroyed: () => electronMock.destroyed }),
+}));
+vi.mock('./hook-status', () => ({ writeCliSessionId: vi.fn() }));
+
 import { writeCliSessionId } from './hook-status';
 import { createCompatibleSessionWatcher } from './pi-compatible-session-watcher';
 import type { CompatibleSessionWatcher } from './pi-compatible-session-watcher';
-
-// The mock fs implements the subset the watcher uses; the real fs signatures
-// are wider (PathLike, ArrayBufferView). Type the handles against that subset.
-const mockReaddirSync = vi.mocked(fs.readdirSync as unknown as (p: string) => string[]);
-const mockStatSync = vi.mocked(fs.statSync as unknown as (p: string) => { mtimeMs: number });
-const mockOpenSync = vi.mocked(fs.openSync as unknown as (p: string) => number);
-const mockReadSync = vi.mocked(fs.readSync as unknown as (fd: number, target: Buffer) => number);
-const mockCloseSync = vi.mocked(fs.closeSync as unknown as (fd: number) => boolean);
-const mockWriteCliSessionId = vi.mocked(writeCliSessionId);
-const mockWatch = vi.mocked(fs.watch);
+import { SESSION_REPORT_FILENAME } from './session-report-extension';
 
 /**
- * Per-launch session dirs are FLAT: a transcript file appears directly in
- * the session's exclusive dir (see launch-session-dir.ts). The mock is a
- * map of full dir path → { files, mtimeMs }.
+ * Report-based ownership (todos plan "pi-family default session store", P2).
+ * Transcripts live in the CLI's own store - one folder shared by every tab in
+ * the same cwd - and each tab's launch dir holds the report file its CLI's
+ * session-report extension appends to. Real fs, fake timers (the 2 s poll).
  */
-const dirState = new Map<string, { files: string[]; mtimeMs: number }>();
-const readdirCounts = new Map<string, number>();
-const openedFiles: string[] = [];
 
-function setDir(dir: string, files: string[], mtimeMs?: number): void {
-  const existing = dirState.get(dir);
-  // A real directory's mtime moves when its entries change; a default
-  // setDir simulates that, while explicit mtimes stay pinned for the
-  // cache tests that need an unchanged listing.
-  dirState.set(dir, { files, mtimeMs: mtimeMs ?? (existing ? existing.mtimeMs + 1_000 : 1_000) });
-}
-
-function mockFlatDirs(): void {
-  mockReaddirSync.mockImplementation((p: string) => {
-    const s = dirState.get(p);
-    if (!s) throw new Error('ENOENT');
-    readdirCounts.set(p, (readdirCounts.get(p) ?? 0) + 1);
-    return s.files;
-  });
-  mockStatSync.mockImplementation((p: string) => {
-    const s = dirState.get(p);
-    if (!s) throw new Error('ENOENT');
-    return { mtimeMs: s.mtimeMs };
-  });
-}
-
-/** Serve a different header line per basename, so coexisting files keep their own ids. */
-function mockFilesByHeader(lineByBasename: Record<string, string>): void {
-  let fdCounter = 100;
-  const fdToLine = new Map<number, string>();
-  mockOpenSync.mockImplementation((p: string) => {
-    openedFiles.push(p);
-    const line = lineByBasename[path.basename(p)];
-    if (line === undefined) return -1;
-    const fd = fdCounter++;
-    fdToLine.set(fd, line);
-    return fd;
-  });
-  mockReadSync.mockImplementation((fd: number, target: Buffer) => {
-    const line = fdToLine.get(fd);
-    if (line === undefined) return 0;
-    const buf = Buffer.from(line);
-    buf.copy(target);
-    return buf.length;
-  });
-  mockCloseSync.mockReturnValue(true);
-}
-
-function header(id: string, cwd: string): string {
-  return JSON.stringify({ type: 'session', version: 3, id, timestamp: 't', cwd });
-}
-
-/** `<ISO timestamp>_<id>.jsonl` stamped `ageMs` before the (fake) current time. */
-function transcript(ageMs: number, id: string): string {
-  const d = new Date(Date.now() - ageMs);
-  const p = (n: number) => String(n).padStart(2, '0');
-  const ms = String(d.getUTCMilliseconds()).padStart(3, '0');
-  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}T${p(d.getUTCHours())}-${p(d.getUTCMinutes())}-${p(d.getUTCSeconds())}-${ms}Z_${id}.jsonl`;
-}
-
-const DIR_A = '/mock/sessions/ui-a';
-const DIR_B = '/mock/sessions/ui-b';
-const DIR_EXT = '/mock/sessions/external';
-
+const mockWrite = vi.mocked(writeCliSessionId);
+const onAdopted = vi.fn();
+let root: string;
+let store: string;
 let watcher: CompatibleSessionWatcher;
 
-function start(): void {
-  mockWatch.mockReturnValue({ close: vi.fn() } as unknown as fs.FSWatcher);
-  watcher = createCompatibleSessionWatcher({ onAdopted });
-  watcher.start();
+function launchDir(ui: string): string {
+  const dir = path.join(root, 'pi-sessions', ui);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
-/** The watch callback wired to a specific dir (no-op if that dir is unwatched). Fires as a file-creation ('rename') event. */
-function watchEventFor(dir: string): (...args: unknown[]) => void {
-  const call = mockWatch.mock.calls.find((c) => c[0] === dir);
-  return call ? (call[1] as (...args: unknown[]) => void) : () => {};
+/** The transcript the CLI would write in its shared per-cwd store folder. */
+function transcript(id: string): string {
+  return path.join(store, `2026-12-10T00-00-00-000Z_${id}.jsonl`);
+}
+
+function report(dir: string, entry: Record<string, unknown>): void {
+  fs.appendFileSync(path.join(dir, SESSION_REPORT_FILENAME), `${JSON.stringify({ v: 1, ...entry })}\n`);
+}
+
+function poll(): void {
+  vi.advanceTimersByTime(2_000);
 }
 
 beforeEach(() => {
   vi.useFakeTimers();
-  dirState.clear();
-  readdirCounts.clear();
-  openedFiles.length = 0;
-  electronMock.windows = [{ isDestroyed: () => false }];
-  // Call records must not leak between tests: watchEventFor() looks the
-  // callback up by dir and the "not called" assertions count every call.
-  mockReaddirSync.mockClear();
-  mockStatSync.mockClear();
-  mockOpenSync.mockClear();
-  mockReadSync.mockClear();
-  mockCloseSync.mockClear();
-  mockWatch.mockClear();
-  mockWriteCliSessionId.mockClear();
-  onAdopted.mockClear();
-  mockFlatDirs();
+  vi.clearAllMocks();
+  electronMock.destroyed = false;
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'fv-report-watch-'));
+  store = path.join(root, 'store', '--C--proj--');
+  fs.mkdirSync(store, { recursive: true });
+  watcher = createCompatibleSessionWatcher({ onAdopted });
+  watcher.start();
 });
 
 afterEach(() => {
-  watcher?.stop();
+  watcher.stop();
   vi.useRealTimers();
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
-describe('process-scoped ownership (per-launch exclusive dirs)', () => {
-  it('keeps a resumed tab on its seeded id while a fresh tab adopts its own file', () => {
-    // Resumed A: seeded with its known id + existing transcript path.
-    const fileA = transcript(60_000, 'cli-a');
-    setDir(DIR_A, [fileA]);
-    setDir(DIR_B, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A, knownCliId: 'cli-a', adoptedFile: path.join(DIR_A, fileA) });
-    // Fresh B: exclusive dir, id discovered from the first file that lands there.
-    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: DIR_B });
-
-    const fileB = transcript(1_000, 'cli-b');
-    setDir(DIR_B, [fileB]);
-    mockFilesByHeader({ [fileB]: header('cli-b', '/proj') });
-
-    vi.advanceTimersByTime(2_000);
-
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-b', 'cli-b');
-    // A is never re-published: its seeded file is in its registration
-    // generation, so it is not a candidate.
-    expect(mockWriteCliSessionId).not.toHaveBeenCalledWith('ui-a', 'cli-a');
-    expect(onAdopted).toHaveBeenCalledTimes(1);
-    expect(onAdopted).toHaveBeenCalledWith('ui-b', 'cli-b', '/proj', undefined, DIR_B);
+describe('adoption from the session report', () => {
+  it('adopts the id and transcript the report names, handing over the store folder', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    report(dir, { event: 'session_start', reason: 'startup', id: 'cli-a', file: transcript('cli-a') });
+    poll();
+    expect(mockWrite).toHaveBeenCalledWith('ui-1', 'cli-a');
+    expect(onAdopted).toHaveBeenCalledWith('ui-1', 'cli-a', '/proj', undefined, store);
   });
 
-  it('is unaffected by registration order (fresh B registered before resumed A)', () => {
-    setDir(DIR_A, [transcript(60_000, 'cli-a')]);
-    setDir(DIR_B, []);
-    start();
-    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: DIR_B });
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A, knownCliId: 'cli-a', adoptedFile: path.join(DIR_A, transcript(60_000, 'cli-a')) });
-
-    const fileB = transcript(1_000, 'cli-b');
-    setDir(DIR_B, [fileB]);
-    mockFilesByHeader({ [fileB]: header('cli-b', '/proj') });
-
-    vi.advanceTimersByTime(2_000);
-
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-b', 'cli-b');
-    expect(mockWriteCliSessionId).not.toHaveBeenCalledWith('ui-a', expect.anything());
+  it('attributes two tabs in the same project by their own reports, never by the shared folder', () => {
+    const a = launchDir('ui-a');
+    const b = launchDir('ui-b');
+    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: a });
+    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: b });
+    // Both transcripts land in the same store folder.
+    fs.writeFileSync(transcript('cli-a'), '{}\n');
+    fs.writeFileSync(transcript('cli-b'), '{}\n');
+    report(b, { event: 'session_start', id: 'cli-b', file: transcript('cli-b') });
+    report(a, { event: 'session_start', id: 'cli-a', file: transcript('cli-a') });
+    poll();
+    expect(mockWrite).toHaveBeenCalledWith('ui-a', 'cli-a');
+    expect(mockWrite).toHaveBeenCalledWith('ui-b', 'cli-b');
+    expect(mockWrite).toHaveBeenCalledTimes(2);
   });
 
-  it('attributes each fresh tab to the file in its OWN dir, in any arrival order', () => {
-    setDir(DIR_A, []);
-    setDir(DIR_B, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: DIR_B });
-
-    // B's first write lands first…
-    const fileB = transcript(2_000, 'cli-b');
-    setDir(DIR_B, [fileB]);
-    mockFilesByHeader({ [fileB]: header('cli-b', '/proj') });
-    vi.advanceTimersByTime(2_000);
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-b', 'cli-b');
-    expect(mockWriteCliSessionId).not.toHaveBeenCalledWith('ui-a', expect.anything());
-
-    // …then A's.
-    const fileA = transcript(1_000, 'cli-a');
-    setDir(DIR_A, [fileA]);
-    mockFilesByHeader({ [fileA]: header('cli-a', '/proj') });
-    vi.advanceTimersByTime(2_000);
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a');
+  it('follows /new: the newest report line wins, and only for its own tab', () => {
+    const a = launchDir('ui-a');
+    const b = launchDir('ui-b');
+    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: a });
+    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: b });
+    report(a, { event: 'session_start', reason: 'startup', id: 'cli-a1', file: transcript('cli-a1') });
+    report(b, { event: 'session_start', reason: 'startup', id: 'cli-b1', file: transcript('cli-b1') });
+    poll();
+    // Tab A clears: Pi reports session_start/new, OMP session_switch/new.
+    report(a, { event: 'session_switch', reason: 'new', id: 'cli-a2', file: transcript('cli-a2') });
+    poll();
+    expect(mockWrite).toHaveBeenLastCalledWith('ui-a', 'cli-a2');
+    expect(mockWrite.mock.calls.filter((c) => c[0] === 'ui-b')).toEqual([['ui-b', 'cli-b1']]);
   });
 
-  it('never adopts a file from an unregistered (default-tree) dir', () => {
-    setDir(DIR_A, []);
-    setDir(DIR_EXT, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-
-    const ext = transcript(1_000, 'cli-ext');
-    setDir(DIR_EXT, [ext]);
-    mockFilesByHeader({ [ext]: header('cli-ext', '/proj') });
-
-    vi.advanceTimersByTime(6_000);
-
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
-    expect(onAdopted).not.toHaveBeenCalled();
+  it('does not re-adopt an unchanged report on later polls', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    report(dir, { event: 'session_start', id: 'cli-a', file: transcript('cli-a') });
+    poll();
+    poll();
+    poll();
+    expect(mockWrite).toHaveBeenCalledTimes(1);
   });
 
-  it('attributes two profiles sharing one cwd to separate files in separate dirs', () => {
-    setDir(DIR_A, []);
-    setDir(DIR_B, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', '/profiles/work', { sessionDir: DIR_A, knownCliId: 'cli-a' });
-    watcher.registerPending('ui-b', '/proj', '/profiles/home', { sessionDir: DIR_B, knownCliId: 'cli-b' });
+  it('adopts an id with no file (--no-session, or OMP before its first write)', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    report(dir, { event: 'session_start', id: 'cli-a', file: null });
+    poll();
+    expect(mockWrite).toHaveBeenCalledWith('ui-1', 'cli-a');
+    expect(onAdopted).toHaveBeenCalledWith('ui-1', 'cli-a', '/proj', undefined, undefined);
+  });
 
-    const fileA = transcript(1_500, 'cli-a');
-    const fileB = transcript(1_000, 'cli-b');
-    setDir(DIR_A, [fileA]);
-    setDir(DIR_B, [fileB]);
-    mockFilesByHeader({
-      [fileA]: header('cli-a', '/proj'),
-      [fileB]: header('cli-b', '/proj'),
-    });
-
-    vi.advanceTimersByTime(2_000);
-
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a');
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-b', 'cli-b');
-    expect(onAdopted).toHaveBeenCalledWith('ui-a', 'cli-a', '/proj', '/profiles/work', DIR_A);
-    expect(onAdopted).toHaveBeenCalledWith('ui-b', 'cli-b', '/proj', '/profiles/home', DIR_B);
+  it('passes the profile configDir through to the follow-up wiring', () => {
+    const dir = launchDir('ui-p');
+    watcher.registerPending('ui-p', '/proj', '/profiles/work', { sessionDir: dir });
+    report(dir, { event: 'session_start', id: 'cli-p', file: transcript('cli-p') });
+    poll();
+    expect(onAdopted).toHaveBeenCalledWith('ui-p', 'cli-p', '/proj', '/profiles/work', store);
   });
 });
 
-describe('/clear re-adoption (ownership transition, same evidence)', () => {
-  it('re-adopts only the tab whose own dir gained a newer file', () => {
-    setDir(DIR_A, []);
-    setDir(DIR_B, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A, knownCliId: 'cli-a' });
-    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: DIR_B, knownCliId: 'cli-b' });
+describe('resume', () => {
+  it('keeps the seeded adoption when the resumed CLI reports the same file', () => {
+    const dir = launchDir('ui-r');
+    watcher.registerPending('ui-r', '/proj', undefined, { sessionDir: dir, knownCliId: 'cli-r', adoptedFile: transcript('cli-r') });
+    report(dir, { event: 'session_start', reason: 'resume', id: 'cli-r', file: transcript('cli-r') });
+    poll();
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
 
-    const fileA = transcript(5_000, 'cli-a');
-    const fileB = transcript(5_000, 'cli-b');
-    setDir(DIR_A, [fileA]);
-    setDir(DIR_B, [fileB]);
-    mockFilesByHeader({
-      [fileA]: header('cli-a', '/proj'),
-      [fileB]: header('cli-b', '/proj'),
-    });
-    vi.advanceTimersByTime(2_000);
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a');
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-b', 'cli-b');
-    mockWriteCliSessionId.mockClear();
+  it('re-adopts after /clear on a resumed tab', () => {
+    const dir = launchDir('ui-r');
+    watcher.registerPending('ui-r', '/proj', undefined, { sessionDir: dir, knownCliId: 'cli-r', adoptedFile: transcript('cli-r') });
+    report(dir, { event: 'session_start', id: 'cli-r', file: transcript('cli-r') });
+    report(dir, { event: 'session_start', reason: 'new', id: 'cli-n', file: transcript('cli-n') });
+    poll();
+    expect(mockWrite).toHaveBeenCalledWith('ui-r', 'cli-n');
+  });
+});
 
-    // A runs /clear: Pi writes a brand-new transcript (new id) in A's own dir.
-    const fileA2 = transcript(1_000, 'cli-a2');
-    setDir(DIR_A, [fileA, fileA2]);
-    mockFilesByHeader({
-      [fileA]: header('cli-a', '/proj'),
-      [fileA2]: header('cli-a2', '/proj'),
-    });
-    vi.advanceTimersByTime(2_000);
+describe('report validation', () => {
+  it('ignores malformed lines and takes the newest valid entry', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    report(dir, { event: 'session_start', id: 'cli-a', file: transcript('cli-a') });
+    fs.appendFileSync(path.join(dir, SESSION_REPORT_FILENAME), 'not json\n{"id":"../evil"}\n{"v":1,"id":');
+    poll();
+    expect(mockWrite).toHaveBeenCalledWith('ui-1', 'cli-a');
+  });
 
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a2');
-    // B is untouched — nothing new appeared in B's dir.
-    expect(mockWriteCliSessionId).not.toHaveBeenCalledWith('ui-b', expect.anything());
+  it('never hands over a path that is not an absolute .jsonl transcript', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    report(dir, { event: 'session_start', id: 'cli-a', file: 'relative/x.jsonl' });
+    poll();
+    expect(onAdopted).toHaveBeenCalledWith('ui-1', 'cli-a', '/proj', undefined, undefined);
+    report(dir, { event: 'session_start', reason: 'new', id: 'cli-b', file: path.join(root, 'secret.txt') });
+    poll();
+    expect(onAdopted).toHaveBeenLastCalledWith('ui-1', 'cli-b', '/proj', undefined, undefined);
   });
 });
 
 describe('registration lifecycle', () => {
-  it('adopts nothing after unregister (failed spawn)', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    watcher.unregister('ui-a');
-
-    const fileA = transcript(1_000, 'cli-a');
-    setDir(DIR_A, [fileA]);
-    mockFilesByHeader({ [fileA]: header('cli-a', '/proj') });
-
-    vi.advanceTimersByTime(4_000);
-
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
+  it('a re-spawn never re-adopts the previous launch report (removed at registration)', () => {
+    const dir = launchDir('ui-1');
+    report(dir, { event: 'session_start', id: 'cli-old', file: transcript('cli-old') });
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    expect(fs.existsSync(path.join(dir, SESSION_REPORT_FILENAME))).toBe(false);
+    poll();
+    expect(mockWrite).not.toHaveBeenCalled();
   });
 
-  it('re-registration re-baselines the generation: the previous launch files are excluded', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-
-    const fileA1 = transcript(5_000, 'cli-a1');
-    setDir(DIR_A, [fileA1]);
-    mockFilesByHeader({ [fileA1]: header('cli-a1', '/proj') });
-    vi.advanceTimersByTime(2_000);
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a1');
-    mockWriteCliSessionId.mockClear();
-
-    // Re-spawn of the same UI session reuses the dir: re-register.
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    vi.advanceTimersByTime(4_000);
-
-    // The old file is in the new registration's generation — never re-adopted.
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
+  it('adopts nothing after unregister', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    watcher.unregister('ui-1');
+    report(dir, { event: 'session_start', id: 'cli-a', file: transcript('cli-a') });
+    poll();
+    expect(mockWrite).not.toHaveBeenCalled();
+    expect(() => watcher.unregister('ui-1')).not.toThrow();
   });
 
-  it('unregister is idempotent', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    expect(() => {
-      watcher.unregister('ui-a');
-      watcher.unregister('ui-a');
-    }).not.toThrow();
+  it('treats a registration without a sessionDir as a no-op', () => {
+    watcher.registerPending('ui-1', '/proj', undefined, {});
+    poll();
+    expect(mockWrite).not.toHaveBeenCalled();
   });
 
-  it('never re-adopts a new file carrying an already-assigned id', () => {
-    const fileA = transcript(60_000, 'cli-a');
-    setDir(DIR_A, [fileA]);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A, knownCliId: 'cli-a', adoptedFile: path.join(DIR_A, fileA) });
-    mockFilesByHeader({ [fileA]: header('cli-a', '/proj') });
-    vi.advanceTimersByTime(2_000);
-    mockWriteCliSessionId.mockClear();
-
-    // A second file with the SAME id appears (e.g. a re-spawn reusing the
-    // pinned id): the id is assigned, so it is not a candidate.
-    const fileA2 = transcript(1_000, 'cli-a');
-    setDir(DIR_A, [fileA, fileA2]);
-    mockFilesByHeader({
-      [fileA]: header('cli-a', '/proj'),
-      [fileA2]: header('cli-a', '/proj'),
-    });
-    vi.advanceTimersByTime(4_000);
-
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
+  it('retries an adoption whose id write failed', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    report(dir, { event: 'session_start', id: 'cli-a', file: transcript('cli-a') });
+    mockWrite.mockImplementationOnce(() => { throw new Error('ENOSPC'); });
+    poll();
+    expect(onAdopted).not.toHaveBeenCalled();
+    poll();
+    expect(onAdopted).toHaveBeenCalledTimes(1);
   });
 
-  it('treats a registration without a sessionDir as a no-op (legacy degrade)', () => {
-    setDir(DIR_EXT, []);
-    start();
-    watcher.registerPending('ui-x', '/proj', undefined);
-
-    const ext = transcript(1_000, 'cli-x');
-    setDir(DIR_EXT, [ext]);
-    mockFilesByHeader({ [ext]: header('cli-x', '/proj') });
-    vi.advanceTimersByTime(4_000);
-
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
-    expect(mockWatch).not.toHaveBeenCalled();
-  });
-});
-
-describe('event-driven scan coalescing', () => {
-  it('collapses a burst of watch events into a single scan', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-
-    const before = readdirCounts.get(DIR_A) ?? 0;
-    for (let i = 0; i < 50; i += 1) watchEventFor(DIR_A)('rename');
-    expect(readdirCounts.get(DIR_A) ?? 0).toBe(before); // nothing ran synchronously
-
-    vi.advanceTimersByTime(250);
-    expect((readdirCounts.get(DIR_A) ?? 0) - before).toBe(1);
-  });
-
-  it('bounds the scan rate under a continuous stream of events', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-
-    const before = readdirCounts.get(DIR_A) ?? 0;
-    // 5s of events every 10ms — hundreds of raw events.
-    for (let i = 0; i < 500; i += 1) {
-      watchEventFor(DIR_A)('rename');
-      vi.advanceTimersByTime(10);
-    }
-    const scans = (readdirCounts.get(DIR_A) ?? 0) - before;
-
-    // Never starved (at least one scan per second of the burst) and never
-    // proportional to the event count (500 raw events).
-    expect(scans).toBeGreaterThanOrEqual(4);
-    expect(scans).toBeLessThanOrEqual(10);
-  });
-
-  it('still discovers a new transcript on the coalesced event path', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    const fresh = transcript(1_000, 'cli-fast');
-    setDir(DIR_A, [fresh]);
-    mockFilesByHeader({ [fresh]: header('cli-fast', '/proj') });
-
-    watchEventFor(DIR_A)('rename');
-    vi.advanceTimersByTime(250);
-
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-fast');
-  });
-
-  it('does not scan at all when no session is registered', () => {
-    setDir(DIR_EXT, ['x.jsonl']);
-    start();
-
-    const before = readdirCounts.get(DIR_EXT) ?? 0;
-    watchEventFor(DIR_EXT)('rename');
-    vi.advanceTimersByTime(5_000);
-
-    expect(readdirCounts.get(DIR_EXT) ?? 0).toBe(before);
-    expect(mockOpenSync).not.toHaveBeenCalled();
-  });
-
-  it('drops a pending coalesced scan on stop()', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    const fileA = transcript(1_000, 'cli-late');
-    setDir(DIR_A, [fileA]);
-    mockFilesByHeader({});
-
-    const before = readdirCounts.get(DIR_A) ?? 0;
-    watchEventFor(DIR_A)('rename');
-    watcher.stop();
-    vi.advanceTimersByTime(10_000);
-
-    expect(readdirCounts.get(DIR_A) ?? 0).toBe(before);
-  });
-});
-
-describe('directory listing cache', () => {
-  it('reuses an unchanged listing during idle polls', () => {
-    setDir(DIR_A, [], 1_000);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    const afterRegister = readdirCounts.get(DIR_A) ?? 0;
-
-    vi.advanceTimersByTime(6_000); // three idle polls, mtime unchanged
-
-    expect(readdirCounts.get(DIR_A) ?? 0).toBe(afterRegister);
-  });
-
-  it('detects changed contents without a watch event when the mtime moves', () => {
-    setDir(DIR_A, [], 1_000);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    const afterRegister = readdirCounts.get(DIR_A) ?? 0;
-    vi.advanceTimersByTime(2_000);
-    expect(readdirCounts.get(DIR_A) ?? 0).toBe(afterRegister);
-
-    // The dir's mtime moves (a file was written) — the next poll re-reads.
-    const fileA = transcript(1_000, 'cli-a');
-    setDir(DIR_A, [fileA], 2_000);
-    mockFilesByHeader({ [fileA]: header('cli-a', '/proj') });
-    vi.advanceTimersByTime(2_000);
-
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a');
-  });
-
-  it('excludes pre-existing files at registration even if directory mtimes are unchanged', () => {
-    const pre = transcript(60_000, 'cli-pre');
-    setDir(DIR_A, [pre], 1_000);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    mockFilesByHeader({ [pre]: header('cli-pre', '/proj') });
-
-    vi.advanceTimersByTime(4_000);
-
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
-  });
-});
-
-// P1-11: fs.watch with no 'error' listener. The fake watcher is a REAL
-// EventEmitter and the module wires its handler onto this exact object, so
-// emitting 'error' reproduces real Node semantics: with no listener, emit
-// throws out of emit() — the uncaught main-process exception.
-describe('dir watcher error resilience (P1-11)', () => {
-  it('survives an FSWatcher error: logs once, closes and releases the dir watcher', () => {
-    const created = new Map<string, EventEmitter & { close: ReturnType<typeof vi.fn> }>();
-    const impl = (dir: string) => {
-      const w = new EventEmitter() as EventEmitter & { close: ReturnType<typeof vi.fn> };
-      w.close = vi.fn();
-      created.set(dir, w);
-      return w as unknown as fs.FSWatcher;
-    };
+  it('logs once when no report arrives, and never guesses an adoption', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      watcher = createCompatibleSessionWatcher({ onAdopted });
-      watcher.start();
-      setDir(DIR_A, []);
-      mockWatch.mockImplementation(impl as unknown as typeof fs.watch);
-      watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-      const w = created.get(DIR_A);
-      expect(w).toBeDefined();
-
-      expect(() => w!.emit('error', new Error('EMFILE: too many open files'))).not.toThrow();
-      expect(() => w!.emit('error', new Error('EMFILE again'))).not.toThrow();
-
-      expect(warn).toHaveBeenCalledTimes(1); // logged once per watcher
-      expect(w!.close).toHaveBeenCalled(); // watcher released
-      expect(w!.listenerCount('error')).toBe(1);
-
-      // Released slot: unregister + re-register re-watches with a fresh watcher.
-      watcher.unregister('ui-a');
-      watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-      expect(created.get(DIR_A)).not.toBe(w);
-    } finally {
-      warn.mockRestore();
-      mockWatch.mockReset();
-      mockWatch.mockReturnValue({ close: vi.fn() } as unknown as fs.FSWatcher);
-    }
-  });
-});
-
-// PA-03 / PA-04 / PA-05: the 2 s tick used to re-read the header
-// (open + 8 KiB + JSON.parse) of every transcript a tab owns, and one rename
-// in one tab's dir re-scanned every tab's dir. Header reads are counted
-// through `openedFiles`, dir visits through `readdirCounts`.
-describe('scan cost (PA-03 / PA-04 / PA-05)', () => {
-  it('reads zero headers per adopted tab on the idle 2s tick (PA-03)', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-
-    const fileA = transcript(1_000, 'cli-a');
-    setDir(DIR_A, [fileA]);
-    mockFilesByHeader({ [fileA]: header('cli-a', '/proj') });
-    vi.advanceTimersByTime(2_000);
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a');
-
-    const opensAfterAdoption = openedFiles.length; // the one adoption read
-    // Three idle polls; the dir mtime keeps moving so the listing cache is
-    // invalidated and the scan really walks the dir again each tick.
-    for (let i = 0; i < 3; i += 1) {
-      setDir(DIR_A, [fileA], 10_000 + i);
-      vi.advanceTimersByTime(2_000);
-    }
-
-    expect(openedFiles.length).toBe(opensAfterAdoption);
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    fs.writeFileSync(transcript('cli-unreported'), '{}\n');
+    vi.advanceTimersByTime(40_000);
+    expect(mockWrite).not.toHaveBeenCalled();
+    expect(warn.mock.calls.filter((c) => String(c[0]).includes('no session report'))).toHaveLength(1);
+    warn.mockRestore();
   });
 
-  it('adopts a known-id launch without reading any header (PA-03)', () => {
-    setDir(DIR_A, []);
-    start();
-    // Pi fresh launches pass the id up-front; the dir is exclusive, so the
-    // first post-registration file is this session's — no header read needed.
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A, knownCliId: 'cli-a' });
-    mockFilesByHeader({}); // no header is served: a read would miss
-    // The transcript lands AFTER registration: registerPending baselines the
-    // dir's current contents (PA-05), so a pre-registration file belongs to
-    // a previous launch and is correctly never adopted.
-    const fileA = transcript(1_000, 'cli-a');
-    setDir(DIR_A, [fileA]);
-
-    vi.advanceTimersByTime(2_000);
-
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-a', 'cli-a');
-    expect(mockOpenSync).not.toHaveBeenCalled();
+  it('does not scan while no window is available', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    report(dir, { event: 'session_start', id: 'cli-a', file: transcript('cli-a') });
+    electronMock.destroyed = true;
+    poll();
+    expect(mockWrite).not.toHaveBeenCalled();
+    electronMock.destroyed = false;
+    poll();
+    expect(mockWrite).toHaveBeenCalledTimes(1);
   });
 
-  it('re-baselines the generation on /clear so superseded files are never read again (PA-05)', () => {
-    setDir(DIR_A, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A, knownCliId: 'cli-a' });
-    const files: string[] = [];
-    const lines: Record<string, string> = {};
-    const clear = (id: string, ageMs: number): void => {
-      const file = transcript(ageMs, id);
-      files.push(file);
-      lines[file] = header(id, '/proj');
-      setDir(DIR_A, [...files]);
-      mockFilesByHeader(lines);
-      vi.advanceTimersByTime(2_000);
-    };
-
-    clear('cli-a', 5_000);
-    expect(mockWriteCliSessionId).toHaveBeenLastCalledWith('ui-a', 'cli-a');
-    clear('cli-a2', 3_000);
-    expect(mockWriteCliSessionId).toHaveBeenLastCalledWith('ui-a', 'cli-a2');
-    clear('cli-a3', 1_000);
-    expect(mockWriteCliSessionId).toHaveBeenLastCalledWith('ui-a', 'cli-a3');
-    mockWriteCliSessionId.mockClear();
-
-    const opensAfterClears = openedFiles.length;
-    // Three idle ticks over three coexisting files. Pre-fix this read k+1=3
-    // headers per tick (the generation gate never excludes post-registration
-    // files), so a 10-clear tab cost 11 reads per tab per tick.
-    for (let i = 0; i < 3; i += 1) {
-      setDir(DIR_A, [...files], 20_000 + i);
-      vi.advanceTimersByTime(2_000);
-    }
-
-    expect(openedFiles.length).toBe(opensAfterClears);
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
-  });
-
-  it('event scans touch only the dirty dir; the poll stays a full sweep (PA-04)', () => {
-    setDir(DIR_A, []);
-    setDir(DIR_B, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: DIR_B });
-    mockWriteCliSessionId.mockClear();
-
-    // B's transcript lands, then A's watcher fires the coalesced scan.
-    const fileB = transcript(1_000, 'cli-b');
-    setDir(DIR_B, [fileB]);
-    mockFilesByHeader({ [fileB]: header('cli-b', '/proj') });
-    const aBefore = readdirCounts.get(DIR_A) ?? 0;
-    const bBefore = readdirCounts.get(DIR_B) ?? 0;
-
-    watchEventFor(DIR_A)('rename');
-    vi.advanceTimersByTime(250); // SCAN_DEBOUNCE_MS
-
-    // One dir visited — A's, the one that dirtied. Pre-fix: both (200 tabs at
-    // a measured 613 ms per event tick).
-    expect((readdirCounts.get(DIR_A) ?? 0) - aBefore).toBe(1);
-    expect((readdirCounts.get(DIR_B) ?? 0) - bBefore).toBe(0);
-    expect(mockWriteCliSessionId).not.toHaveBeenCalled();
-
-    // The 2s poll is the backbone: the full sweep adopts B.
-    vi.advanceTimersByTime(2_000);
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-b', 'cli-b');
-  });
-
-  it('an event that names no dir (pure change) still runs the full sweep (PA-04)', () => {
-    setDir(DIR_A, []);
-    setDir(DIR_B, []);
-    start();
-    watcher.registerPending('ui-a', '/proj', undefined, { sessionDir: DIR_A });
-    watcher.registerPending('ui-b', '/proj', undefined, { sessionDir: DIR_B });
-
-    const fileB = transcript(1_000, 'cli-b');
-    setDir(DIR_B, [fileB]);
-    mockFilesByHeader({ [fileB]: header('cli-b', '/proj') });
-
-    watchEventFor(DIR_A)('change');
-    vi.advanceTimersByTime(250);
-
-    expect(mockWriteCliSessionId).toHaveBeenCalledWith('ui-b', 'cli-b');
+  it('stop() clears every registration', () => {
+    const dir = launchDir('ui-1');
+    watcher.registerPending('ui-1', '/proj', undefined, { sessionDir: dir });
+    watcher.stop();
+    watcher.start();
+    report(dir, { event: 'session_start', id: 'cli-a', file: transcript('cli-a') });
+    poll();
+    expect(mockWrite).not.toHaveBeenCalled();
   });
 });

@@ -12,7 +12,7 @@ export type { CostData } from '../shared/types';
 
 export interface FineVibeApi {
   pty: {
-    /** `sourceSessionId`: the history row's OWN UI session id, for a resume of a FineVibe launch (its transcript lives in that launch's exclusive dir). */
+    /** `sourceSessionId`: the history row's OWN UI session id, for a resume of a FineVibe launch (a pre-move transcript lives only in that launch's dir). */
     create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string, sourceSessionId?: string): Promise<void>;
     createShell(sessionId: string, cwd: string): Promise<void>;
     write(sessionId: string, data: string): void;

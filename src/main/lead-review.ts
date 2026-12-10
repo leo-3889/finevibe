@@ -7,10 +7,8 @@ import { resolveLaunchSpec } from './pty-manager';
 import { loadState, saveState } from './store';
 import { sendToMainWindow } from './main-window';
 import { evictOldest } from './bounded-map';
-import { launchSessionDir, ensureLaunchSessionDir } from './launch-session-dir';
 import { normalizeLeadReview } from '../shared/lead-review';
 import { LEAD_CHARTER_MAX_BYTES } from '../shared/types';
-import type { LaunchSessionProvider } from './launch-session-dir';
 import type { LoadedState } from './store';
 import type {
   LeadReviewVerdict,
@@ -94,7 +92,7 @@ export function _resetLeadReviewForTesting(): void {
 
 /** What the transcript poller knows about the session it just saw complete —
  * the same tuple its sync entry carries, so the review resolves the very
- * transcript the poller read (profile dir + exclusive session dir included). */
+ * transcript the poller read (profile dir + transcript folder included). */
 export interface LeadReviewSessionRef {
   providerId: ProviderId;
   cliSessionId: string;
@@ -274,13 +272,6 @@ async function runLeadReview(target: LeadReviewTarget, ref: LeadReviewSessionRef
   const filesTouched = Array.from(new Set(files.map((f) => f.path)));
   const digest = composeLeadDigest(filesTouched, readTranscriptTail(ref));
   const reviewId = crypto.randomUUID();
-  // Review 7c3238b9-4: every PTY launch pre-creates its session dir
-  // (onSessionStarted/Resumed); a CLI that does not mkdir its own
-  // --session-dir would die at startup with only "no verdict" visible.
-  // The pi family owns that lane — cover exactly its providers.
-  if (ref.providerId === 'pi' || ref.providerId === 'pi-bolt' || ref.providerId === 'omp') {
-    ensureLaunchSessionDir(launchSessionDir(ref.providerId as LaunchSessionProvider, reviewId));
-  }
   let spec;
   try {
     spec = resolveLaunchSpec({
@@ -288,6 +279,10 @@ async function runLeadReview(target: LeadReviewTarget, ref: LeadReviewSessionRef
       cliSessionId: null,
       isResume: false,
       extraArgs: '',
+      // The Pi family writes into the CLI's own store, which its resume
+      // pickers list: a hidden review must leave no transcript there
+      // (the provider adds `--no-session`; a user extra arg may not).
+      noSession: true,
       providerId: ref.providerId,
       initialPrompt: LEAD_REVIEW_PROMPT,
       // The charter + digest ride the provider's system-prompt lane, verbatim

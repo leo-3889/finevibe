@@ -689,10 +689,12 @@ export function resolveLaunchSpec(params: {
    * Absent → resolved here, the correct answer for the sync callers.
    */
   binaryPath?: string;
+  /** Ephemeral run with no transcript (lead review); see CliProvider.buildArgs. */
+  noSession?: boolean;
 }): LaunchSpec {
   const {
     sessionId, cliSessionId, isResume, extraArgs, providerId, initialPrompt,
-    systemPrompt, envVars, configDir, pathEnv, binaryPath,
+    systemPrompt, envVars, configDir, pathEnv, binaryPath, noSession,
   } = params;
   const provider = getProvider(providerId);
   const issues: string[] = [];
@@ -743,6 +745,7 @@ export function resolveLaunchSpec(params: {
       extraArgs,
       initialPrompt,
       systemPrompt,
+      ...(noSession ? { noSession } : {}),
     }),
     env,
     providerId,

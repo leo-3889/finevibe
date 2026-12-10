@@ -1,4 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+
+// The Pi family's buildArgs writes the session-report extension under
+// userData; this argv-equivalence test must not touch the real filesystem.
+vi.mock('../../main/session-report-extension', () => ({
+  ensureSessionReportExtension: () => '/mock/ext/finevibe-session-report.ts',
+  sessionReportPath: (dir: string) => `${dir}/session-report.ndjson`,
+  SESSION_REPORT_ENV: 'FINEVIBE_SESSION_REPORT',
+}));
 import { LEAD_CHARTER_MAX_BYTES, type ProjectLead, type ProjectRecord, type ProviderId } from '../../shared/types';
 import type { CliProvider } from '../../main/providers/provider';
 import { ClaudeProvider } from '../../main/providers/claude-provider';

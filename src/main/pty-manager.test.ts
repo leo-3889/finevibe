@@ -82,6 +82,12 @@ vi.mock('fs', () => ({
   },
 }));
 
+// The session-report extension the Pi family loads with `-e` (never written here).
+vi.mock('./session-report-extension', () => ({
+  ensureSessionReportExtension: () => '/mock/ext/finevibe-session-report.ts',
+  sessionReportPath: (dir: string) => `${dir}/session-report.ndjson`,
+  SESSION_REPORT_ENV: 'FINEVIBE_SESSION_REPORT',
+}));
 vi.mock('./providers/nvm', () => ({
   nvmDefaultNodeBinDir: mockNvmDefaultNodeBinDir,
   findBinaryInNvm: vi.fn(() => null),
@@ -523,13 +529,13 @@ describe('spawnPty', () => {
     if (isWin) {
       expect(mockSpawn).toHaveBeenCalledWith(
         'cmd.exe',
-        ['/c', 'omp', '--session-dir', expect.stringContaining('omp-sessions'), '--append-system-prompt', 'Use concise replies'],
+        ['/c', 'omp', '-e', '/mock/ext/finevibe-session-report.ts', '--append-system-prompt', 'Use concise replies'],
         expect.any(Object),
       );
     } else {
       expect(mockSpawn).toHaveBeenCalledWith(
         'omp',
-        ['--session-dir', expect.stringContaining('omp-sessions'), '--append-system-prompt', 'Use concise replies'],
+        ['-e', '/mock/ext/finevibe-session-report.ts', '--append-system-prompt', 'Use concise replies'],
         expect.any(Object),
       );
     }
@@ -542,7 +548,7 @@ describe('resolveLaunchSpec (T2)', () => {
   it('resolves executable, argv, env, profile identity and default storage mode', async () => {
     const spec = resolveLaunchSpec({ ...base, extraArgs: '--model opus', configDir: '/profiles/work' });
     expect(spec.executable).toBe('omp');
-    expect(spec.argv).toEqual(['--session-dir', expect.stringContaining('omp-sessions'), '--model', 'opus']);
+    expect(spec.argv).toEqual(['-e', '/mock/ext/finevibe-session-report.ts', '--model', 'opus']);
     expect(spec.env.PI_CODING_AGENT_DIR).toBe('/profiles/work');
     expect(spec.providerId).toBe('omp');
     expect(spec.configDir).toBe('/profiles/work');
@@ -556,8 +562,14 @@ describe('resolveLaunchSpec (T2)', () => {
     expect(spec.storageMode).toBe('default');
   });
 
+  it('noSession asks the provider for an ephemeral run (lead review) without tripping the extra-args guard', async () => {
+    const spec = resolveLaunchSpec({ ...base, noSession: true });
+    expect(spec.argv).toContain('--no-session');
+    expect(resolveLaunchSpec(base).argv).not.toContain('--no-session');
+  });
+
   it('rejects profile, storage and session-identity flags in extra args', async () => {
-    for (const extra of ['--profile work', '--profile=work', '--session-dir /x', '--session-dir=/x', '--no-session', '--session abc', '--resume abc', '-r', '-c', '--continue']) {
+    for (const extra of ['--profile work', '--profile=work', '--session-dir /x', '--session-dir=/x', '--no-session', '--session-id abc', '--session abc', '--resume abc', '-r', '-c', '--continue']) {
       expect(() => resolveLaunchSpec({ ...base, extraArgs: extra })).toThrow(LaunchSpecError);
     }
   });

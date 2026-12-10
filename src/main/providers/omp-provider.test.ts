@@ -30,7 +30,7 @@ vi.mock('./pi-compatible-transcripts', () => ({
   readSessionExitReasonSync: vi.fn(),
   readTranscriptTitleSync: vi.fn(() => null),
   readTranscriptTitleWithSessionInfoSync: vi.fn(),
-  seedLaunchTranscript: vi.fn(),
+  sessionDirOverride: vi.fn(() => undefined),
 }));
 
 import * as path from 'path';
@@ -48,6 +48,8 @@ const mockUnregisterOmpSession = vi.mocked(unregisterOmpSession);
 
 /** userData served by test/electron-stub.ts — 'electron' is aliased to it in vitest.config.ts. */
 const MOCK_USER_DATA = '/mock/app-path';
+/** The session-report extension path every launch passes with `-e`. */
+const EXT = path.join(MOCK_USER_DATA, 'cli-extensions', 'finevibe-session-report.ts');
 /** The exclusive per-launch session dir a UI session id maps to (launch-session-dir.ts). */
 const sessionDirFor = (uiSessionId: string) => path.join(MOCK_USER_DATA, 'omp-sessions', uiSessionId);
 
@@ -128,7 +130,11 @@ describe('buildEnv', () => {
     expect(env.Omp_Profile).toBeUndefined();
     expect(env.PI_PROFILE).toBeUndefined();
     expect(env.PI_CONFIG_DIR).toBeUndefined();
-    expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
+    // The user's own session-folder choice is kept: the CLI honours it and
+    // FineVibe's lookups follow it (owner decision, 2026-12-09).
+    expect(env.PI_CODING_AGENT_SESSION_DIR).toBe('/sessions');
+    // The per-tab report file the session-report extension appends to.
+    expect(env.FINEVIBE_SESSION_REPORT).toBe(path.join(sessionDirFor('sess-1'), 'session-report.ndjson'));
     expect(env.SAFE).toBe('yes');
   });
 
@@ -143,63 +149,63 @@ describe('buildArgs', () => {
   const dir = sessionDirFor('sess-1');
   it('always starts with the exclusive per-launch --session-dir', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '' }))
-      .toEqual(['--session-dir', dir]);
+      .toEqual(['-e', EXT]);
   });
 
   it('returns ["--resume", id] after the session dir when resuming', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: 'sid-1', isResume: true, extraArgs: '' }))
-      .toEqual(['--session-dir', dir, '--resume', 'sid-1']);
+      .toEqual(['-e', EXT, '--resume', 'sid-1']);
   });
 
   it('omits --resume when isResume=false', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: 'sid-1', isResume: false, extraArgs: '' }))
-      .toEqual(['--session-dir', dir]);
+      .toEqual(['-e', EXT]);
   });
 
   it('splits extraArgs on whitespace and appends', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '--provider olla  --model thinking' }))
-      .toEqual(['--session-dir', dir, '--provider', 'olla', '--model', 'thinking']);
+      .toEqual(['-e', EXT, '--provider', 'olla', '--model', 'thinking']);
   });
 
   it('appends --append-system-prompt when systemPrompt is provided', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', systemPrompt: 'You are the CMO.' }))
-      .toEqual(['--session-dir', dir, '--append-system-prompt', 'You are the CMO.']);
+      .toEqual(['-e', EXT, '--append-system-prompt', 'You are the CMO.']);
   });
 
   it('appends initialPrompt as a positional message arg', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', initialPrompt: 'Fix the bug' }))
-      .toEqual(['--session-dir', dir, 'Fix the bug']);
+      .toEqual(['-e', EXT, 'Fix the bug']);
   });
 
   it('combines resume, extraArgs, systemPrompt, and initialPrompt', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: 'sid-1', isResume: true, extraArgs: '--model x', systemPrompt: 'sp', initialPrompt: 'go' }))
-      .toEqual(['--session-dir', dir, '--resume', 'sid-1', '--model', 'x', '--append-system-prompt', 'sp', 'go']);
+      .toEqual(['-e', EXT, '--resume', 'sid-1', '--model', 'x', '--append-system-prompt', 'sp', 'go']);
   });
 
   it('tokenizes quoted extra args (spaces stay inside one argument)', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '--append-system-prompt "Use concise replies"' }))
-      .toEqual(['--session-dir', dir, '--append-system-prompt', 'Use concise replies']);
+      .toEqual(['-e', EXT, '--append-system-prompt', 'Use concise replies']);
   });
 
   it('preserves empty quoted extra args', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '--flag ""' }))
-      .toEqual(['--session-dir', dir, '--flag', '']);
+      .toEqual(['-e', EXT, '--flag', '']);
   });
 
   it('keeps a system prompt starting with option characters as one argument', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', systemPrompt: '--foo bar' }))
-      .toEqual(['--session-dir', dir, '--append-system-prompt', '--foo bar']);
+      .toEqual(['-e', EXT, '--append-system-prompt', '--foo bar']);
   });
 
   it('keeps an initial prompt starting with option characters as one argument', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', initialPrompt: '--foo' }))
-      .toEqual(['--session-dir', dir, '--foo']);
+      .toEqual(['-e', EXT, '--foo']);
   });
 
   it('resumes the target established by onSessionResumed', () => {
     provider.onSessionResumed!('ui-10', '/proj', {} as any, undefined, 'cli-10');
     expect(provider.buildArgs({ sessionId: 'ui-10', cliSessionId: 'cli-10', isResume: true, extraArgs: '' }))
-      .toEqual(['--session-dir', sessionDirFor('ui-10'), '--resume', 'cli-10']);
+      .toEqual(['-e', EXT, '--resume', 'cli-10']);
   });
 
   // Row 109/27: the shared launch state now carries `knownCliId` for every
@@ -208,7 +214,7 @@ describe('buildArgs', () => {
   it('never pushes --session-id, even with a resume state carrying a cli id', () => {
     provider.onSessionResumed!('ui-11', '/proj', {} as any, undefined, 'cli-11');
     expect(provider.buildArgs({ sessionId: 'ui-11', cliSessionId: null, isResume: false, extraArgs: '' }))
-      .toEqual(['--session-dir', sessionDirFor('ui-11')]);
+      .toEqual(['-e', EXT]);
   });
 });
 

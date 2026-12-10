@@ -1082,7 +1082,7 @@ class AppState {
         cliSessionId,
         project.path,
         this.profileConfigDir(providerId, session.profileId),
-        // Pi/OMP transcripts live only in the exclusive per-launch dir.
+        // A pre-move Pi/OMP transcript lives only in its tab's launch dir.
         session.id,
       )
       .then((exists) => { flags.set(key, exists === true); })
@@ -1165,11 +1165,11 @@ class AppState {
   }
 
   /**
-   * Probe whether a history row's transcript is still on disk. Pi/OMP
-   * transcripts live only in the exclusive per-launch session dir, and a
-   * RESUMED generation appends in place to the SOURCE transcript while its own
-   * --session-dir stays empty: the row's liveSessionId dir can be empty even
-   * though the conversation is alive. Probe the chained source dir first, then
+   * Probe whether a history row's transcript is still on disk. A Pi/OMP row
+   * launched before the move to the CLI default store has its transcript only
+   * in a launch dir, and a RESUMED generation appends in place to the SOURCE
+   * transcript: the row's liveSessionId dir can be empty even though the
+   * conversation is alive. (Newer rows resolve in the CLI store from any dir.) Probe the chained source dir first, then
    * the row's own dir; the first hit wins. Non-Pi providers get one probe (main
    * ignores the dir for them, so a second would be pointless).
    */
@@ -1278,7 +1278,7 @@ class AppState {
       project.path,
       resolved.name,
       sourceProfile?.configDir,
-      // Pi/OMP transcripts live only in the exclusive per-launch dir.
+      // A pre-move Pi/OMP transcript lives only in its tab's launch dir.
       resolved.liveSessionId,
     );
 

@@ -1,6 +1,5 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'node:crypto';
 import type { BrowserWindow } from 'electron';
 import type { CliProvider, TranscriptDiscovery } from './provider';
 import type { CliProviderMeta, CliSessionStatus, McpServer, ProviderConfig, SettingsValidationResult } from '../../shared/types';
@@ -10,11 +9,13 @@ import { getFullPath } from '../pty-manager';
 import type { CompatibleSessionWatcher } from '../pi-compatible-session-watcher';
 import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
 import { collectProfileRoots, TranscriptDiscoveryScan } from './transcript-utils';
-import { findTranscriptPathSync, findTranscriptPathInFlatDir, scanTranscriptSessionsRoot, scanFlatSessionDir, indexCompatibleTranscript, readTranscriptStatusSync, readSessionExitReasonSync, seedLaunchTranscript } from './pi-compatible-transcripts';
+import { findTranscriptPathSync, findTranscriptPathInFlatDir, scanTranscriptSessionsRoot, scanFlatSessionDir, indexCompatibleTranscript, readTranscriptStatusSync, readSessionExitReasonSync, sessionDirOverride } from './pi-compatible-transcripts';
 import type { SessionExitReason } from './pi-compatible-transcripts';
-import { writeCliSessionId } from '../hook-status';
 import { launchSessionDir, launchSessionBaseDir, ensureLaunchSessionDir, writeLaunchSessionMeta, readLaunchSessionMetaCached, listLaunchSessionDirs, profileIdForConfigDir, systemPromptArg } from '../launch-session-dir';
 import type { LaunchSessionProvider } from '../launch-session-dir';
+import { ensureSessionReportExtension, sessionReportPath, SESSION_REPORT_ENV } from '../session-report-extension';
+import { copyLegacyLaunchTranscripts, copyLegacyTranscriptSync, isLaunchDirCopied } from '../legacy-transcript-copy';
+import type { LegacyCopyResult } from '../legacy-transcript-copy';
 
 /**
  * The ONE implementation of the three Pi-compatible providers — Pi, Pi-Bolt
@@ -26,8 +27,9 @@ import type { LaunchSessionProvider } from '../launch-session-dir';
  * one parameterized body, thin per-provider wrappers that name their own
  * binary, roots, watcher and flags.
  *
- * What the three share (all Pi-compatible on disk): the exclusive per-launch
- * `--session-dir` ownership scheme (launch-session-dir.ts), the Pi transcript
+ * What the three share (all Pi-compatible on disk): transcripts in the CLI's
+ * own default store with ownership reported per tab by the session-report
+ * extension (session-report-extension.ts), the Pi transcript
  * format readers, the profile/config-dir model (`PI_CODING_AGENT_DIR`), the
  * tokenized extra args, the positional initial prompt,
  * `--append-system-prompt` with the Windows file redirect, and the
@@ -48,12 +50,16 @@ export interface PiCompatibleProviderConfig {
   /** Resume flag spelling: Pi/Pi-Bolt `--session <path|id>`, OMP `--resume <path|id>`. */
   resumeFlag: '--session' | '--resume';
   /**
-   * Pi and Pi-Bolt pin a FineVibe-generated id with `--session-id` on a fresh
-   * launch (and seed the transcript so the CLI's id lookup is silent). OMP
-   * has no such flag — it generates the id and the watcher adopts the first
-   * transcript in the exclusive dir.
+   * The CLI reads a `sessionDir` from its settings.json (Pi, Pi-Bolt). OMP
+   * honours only the PI_CODING_AGENT_SESSION_DIR env var (its config is YAML).
    */
-  pinsSessionId: boolean;
+  readsSettingsSessionDir: boolean;
+  /**
+   * Copy legacy launch-dir transcripts into the CLI store (P4). True for Pi
+   * and Pi-Bolt (pi's per-cwd folder rule); false for OMP, whose folder rule
+   * is not re-implemented - its legacy dirs stay discoverable in place.
+   */
+  copiesLegacyTranscripts: boolean;
   /**
    * Agent dir holding the Pi `mcp.json` this provider reads (`getConfig`), or
    * undefined when the provider's config is not surfaceable in the
@@ -77,22 +83,27 @@ export interface PiCompatibleProviderConfig {
 /**
  * Per-launch identity, established by onSessionStarted/onSessionResumed
  * BEFORE spawnPty runs (the pty:create handler calls the hook first):
- *  - sessionDir: the exclusive `--session-dir` for this launch.
- *  - knownCliId: the pinned id (Pi/Pi-Bolt fresh launches), the id a resume
- *    was started with, or null when the CLI generates it (OMP fresh).
- *  - resumeTarget: the transcript to resume — the resolved path when the file
+ *  - sessionDir: the tab's launch dir under userData. It holds FineVibe's
+ *    own files (sidecar, report, Windows prompt file) - never the CLI's
+ *    transcripts, which go to the CLI's default store.
+ *  - knownCliId: the id a resume was started with; null on a fresh launch
+ *    (the CLI generates it and the report names it).
+ *  - resumeTarget: the transcript to resume - the resolved path when the file
  *    is still on disk (the CLIs append to it in place), else the bare id.
  */
 interface PiCompatibleLaunchState {
-  /** The exclusive `--session-dir`: local userData path, or the host-side
-   * `~/…` spelling for a registry-host launch (audit row 36). */
   sessionDir: string;
   knownCliId: string | null;
   resumeTarget: string | null;
 }
 
-/** Every Pi-compatible provider relocates the same Pi selectors. */
-const SHARED_ENV_KEYS_TO_REMOVE = ['PI_CODING_AGENT_DIR', 'PI_CONFIG_DIR', 'PI_PROFILE', 'PI_CODING_AGENT_SESSION_DIR'];
+/**
+ * Every Pi-compatible provider relocates the same Pi selectors: the profile
+ * FineVibe pins is the single effective agent dir. PI_CODING_AGENT_SESSION_DIR
+ * is deliberately NOT stripped - it is the user's own session-folder choice,
+ * which the CLI honours and lookups follow (sessionDirOverride).
+ */
+const SHARED_ENV_KEYS_TO_REMOVE = ['PI_CODING_AGENT_DIR', 'PI_CONFIG_DIR', 'PI_PROFILE'];
 
 export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
   // Per-provider state: the factory runs once per wrapper module, so this is
@@ -171,27 +182,30 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
         // (Pi-Bolt shares the tree; OMP honors the same variable).
         env.PI_CODING_AGENT_DIR = opts.configDir;
       }
+      // The per-tab report file the session-report extension appends to.
+      const sessionDir = launchStates.get(sessionId)?.sessionDir ?? launchSessionDir(config.id, sessionId);
+      env[SESSION_REPORT_ENV] = sessionReportPath(sessionDir);
       return env;
     }
 
-    buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string }): string[] {
+    buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string; noSession?: boolean }): string[] {
       const args: string[] = [];
-      // Every launch stores its transcripts in its own dir — the
-      // process-scoped ownership signal the sessions watcher adopts by.
       const state = launchStates.get(opts.sessionId);
       const sessionDir = state?.sessionDir ?? launchSessionDir(config.id, opts.sessionId);
-      args.push('--session-dir', sessionDir);
+      // No `--session-dir`: the CLI writes to its own default store (or the
+      // user's override). The extension reports which transcript is this
+      // tab's; an explicit `-e` loads even under `--no-extensions`.
+      args.push('-e', ensureSessionReportExtension());
       if (opts.isResume && opts.cliSessionId) {
         // Resume the exact transcript: the resolved path when it is still on
-        // disk (the CLI appends to it in place), else the bare id.
+        // disk (the CLI appends to it in place), else the bare id, which the
+        // CLI resolves in its default store for this cwd.
         args.push(config.resumeFlag, state?.resumeTarget ?? opts.cliSessionId);
-      } else if (!opts.isResume && config.pinsSessionId && state?.knownCliId) {
-        // Fresh launch: pin the FineVibe-generated id so the transcript is
-        // attributable before its first write. Gated on the config, not just
-        // the state: OMP has no `--session-id` flag and exits on unknown
-        // flags, so a leftover state from a resumed launch must never make
-        // the fresh path push it.
-        args.push('--session-id', state.knownCliId);
+      } else if (opts.noSession) {
+        // Ephemeral run (lead review): the CLI's store is what its resume
+        // pickers list, so a hidden run must write no transcript there.
+        // Verified on pi 1.7.0 and omp 18.12.6 (todos plan P1e).
+        args.push('--no-session');
       }
       if (opts.extraArgs) {
         args.push(...tokenizeArgs(opts.extraArgs));
@@ -261,66 +275,44 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
       return { statusLine: 'finevibe', hooks: 'complete', hookDetails: {} };
     }
 
-    // No hook system reports the session id, so ownership comes from the
-    // launch's exclusive `--session-dir`. A pinned launch (Pi/Pi-Bolt) knows
-    // its id before the first write and the watcher adopts the file carrying
-    // exactly that id; an unpinned one (OMP) adopts the first transcript to
-    // appear there — the dir guarantees it is this process's.
+    // No hook system reports the session id: the session-report extension
+    // does. The watcher adopts whatever this tab's report names - the CLI's
+    // own transcript in its default store - and follows `/new` / `/clear`.
     onSessionStarted(sessionId: string, cwd: string, _win: BrowserWindow, configDir?: string): void {
       const sessionDir = launchSessionDir(config.id, sessionId);
-      const knownCliId = config.pinsSessionId ? randomUUID() : null;
-      launchStates.set(sessionId, { sessionDir, knownCliId, resumeTarget: null });
+      launchStates.set(sessionId, { sessionDir, knownCliId: null, resumeTarget: null });
       ensureLaunchSessionDir(sessionDir);
       writeLaunchSessionMeta(sessionDir, { providerId: config.id, cwd, configDir, createdAt: new Date().toISOString() });
-      if (knownCliId) {
-        // The id is known now, so publish it immediately: the history panel shows
-        // the CLI session id on the live row from spawn, not after the watcher's
-        // first transcript adoption. Best-effort: a STATUS_DIR write failure
-        // must not kill the spawn path — the watcher republishes the same id on
-        // adoption (pi-compatible-session-watcher adopt() retries on failure).
-        try {
-          writeCliSessionId(sessionId, knownCliId);
-        } catch (err) {
-          console.warn(`${config.id}: early session-id publish failed for ${sessionId}:`, err);
-        }
-      }
       config.watcher.start();
-      config.watcher.registerPending(sessionId, cwd, configDir, { sessionDir, knownCliId: knownCliId ?? undefined });
-      if (knownCliId) {
-        // Seed the transcript file AFTER registration (the registration
-        // snapshot would freeze out a pre-existing file) so the CLI's
-        // `--session-id` lookup finds it and starts silent — without it every
-        // fresh launch prints "Warning: No project session found with id ...".
-        // Best-effort: a failed seed only restores the old warning.
-        try {
-          seedLaunchTranscript(sessionDir, knownCliId, cwd);
-        } catch (err) {
-          console.warn(`${config.id}: transcript seed failed for ${sessionId}:`, err);
-        }
-      }
+      config.watcher.registerPending(sessionId, cwd, configDir, { sessionDir });
     }
 
     // A resumed session already knows its cli id, so it is seeded as an
-    // ADOPTED entry (known id + its existing transcript path) — never as an
-    // unidentified pending entry. That is what lets a later `/clear` — a
-    // brand-new transcript under a new id in the launch's own dir — be
-    // re-adopted instead of the tab freezing on the pre-clear file.
+    // ADOPTED entry (known id + its existing transcript path). The report the
+    // resumed CLI writes at startup names the same file (no re-adoption); a
+    // later `/clear` reports a new one, which is adopted.
     onSessionResumed(sessionId: string, cwd: string, _win: BrowserWindow, configDir: string | undefined, cliSessionId: string, opts?: { sourceSessionDir?: string }): void {
       const sessionDir = launchSessionDir(config.id, sessionId);
-      // Where the resumed conversation ACTUALLY lives. A FineVibe launch writes
-      // its transcript only into its own launch dir, so the source session's
-      // dir comes first: this launch's dir is empty by definition, and the
-      // legacy trees never see a FineVibe launch. The CLI resolves `--session`
-      // only inside --session-dir (a path target is accepted as-is): a bare id
-      // in a dir lacking it fails with stderr "No session found matching
-      // '<id>'", exit 1 (pi-bolt 1.7.0, --print path only; TUI failure path
-      // UNVERIFIED-RUNTIME).
-      const sourceFile = opts?.sourceSessionDir
-        ? findTranscriptPathInFlatDir(opts.sourceSessionDir, cliSessionId, cwd)
+      // Where the resumed conversation lives: the CLI's own store first
+      // (every launch since the move, plus legacy transcripts already copied
+      // there, P4). A row launched before the move whose transcript is still
+      // only in its source tab's launch dir (FineVibe used to pass
+      // `--session-dir`) is copied into the store now, so the resume appends
+      // to the store copy; the legacy file is the fallback when the copy fails.
+      // A tab restored at startup keeps its UI id, so its own launch dir can
+      // be the legacy dir too: both are legacy candidates, never shadowing
+      // the store.
+      const inStore = this.getTranscriptPath(cliSessionId, cwd, configDir);
+      const legacyFile = inStore
+        ? null
+        : [opts?.sourceSessionDir, sessionDir]
+          .filter((d): d is string => !!d)
+          .map((d) => findTranscriptPathInFlatDir(d, cliSessionId, cwd))
+          .find((f): f is string => !!f) ?? null;
+      const copied = legacyFile && config.copiesLegacyTranscripts
+        ? copyLegacyTranscriptSync(legacyFile, path.dirname(config.sessionsRoot(configDir)), config.readsSettingsSessionDir)
         : null;
-      // Legacy transcripts live in the default/profile trees; a post-`/clear`
-      // one lives in a previous launch's dir. Resolve before seeding.
-      const adoptedFile = sourceFile ?? this.getTranscriptPath(cliSessionId, cwd, configDir, sessionDir);
+      const adoptedFile = inStore ?? copied ?? legacyFile;
       launchStates.set(sessionId, { sessionDir, knownCliId: cliSessionId, resumeTarget: adoptedFile ?? cliSessionId });
       ensureLaunchSessionDir(sessionDir);
       writeLaunchSessionMeta(sessionDir, { providerId: config.id, cwd, configDir, createdAt: new Date().toISOString() });
@@ -333,24 +325,40 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
       config.watcher.unregister(sessionId);
     }
 
-    /** The id a fresh launch pinned with `--session-id` (null: OMP, resumes). */
+    /** The id a resumed launch was started with (null on a fresh launch). */
     getLaunchCliSessionId(sessionId: string): string | null {
       return launchStates.get(sessionId)?.knownCliId ?? null;
     }
 
     getTranscriptPath(cliSessionId: string, projectPath: string, configDir?: string, sessionDir?: string): string | null {
-      // The launch's own dir first (post-`/clear` transcripts live there),
-      // then the legacy default/profile trees.
-      if (sessionDir) {
+      // `sessionDir` is either the folder the watcher saw the transcript in
+      // (a CLI store folder: checked first, it is the cheap exact hit) or one
+      // of FineVibe's legacy launch dirs. A legacy dir is checked LAST: once
+      // its transcript is copied into the store (P4) the store copy is the
+      // live one, and the legacy file is a stale snapshot.
+      const legacyDir = sessionDir !== undefined
+        && path.dirname(path.resolve(sessionDir)) === path.resolve(launchSessionBaseDir(config.id));
+      if (sessionDir && !legacyDir) {
         const inDir = findTranscriptPathInFlatDir(sessionDir, cliSessionId, projectPath);
         if (inDir) return inDir;
       }
-      // A pinned profile's configDir relocates the agent tree: the legacy
-      // scan runs under <configDir>/sessions. The P2-113 renderer gate lives
-      // at the IPC boundary (ipc-handlers), not here — every main-side caller
-      // threads a configDir it resolved from app state (pty:create gates its
-      // own at the launch; the sessionDir branch above is main-derived).
-      return findTranscriptPathSync(config.sessionsRoot, cliSessionId, projectPath, configDir);
+      // The CLI's default store. A pinned profile's configDir relocates the
+      // agent tree: the scan runs under <configDir>/sessions. The P2-113
+      // renderer gate lives at the IPC boundary (ipc-handlers), not here -
+      // every main-side caller threads a configDir it resolved from app state.
+      const inStore = findTranscriptPathSync(config.sessionsRoot, cliSessionId, projectPath, configDir);
+      if (inStore) return inStore;
+      // The user's own session-folder override (flat, shared by every
+      // project, so the header cwd must match).
+      const override = this.sessionDirOverride(configDir, projectPath);
+      const inOverride = override ? findTranscriptPathInFlatDir(override, cliSessionId, projectPath, true) : null;
+      if (inOverride) return inOverride;
+      return legacyDir && sessionDir ? findTranscriptPathInFlatDir(sessionDir, cliSessionId, projectPath) : null;
+    }
+
+    /** The user's session-folder override for this agent dir, if any. */
+    sessionDirOverride(configDir: string | undefined, cwd: string | undefined): string | undefined {
+      return sessionDirOverride(path.dirname(config.sessionsRoot(configDir)), cwd, config.readsSettingsSessionDir);
     }
 
     /** The CLI's own session name from a resolved transcript path. */
@@ -391,13 +399,24 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
             scan.descriptors.push(...await scanTranscriptSessionsRoot(root, profileId, signal));
           });
         }
+        // The user's session-folder override (flat), when one is set globally.
+        const override = this.sessionDirOverride(undefined, undefined);
+        if (override && !signal?.aborted) {
+          await scan.collect(override, async () => {
+            scan.descriptors.push(...await scanFlatSessionDir(override, undefined, signal));
+          });
+        }
       }
-      // Plus every per-launch dir this app created (flat layout). Legacy
-      // history above is untouched; the sidecar carries each dir's profile.
+      // Plus every per-launch dir this app created before the move to the CLI
+      // default store (flat layout; P0 keeps any dir holding a transcript).
+      // A dir whose transcripts were copied into the store (P4 marker) is
+      // skipped: the store copy is the one listed.
+      // The sidecar carries each dir's profile.
       // Async sweep + mtime-keyed meta cache (PA-19): the sidecar is written
       // once at launch, so per-search re-reads were pure overhead.
       for (const { dir: sessionDir, mtimeMs } of await listLaunchSessionDirs(launchSessionBaseDir(config.id))) {
         if (signal?.aborted) break;
+        if (isLaunchDirCopied(sessionDir)) continue;
         const meta = await readLaunchSessionMetaCached(sessionDir, mtimeMs);
         const profileId = profileIdForConfigDir(config.id, meta?.configDir);
         await scan.collect(sessionDir, async () => {
@@ -405,6 +424,20 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
         });
       }
       return scan.result();
+    }
+
+    /**
+     * One pass of the P4 copy: legacy launch-dir transcripts into the CLI
+     * store, for the provider's own base dir. Idempotent (main.ts runs it at
+     * boot); null for a provider that keeps its legacy dirs in place (OMP).
+     */
+    async copyLegacyTranscripts(): Promise<LegacyCopyResult | null> {
+      if (!config.copiesLegacyTranscripts) return null;
+      return copyLegacyLaunchTranscripts(
+        launchSessionBaseDir(config.id),
+        (configDir) => path.dirname(config.sessionsRoot(configDir)),
+        config.readsSettingsSessionDir,
+      );
     }
 
     async indexTranscript(transcriptPath: string): Promise<{ text: string; cwd: string }> {

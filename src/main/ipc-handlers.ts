@@ -449,21 +449,21 @@ export function registerIpcHandlers(): void {
       win.webContents.send('pty:data', sessionId, `\r\n\x1b[31m${message}\x1b[0m\r\n`);
       win.webContents.send('pty:exit', sessionId, 1, undefined, SPAWN_REJECTED_EXIT_REASON, undefined);
     };
-    // The launch's transcript dir: only the Pi-compatible providers take a
-    // `--session-dir`, and resolveLaunchSessionDir is the ONE derivation both
-    // the registration below and the spawn argv use (audit T2 #5 + row 36).
+    // The tab's launch dir (Pi-compatible providers only): FineVibe's own
+    // per-tab files - sidecar, session report, Windows prompt file - and the
+    // transcripts of tabs launched before the move to the CLI default store.
+    // resolveLaunchSessionDir is the ONE derivation the registration below
+    // and the provider use (audit T2 #5 + row 36).
     const launchSessionDir =
       providerId === 'pi' || providerId === 'pi-bolt' || providerId === 'omp'
         ? resolveLaunchSessionDir(providerId, sessionId)
         : undefined;
-    // The dir the RESUMED conversation lives in. The CLI resolves `--session`
-    // only inside the given --session-dir (measured on pi-bolt 1.7.0: bare id
-    // in a dir lacking it -> stderr "No session found matching '<id>'", exit 1;
-    // --print path only, TUI failure path UNVERIFIED-RUNTIME). A FineVibe
-    // launch writes its transcript only into its own launch dir, so without
-    // this the resume can never find the source transcript. The renderer names
-    // the history row's own UI session id; resolveLaunchSessionDir gates the
-    // provider set and the session-id shape itself (non-Pi -> undefined).
+    // The source tab's launch dir, for a resume of a row launched before the
+    // move to the CLI default store: its transcript lives only there (FineVibe
+    // used to pass `--session-dir`). Newer rows resolve in the CLI store and
+    // this lookup simply misses. The renderer names the history row's own UI
+    // session id; resolveLaunchSessionDir gates the provider set and the
+    // session-id shape itself (non-Pi -> undefined).
     const sourceSessionDir =
       isResume && cliSessionId && sourceSessionId
         ? resolveLaunchSessionDir(providerId, sourceSessionId)
@@ -491,18 +491,17 @@ export function registerIpcHandlers(): void {
       // start mirroring the CLI's own title / derived status from the
       // known conversation. The sync derives what to poll from the
       // provider's capabilities (a provider can be both, e.g. OMP).
-      // sessionDir (Pi/OMP) is the launch's exclusive transcript dir:
-      // path resolution checks it first, so a post-`/clear` transcript is
-      // found where the CLI wrote it, not only in the legacy trees.
-      // sourceSessionDir is where a resumed conversation was WRITTEN: it is
-      // resolved before sessionDir, and the next registration that names no
-      // source dir (the watcher's `/clear` hand-over) drops it.
+      // sessionDir (Pi/OMP) is the tab's launch dir, checked first for a
+      // pre-move transcript; the CLI store is scanned after it.
+      // sourceSessionDir is where a pre-move resumed conversation was
+      // WRITTEN: it is resolved before sessionDir, and the next registration
+      // that names no source dir (the watcher's `/clear` hand-over) drops it.
       registerTranscriptSync(sessionId, providerId, cliSessionId, cwd, configDir, { sessionDir: launchSessionDir, sourceSessionDir });
       // ...and let the provider re-attach to its own on-disk state,
       // seeding the sessions watcher as an ADOPTED entry (known id +
-      // existing transcript path) so a later `/clear` — a brand-new
-      // transcript under a new id in the launch's own dir — is
-      // re-adopted instead of the tab freezing on the pre-clear file.
+      // existing transcript path) so a later `/clear` - which the
+      // session-report extension reports - is re-adopted instead of the tab
+      // freezing on the pre-clear file.
       provider.onSessionResumed?.(sessionId, cwd, win, configDir, cliSessionId, { sourceSessionDir });
     } else {
       provider.onSessionStarted?.(sessionId, cwd, win, configDir);
@@ -1315,9 +1314,8 @@ export function registerIpcHandlers(): void {
     let transcriptPath: string | null = null;
     if (sourceCliSessionId && sourceProvider.getTranscriptPath) {
       try {
-        // Pi/OMP transcripts live only in the exclusive per-launch dir —
-        // resolve it like transcriptExists does, or the handoff finds no
-        // transcript for a session whose tab is (or was) live.
+        // A pre-move Pi/OMP transcript lives only in its tab's launch dir -
+        // resolve it like transcriptExists does; newer ones are in the CLI store.
         const sessionDir = resolveLaunchSessionDir(sourceProviderId, liveSessionId);
         transcriptPath = sourceProvider.getTranscriptPath(sourceCliSessionId, projectPath, configDir, sessionDir);
       } catch (err) {
@@ -1349,8 +1347,8 @@ export function registerIpcHandlers(): void {
       if (!provider.getTranscriptPath) return true;
       // getTranscriptPath returns null when the transcript is absent (every provider
       // verifies existence on disk), so a non-null path means the transcript exists.
-      // Pi/OMP transcripts live only in the exclusive per-launch dir — invisible
-      // to the tree scan, so resolve that dir for live/finalizing tabs.
+      // A pre-move Pi/OMP transcript lives only in its tab's launch dir -
+      // invisible to the CLI-store scan, so resolve that dir too.
       const sessionDir = resolveLaunchSessionDir(providerId, liveSessionId);
       return provider.getTranscriptPath(cliSessionId, projectPath, configDir, sessionDir) !== null;
     } catch (err) {

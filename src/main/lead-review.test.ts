@@ -301,6 +301,8 @@ describe('requestLeadReview', () => {
       systemPrompt: expect.stringContaining('Own the quality bar.'),
       envVars: '',
       configDir: REF.configDir,
+      // A hidden review leaves no transcript in the CLI's resume picker.
+      noSession: true,
     });
     expect(mockResolveLaunchSpec.mock.calls[0][0].systemPrompt).toContain('Files touched:\nsrc/a.ts');
     const [executable, argv] = mockExecFile.mock.calls[0] as [string, string[]];

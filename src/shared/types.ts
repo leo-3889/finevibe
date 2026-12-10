@@ -244,10 +244,11 @@ export interface ArchivedSession {
   liveSessionId?: string;
   /**
    * The UI session id whose launch dir holds THIS conversation's transcript.
-   * A resumed generation appends in place to the source transcript and gets a
-   * fresh (empty) `--session-dir` of its own, so `liveSessionId` alone points
-   * at nothing for a second-generation resume; this chain keeps pointing at
-   * the real one. Absent = the row's own `liveSessionId`.
+   * Needed for Pi/OMP rows launched before the move to the CLI default store
+   * (their transcript lives only in a launch dir): a resumed generation
+   * appends in place to the source transcript, so `liveSessionId` alone points
+   * at an empty dir for a second-generation resume; this chain keeps pointing
+   * at the real one. Absent = the row's own `liveSessionId`.
    */
   resumeSourceSessionId?: string;
   cost: {

@@ -78,6 +78,13 @@ describe('profile-owned environment', () => {
     });
   });
 
+  it('drops a user FINEVIBE_SESSION_REPORT: it would redirect Pi-family session attribution', () => {
+    expect(partitionUserEnv({ FINEVIBE_SESSION_REPORT: '/elsewhere', SAFE: 'yes' }, false)).toEqual({
+      allowed: { SAFE: 'yes' },
+      dropped: ['FINEVIBE_SESSION_REPORT'],
+    });
+  });
+
   it('reports nothing for a clean environment on either platform', () => {
     const env = { PATH: '/usr/local/bin', ANTHROPIC_API_KEY: 'sk' };
     expect(partitionUserEnv(env, true).dropped).toEqual([]);

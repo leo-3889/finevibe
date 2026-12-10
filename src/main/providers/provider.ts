@@ -52,7 +52,8 @@ export interface CliProvider {
    * the spawn path runs no synchronous PATH probe.
    */
   buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string; pathEnv?: string }): Record<string, string>;
-  buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string }): string[];
+  /** `noSession`: an ephemeral run that must leave no transcript (lead review); providers without such a flag ignore it. */
+  buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string; noSession?: boolean }): string[];
   installHooks(win?: BrowserWindow | null, projectPath?: string): Promise<void>;
   installStatusScripts(): void;
   cleanup(): void;
@@ -89,6 +90,13 @@ export interface CliProvider {
    * whole corpus, so every later search re-reads every transcript (P2-70).
    */
   discoverTranscripts?(signal?: AbortSignal): Promise<TranscriptDiscovery>;
+  /**
+   * One idempotent pass copying transcripts FineVibe kept in its legacy
+   * per-launch dirs into the CLI's own store (Pi, Pi-Bolt; P4). main.ts runs
+   * it once at boot, off the boot path. Null = the provider keeps its legacy
+   * dirs in place.
+   */
+  copyLegacyTranscripts?(): Promise<{ dirs: number; copied: number; pending: number } | null>;
   /** Read user-visible text (and optionally the cwd) out of one transcript file. */
   indexTranscript?(transcriptPath: string): Promise<{ text: string; cwd: string }>;
   startConfigWatcher?(win: BrowserWindow, projectPath: string): void;
@@ -110,20 +118,15 @@ export interface CliProvider {
    * Re-attach to on-disk state for a RESUMED session — one spawned with a
    * known `cliSessionId`, so `onSessionStarted` discovery never runs for
    * it. Pi/OMP use this to seed their sessions watcher as an ADOPTED entry
-   * (known id + existing transcript path, inside the launch's exclusive
-   * session dir), which is what lets the session follow a later `/clear`:
-   * the CLI starts a brand-new transcript under a new id in the same dir,
-   * and the watcher re-adopts it (handing the new id to the transcript
-   * sync) instead of the tab freezing on the pre-clear conversation.
+   * (known id + existing transcript path), which is what lets the session
+   * follow a later `/clear`: the CLI starts a brand-new transcript under a
+   * new id, the session-report extension names it, and the watcher re-adopts
+   * it instead of the tab freezing on the pre-clear conversation.
    *
-   * `opts.sourceSessionDir` (Pi-compatible providers only) is the exclusive
-   * launch dir of the session being resumed: the CLI resolves `--session`
-   * only inside the given --session-dir (a path target is accepted as-is),
-   * and a bare id in a dir lacking it fails with stderr "No session found
-   * matching '<id>'", exit 1 (pi-bolt 1.7.0, --print path only; TUI failure
-   * path UNVERIFIED-RUNTIME). A FineVibe launch writes its transcript ONLY
-   * into its own launch dir, so without this the resume resolves against the
-   * NEW launch's empty dir.
+   * `opts.sourceSessionDir` (Pi-compatible providers only) is the launch dir
+   * of the session being resumed. A row launched before the move to the CLI
+   * default store has its transcript only there; the provider resolves it to
+   * a path and resumes by path. Newer rows resolve in the CLI store.
    */
   onSessionResumed?(sessionId: string, cwd: string, win: BrowserWindow, configDir: string | undefined, cliSessionId: string, opts?: { sourceSessionDir?: string }): void;
   /**

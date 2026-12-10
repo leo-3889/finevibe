@@ -5,9 +5,9 @@ import { createProviderSessionWatcher } from './provider-session-watcher';
  * Pi has no hook system to report session IDs back to the host app.
  * Thin named wrapper over the shared provider watcher skeleton (see
  * provider-session-watcher.ts + pi-compatible-session-watcher.ts). Every
- * launch runs with its own `--session-dir`, so ownership is
- * process-scoped: the watcher adopts a transcript by its exclusive
- * directory (and, when the id is known up front, by exact id). Every
+ * launch loads the session-report extension, so ownership is reported per
+ * tab: the watcher adopts exactly the transcript the tab's report names,
+ * in the CLI's own store. Every
  * adopted session is handed to the merged transcript-sync module under
  * the 'pi' provider id.
  */

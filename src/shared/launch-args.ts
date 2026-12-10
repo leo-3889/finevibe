@@ -112,7 +112,7 @@ const CONFLICTING_FLAG_REASONS: Record<string, string> = {
   '--session-dir': "FineVibe tracks sessions in the profile's default storage; a custom session dir would hide them from history, search and resume.",
   '--no-session': 'FineVibe needs the session to be persisted to track it; --no-session (ephemeral) is not supported.',
   '--session': 'FineVibe owns session identity (resume is handled by the session picker); pick the session there instead of passing --session.',
-  '--session-id': 'FineVibe pins --session-id with the id it tracks the transcript by; a later --session-id makes the CLI write under an id the session watcher never sees, so title, status, archive and resume all stop working.',
+  '--session-id': 'FineVibe owns session identity (it pins or tracks the id the transcript is attributed by); a --session-id here would make the CLI write under an id the session tracking never sees, so title, status, archive and resume stop working.',
   '--resume': 'FineVibe owns session identity (resume is handled by the session picker); pick the session there instead of passing --resume.',
   '--continue': 'FineVibe owns session identity (resume is handled by the session picker); pick the session there instead of passing --continue.',
   '-r': 'FineVibe owns session identity (resume is handled by the session picker); pick the session there instead of passing -r.',
@@ -145,8 +145,10 @@ export function findConflictingLaunchFlags(args: string[]): LaunchFlagConflict[]
 /**
  * Environment selectors that point the CLI at a session storage location
  * FineVibe does not track. Detected in user-provided session env (rejected
- * with an actionable pre-spawn error). Inherited values are stripped by the
- * providers' buildEnv so the child always uses the tracked root.
+ * with an actionable pre-spawn error). An inherited (global) value is the
+ * user's own choice: the Pi-family buildEnv keeps it and the transcript
+ * lookups follow it (`sessionDirOverride`); only a per-session override,
+ * which those lookups cannot see, is rejected here.
  */
 const UNSUPPORTED_STORAGE_ENV_KEYS: readonly string[] = [
   'PI_CODING_AGENT_SESSION_DIR',

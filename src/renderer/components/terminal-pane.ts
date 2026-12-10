@@ -38,7 +38,7 @@ interface TerminalInstance {
   /** Resolved profile config dir (CLAUDE_CONFIG_DIR), or undefined for the default ~/.claude. */
   configDir?: string;
   /** Source row's UI session id when this pane resumes a FineVibe launch:
-   * main resolves the transcript in that launch's exclusive dir. */
+   * main resolves a pre-move transcript in that launch's dir. */
   resumeSourceSessionId?: string;
   isResume: boolean;
   wasResumed: boolean;
@@ -364,8 +364,8 @@ export async function spawnTerminal(sessionId: string): Promise<void> {
     if (launch.initialPrompt) instance.pendingPrompt = null;
     if (launch.systemPrompt) instance.pendingSystemPrompt = null;
     // Trailing arg: the source row's UI session id for a resume of a
-    // FineVibe launch - main resolves the transcript in that launch's
-    // exclusive dir (non-Pi providers: main ignores it).
+    // FineVibe launch - main resolves a pre-move transcript in that
+    // launch's dir (non-Pi providers: main ignores it).
     await window.finevibe.pty.create(sessionId, instance.projectPath, instance.cliSessionId, instance.isResume, instance.args, instance.providerId, launch.initialPrompt, launch.systemPrompt, instance.envVars, instance.configDir, instance.resumeSourceSessionId);
   } catch (err) {
     // pty:create rejected (missing binary, ConPTY failure, provider spawn

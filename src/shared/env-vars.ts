@@ -77,6 +77,7 @@ const PROVIDER_OWNED_ENV_KEYS: readonly string[] = [
   'OMP_PROFILE',
   'CLAUDE_IDE_SESSION_ID',
   'FINEVIBE_SESSION_ID',
+  'FINEVIBE_SESSION_REPORT',
   'COPILOT_HOME',
 ];
 
@@ -94,6 +95,7 @@ const PROVIDER_OWNED_ENV_REASONS: Readonly<Record<string, string>> = {
   OMP_PROFILE: 'selects an Oh my Pi profile — pick it in the Profile field instead',
   CLAUDE_IDE_SESSION_ID: 'keys the status files the Claude hooks write for this session',
   FINEVIBE_SESSION_ID: 'keys the status files the provider hooks write for this session',
+  FINEVIBE_SESSION_REPORT: 'names the file the Pi-family session-report extension tells FineVibe which transcript this tab owns through',
 };
 
 /**

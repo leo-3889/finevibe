@@ -9,10 +9,10 @@ import { registerTranscriptSync } from './session-transcript-sync';
  *
  * Thin wrapper over the shared Pi-compatible watcher (see
  * pi-compatible-session-watcher.ts), registered under the `pi-bolt` provider
- * id. Every launch runs with its own `--session-dir`, so ownership is
- * process-scoped: the watcher adopts a transcript by its exclusive directory
- * (and, when the id is known up front, by exact id) — the shared tree is safe
- * to watch because adoption is keyed by the launch dir, not the provider.
+ * id. Every launch loads the session-report extension, so ownership is
+ * reported per tab: the watcher adopts exactly the transcript the tab's
+ * report names - the shared tree is safe because adoption is keyed by the
+ * tab's report, not by the folder or the provider.
  * `registerTranscriptSync` mirrors BOTH title and status for Pi-Bolt: it
  * declares `selfTitles: true` and reads the CLI's `session_info` name (set
  * via `--name`, `/name`, or extensions calling `pi.setSessionName()`), so a

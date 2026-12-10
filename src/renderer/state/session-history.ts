@@ -45,7 +45,7 @@ interface ResumeSourceData {
   name: string;
   /** Source session's profile, so its transcript can be located in the right config dir. */
   profileId?: string;
-  /** Live tab id, so Pi/OMP handoffs can resolve the exclusive per-launch transcript dir. */
+  /** Live tab id, so Pi/OMP handoffs can resolve a pre-move transcript in its launch dir. */
   liveSessionId?: string;
 }
 

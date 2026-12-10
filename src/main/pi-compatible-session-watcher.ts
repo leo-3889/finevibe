@@ -1,38 +1,33 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { BrowserWindow } from 'electron';
 import { writeCliSessionId } from './hook-status';
-import { readSessionHeaderSync } from './providers/pi-compatible-transcripts';
 import { getMainWindow } from './main-window';
+import { readLatestSessionReport, sessionReportPath } from './session-report-extension';
+import type { SessionReportEntry } from './session-report-extension';
 
 /**
  * Shared transcript-ownership watcher for Pi-compatible providers (Pi,
  * OMP and Pi-Bolt).
  *
- * Ownership is process-scoped, not inferred: every launch runs with
- * `--session-dir <dir>` pointing at a directory that only that launch
- * writes to (see launch-session-dir.ts). A registration therefore names
- * its exclusive directory, and a transcript file is attributed the moment
- * it appears IN THAT DIRECTORY — no cwd matching, no timestamp freshness
- * window, no cross-tab ambiguity. An external CLI run in the same project
- * (or the same profile) writes to the user's default sessions tree, never
- * into a per-launch dir, so it can never be adopted.
+ * Ownership is REPORTED, not inferred. The CLIs write their transcripts into
+ * their own default store (a per-launch-cwd folder, or the user's
+ * `sessionDir` override), which several tabs may share. Every FineVibe launch
+ * loads the session-report extension (session-report-extension.ts), which
+ * appends the CLI's live transcript path and id to a per-tab report file in
+ * the tab's launch dir on every session start and switch. The watcher adopts
+ * exactly the newest reported entry: no cwd matching, no timestamp
+ * freshness window, no cross-tab ambiguity - two tabs in one project write
+ * to the same folder but to different report files.
  *
- * Two attribution modes per registration:
- *  - knownCliId: the CLI id is known before the first write (Pi fresh
- *    launches pass a FineVibe-generated id via `--session-id`; every
- *    resume knows its id). The watcher adopts the file carrying exactly
- *    that id.
- *  - unknown id (OMP fresh launches): the first transcript to appear in
- *    the exclusive dir is adopted — the directory guarantees it is this
- *    process's.
+ * A `/new` / `/clear` (a fresh transcript under a new random id, with no link
+ * to the previous file) is reported by the extension like a start, so the
+ * adopted id follows it. A launch whose CLI never reports (an old CLI, the
+ * extension failed to load) adopts nothing and is logged once: status stays
+ * unavailable rather than guessed.
  *
- * A `/clear` (the CLI starting a brand-new transcript in the same storage
- * root) is an ownership TRANSITION with the same evidence: a NEWER file
- * appears in the session's own dir, and the adopted id follows it. Files
- * that already existed at registration (a re-spawn reusing the same UI
- * session dir) are snapshotted into the registration generation and can
- * never be adopted.
+ * The report file is removed at registration, which runs before the spawn,
+ * so a re-spawn of the same UI session never re-adopts the previous launch's
+ * report.
  */
 
 interface CompatibleSessionWatcherOptions {
@@ -42,14 +37,15 @@ interface CompatibleSessionWatcherOptions {
     cliSessionId: string,
     projectPath: string,
     configDir: string | undefined,
+    /** The folder holding the adopted transcript (its flat-dir lookup root). */
     sessionDir: string | undefined
   ) => void;
 }
 
 export interface RegisterPendingOptions {
-  /** Exclusive per-launch session dir; transcripts of this session appear only here. */
+  /** The tab's launch dir: holds its report file (and sidecar). */
   sessionDir?: string;
-  /** Known CLI session id (Pi fresh launches, every resume). */
+  /** Known CLI session id (resumes). */
   knownCliId?: string;
   /** Existing transcript path to seed as already adopted (resumes). */
   adoptedFile?: string;
@@ -65,268 +61,110 @@ export interface CompatibleSessionWatcher {
 interface WatchedSession {
   projectPath: string;
   configDir?: string;
-  /** Exclusive per-launch dir this session's transcripts appear in. */
+  /** The tab's launch dir (watched; holds the report). */
   sessionDir: string;
-  /** CLI id known before the first write; undefined = first file wins. */
-  knownCliId?: string;
-  /** Transcript files that existed at registration — never adopted. */
-  knownGeneration: number;
+  reportFile: string;
   registeredAt: number;
-  /**
-   * Set once this session's transcript is adopted (seeded on resume, or
-   * adopted on first write). Kept (not deleted) so a later `/clear` — a
-   * newer transcript under a new id in the SAME dir — can be re-adopted,
-   * keeping the synced title/status on the live conversation.
-   */
+  /** Report size at the last read; an unchanged size skips the read. */
+  reportSize: number;
   adoptedFile?: string;
   adoptedCliId?: string;
-  adoptedFileTs?: number | null;
-  /**
-   * Discovery generation of the adopted file. A `/clear` re-adoption
-   * re-baselines `knownGeneration` to it (PA-05), so the files a cleared tab
-   * leaves behind stop being read at all.
-   */
-  adoptedGeneration?: number;
-}
-
-interface Candidate {
-  file: string;
-  sessionId: string;
-  /** ISO timestamp parsed from the filename, or null when absent/unparseable. */
-  fileTs: number | null;
-  /** Discovery generation of this file in its dir's history (PA-05 gate). */
-  generation: number;
+  /** Logged once when no report arrives within NO_REPORT_WARN_MS. */
+  warnedNoReport?: boolean;
 }
 
 /**
- * Filenames are <ISO-timestamp>_<uuid>.jsonl with ':' and '.' rewritten as
- * '-' (e.g. 2026-08-15T23-09-32-005Z). Returns the timestamp in ms, or null
- * when the filename doesn't start with one.
- */
-function filenameTimestampMs(file: string): number | null {
-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_/.exec(path.basename(file));
-  if (!m) return null;
-  const ts = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`);
-  return Number.isNaN(ts) ? null : ts;
-}
-
-/**
- * Event-driven scan pacing. A transcript is appended continuously during
- * an agent turn, so every per-launch-dir watcher fires many times per
- * second; scanning on each event would re-read the header (open + 8KB read
- * + JSON.parse) of every transcript in the tree.
- *
- *  - SCAN_DEBOUNCE_MS coalesces a burst into one scan. The timer is NOT
- *    re-armed while pending, so the window is measured from the burst's
- *    first event and a continuous stream can never starve discovery.
- *  - SCAN_MIN_SPACING_MS is the floor between consecutive event-driven
- *    scans, capping the steady-state rate at ~1/sec no matter how chatty
- *    the watchers are.
- *
- * The POLL_INTERVAL_MS fallback stays the correctness guarantee, so events
- * dropped by the coalescing cost at most one poll tick of latency.
+ * Event-driven scan pacing. SCAN_DEBOUNCE_MS coalesces a burst of watch
+ * events into one scan (the timer is never re-armed while pending, so a
+ * stream cannot starve discovery); SCAN_MIN_SPACING_MS floors the rate. The
+ * POLL_INTERVAL_MS fallback stays the correctness guarantee.
  */
 const SCAN_DEBOUNCE_MS = 250;
 const SCAN_MIN_SPACING_MS = 1_000;
 const POLL_INTERVAL_MS = 2_000;
+/** A CLI reports within a second or two of startup; past this, say so once. */
+const NO_REPORT_WARN_MS = 30_000;
 
 export function createCompatibleSessionWatcher(
   options: CompatibleSessionWatcherOptions = {}
 ): CompatibleSessionWatcher {
   const watchedSessions = new Map<string, WatchedSession>();
-  const assignedIds = new Set<string>();
-  // One registration history per dir (files seen so far + generation
-  // counter), so a re-spawn reusing the same UI session dir cannot adopt
-  // the previous launch's transcripts.
-  const histories = new Map<string, { generation: number; files: Map<string, number> }>();
-  const directoryCache = new Map<string, { mtime: number; checked: number; names: string[] }>();
-  const dirtyDirectories = new Set<string>();
-  // One native watcher per per-launch dir, shared by every session that
-  // uses it (a re-spawn reuses the dir).
+  // One native watcher per launch dir (a re-spawn reuses the dir).
   const dirWatchers = new Map<string, fs.FSWatcher>();
-
-  function readDirectory(dir: string, force = false): string[] {
-    const cached = directoryCache.get(dir);
-    let mtime = Number.NaN;
-    try { mtime = fs.statSync(dir).mtimeMs; } catch { /* Fall back to enumeration. */ }
-    if (!force && cached && cached.mtime === mtime && !dirtyDirectories.has(dir) && Date.now() - cached.checked < 30_000) return cached.names;
-    try {
-      const names = fs.readdirSync(dir);
-      directoryCache.set(dir, { mtime, checked: Date.now(), names });
-      dirtyDirectories.delete(dir);
-      return names;
-    } catch { directoryCache.delete(dir); return []; }
-  }
-
-  /** Flat listing: per-launch dirs hold transcripts directly (no per-cwd subdirs). */
-  function refreshHistory(dir: string, force = false): { generation: number; files: Map<string, number>; current: string[] } {
-    let history = histories.get(dir);
-    if (!history) { history = { generation: 0, files: new Map() }; histories.set(dir, history); }
-    const current: string[] = [];
-    for (const name of readDirectory(dir, force)) {
-      if (!name.endsWith('.jsonl')) continue;
-      const file = path.join(dir, name);
-      if (!history.files.has(file)) history.files.set(file, ++history.generation);
-      current.push(file);
-    }
-    return { ...history, current };
-  }
-
-  // Bounded: the set exists to dedupe ids already adopted; evict oldest
-  // (Sets preserve insertion order) so it can't grow for the app's lifetime.
-  const MAX_ASSIGNED_IDS = 1000;
-  function rememberAssignedId(id: string): void {
-    if (assignedIds.size >= MAX_ASSIGNED_IDS) {
-      const oldest = assignedIds.values().next().value;
-      if (oldest !== undefined) assignedIds.delete(oldest);
-    }
-    assignedIds.add(id);
-  }
+  const dirtyDirectories = new Set<string>();
 
   let pollInterval: ReturnType<typeof setInterval> | null = null;
-  /** Pending coalesced scan; non-null while a burst is being collapsed. */
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
-  /** When the last scan actually ran, so pacing sees poll scans too. */
   let lastScanAt = 0;
 
   /**
-   * Commit an adoption: publish the id to the renderer, mark it assigned,
-   * record it on the watched session, and fire the follow-up wiring. A
-   * failed id write leaves the session in its prior state so the next scan
-   * retries (never crash the timer/watch callback).
+   * Commit an adoption: publish the id, record it, fire the follow-up wiring.
+   * A failed id write keeps the prior state so the next scan retries.
    */
-  function adopt(uiId: string, p: WatchedSession, cand: Candidate): boolean {
+  function adopt(uiId: string, p: WatchedSession, entry: SessionReportEntry): boolean {
     try {
-      writeCliSessionId(uiId, cand.sessionId);
+      writeCliSessionId(uiId, entry.id);
     } catch {
-      // Disk full / permissions — keep prior state, retry on the next scan.
       return false;
     }
-    rememberAssignedId(cand.sessionId);
-    // PA-05: a `/clear` re-adoption supersedes the previous transcript. The
-    // dir is exclusive to this session and the newest file wins, so every
-    // file at or below the superseded file's generation can never be adopted
-    // again — re-baseline the generation gate to it. Without this each
-    // `/clear` leaves a stale file whose header (open + 8 KiB + JSON.parse)
-    // is re-read on every later scan: k clears ⇒ k+1 header reads per tick.
-    if (p.adoptedGeneration !== undefined) {
-      p.knownGeneration = Math.max(p.knownGeneration, p.adoptedGeneration);
-    }
-    p.adoptedFile = cand.file;
-    p.adoptedCliId = cand.sessionId;
-    p.adoptedFileTs = cand.fileTs;
-    p.adoptedGeneration = cand.generation;
-    // Follow-up wiring (e.g. starting the transcript sync) must not undo an
-    // adoption if the callback throws.
+    p.adoptedFile = entry.file ?? undefined;
+    p.adoptedCliId = entry.id;
     try {
-      options.onAdopted?.(uiId, cand.sessionId, p.projectPath, p.configDir, p.sessionDir);
+      options.onAdopted?.(uiId, entry.id, p.projectPath, p.configDir, entry.file ? path.dirname(entry.file) : undefined);
     } catch { /* best-effort */ }
     return true;
   }
 
-  /**
-   * Post-registration files of one session's exclusive dir.
-   *
-   * Steady state reads ZERO headers per tab (PA-03):
-   *  - the adopted file is skipped outright — its id is already recorded as
-   *    `p.adoptedCliId` (and it is in `assignedIds`, which is what dropped it
-   *    from the candidates only AFTER the read used to);
-   *  - after a `/clear`, `adopt()` re-baselines the generation (PA-05), so the
-   *    superseded files are excluded by the gate instead of by a header read.
-   *
-   * A known-id registration whose dir holds exactly one unclaimed file needs no
-   * header either: the dir is exclusive to this launch, so that file can only
-   * be its transcript. With several files the header id is what picks the right
-   * one, so they are read — and the header read remains the only way to learn
-   * a genuinely unknown id (an OMP first write, a `/clear`'s new id).
-   */
-  function collectCandidates(p: WatchedSession): Candidate[] {
-    const history = refreshHistory(p.sessionDir);
-    const fresh: Array<{ file: string; generation: number }> = [];
-    for (const full of history.current) {
-      const generation = history.files.get(full) ?? 0;
-      if (generation <= p.knownGeneration) continue;
-      if (full === p.adoptedFile) continue;
-      fresh.push({ file: full, generation });
-    }
-    if (fresh.length === 0) return [];
+  function reportSize(file: string): number {
+    try { return fs.statSync(file).size; } catch { return 0; }
+  }
 
-    const knownId = p.knownCliId;
-    if (
-      knownId !== undefined && p.adoptedFile === undefined &&
-      fresh.length === 1 && !assignedIds.has(knownId)
-    ) {
-      const only = fresh[0];
-      return [{
-        file: only.file,
-        sessionId: knownId,
-        fileTs: filenameTimestampMs(only.file),
-        generation: only.generation,
-      }];
+  function scanSession(uiId: string, p: WatchedSession): void {
+    const size = reportSize(p.reportFile);
+    if (size === 0) {
+      if (!p.adoptedCliId && !p.warnedNoReport && Date.now() - p.registeredAt > NO_REPORT_WARN_MS) {
+        p.warnedNoReport = true;
+        console.warn(`[pi-compatible-watcher] no session report for ${uiId} after ${NO_REPORT_WARN_MS / 1000}s; status unavailable (did the CLI load the FineVibe extension?)`);
+      }
+      return;
     }
-
-    const out: Candidate[] = [];
-    for (const f of fresh) {
-      const header = readSessionHeaderSync(f.file);
-      if (!header || assignedIds.has(header.id)) continue;
-      out.push({ file: f.file, sessionId: header.id, fileTs: filenameTimestampMs(f.file), generation: f.generation });
+    if (size === p.reportSize) return;
+    const entry = readLatestSessionReport(p.reportFile);
+    if (!entry) return;
+    if (entry.id === p.adoptedCliId && (entry.file ?? undefined) === p.adoptedFile) {
+      p.reportSize = size;
+      return;
     }
-    return out;
+    if (adopt(uiId, p, entry)) p.reportSize = size;
   }
 
   /**
-   * One discovery pass. `dirs`, when given, restricts the sweep to the
-   * directories the watchers reported dirty (PA-04): a rename in one tab's dir
-   * used to re-scan every session's dir — an N-tab sweep per burst, while the
-   * dirty set already named the one dir that changed. The 2 s poll stays the
-   * full-sweep backbone that catches anything the events missed.
+   * One discovery pass. `dirs`, when given, restricts the sweep to the launch
+   * dirs the watchers reported dirty; the 2 s poll is the full sweep.
    */
   function scanForNewSessions(dirs?: ReadonlySet<string>): void {
-    if (watchedSessions.size === 0) return;
-
     for (const [uiId, p] of watchedSessions) {
       if (dirs && !dirs.has(p.sessionDir)) continue;
-      const candidates = collectCandidates(p);
-      if (candidates.length === 0) continue;
-
-      if (!p.adoptedFile) {
-        // Fresh adoption: claim this session's first transcript.
-        const match = p.knownCliId
-          ? candidates.find((c) => c.sessionId === p.knownCliId)
-          : candidates[0];
-        if (match) adopt(uiId, p, match);
-        continue;
-      }
-
-      // `/clear` re-adoption: a NEWER transcript in this session's own dir
-      // is its fresh start. The dir is exclusive to this session, so there
-      // is no ambiguity to resolve and no freshness window to bound — any
-      // new file here is this process's.
-      const match = candidates.find((c) => c.sessionId !== p.adoptedCliId);
-      if (match) adopt(uiId, p, match);
+      scanSession(uiId, p);
     }
   }
 
   function registerPending(sessionId: string, projectPath: string, configDir: string | undefined, opts: RegisterPendingOptions = {}): void {
     const { sessionDir, knownCliId, adoptedFile } = opts;
     if (!sessionDir) return;
-    // A re-registration (re-spawn of the same UI session) replaces the
-    // entry: the fresh snapshot below re-baselines the generation, so the
-    // previous launch's files are excluded again.
-    const knownGeneration = refreshHistory(sessionDir, true).generation;
-    const seeded = adoptedFile
-      ? { adoptedFile, adoptedCliId: knownCliId, adoptedFileTs: filenameTimestampMs(adoptedFile) }
-      : {};
+    const reportFile = sessionReportPath(sessionDir);
+    // Registration runs before the spawn: a previous launch's report must not
+    // be re-adopted by this one.
+    try { fs.rmSync(reportFile, { force: true }); } catch { /* best-effort */ }
     watchedSessions.set(sessionId, {
       projectPath,
       configDir,
       sessionDir,
-      knownCliId,
-      knownGeneration,
+      reportFile,
       registeredAt: Date.now(),
-      ...seeded,
+      reportSize: 0,
+      ...(knownCliId ? { adoptedCliId: knownCliId, adoptedFile } : {}),
     });
-    if (adoptedFile && knownCliId) rememberAssignedId(knownCliId);
     watchDir(sessionDir);
   }
 
@@ -334,7 +172,6 @@ export function createCompatibleSessionWatcher(
     const p = watchedSessions.get(sessionId);
     watchedSessions.delete(sessionId);
     if (!p) return;
-    // Close the dir's watcher only when no other session uses it.
     const stillUsed = [...watchedSessions.values()].some((s) => s.sessionDir === p.sessionDir);
     if (!stillUsed) {
       const w = dirWatchers.get(p.sessionDir);
@@ -342,53 +179,29 @@ export function createCompatibleSessionWatcher(
         try { w.close(); } catch { /* already closed */ }
         dirWatchers.delete(p.sessionDir);
       }
-      histories.delete(p.sessionDir);
-      // O(1) by key (PA-28): the old code iterated every cache entry to drop
-      // one, so unregistering one of 200 tabs scanned 200 keys.
-      directoryCache.delete(p.sessionDir);
       dirtyDirectories.delete(p.sessionDir);
     }
   }
 
-  /**
-   * Run one scan and record when it ran, so the event-driven pacing also
-   * sees poll-driven scans: a poll that just ran means a following burst can
-   * wait out its full spacing instead of scanning again immediately.
-   */
   function runScan(dirs?: ReadonlySet<string>): void {
     lastScanAt = Date.now();
     if (watchedSessions.size > 0) scanForNewSessions(dirs);
   }
 
-  /**
-   * Coalesce watch events into one scan (see SCAN_DEBOUNCE_MS /
-   * SCAN_MIN_SPACING_MS). The pending timer is never re-armed, so a
-   * continuous stream of events collapses to one scan per window rather
-   * than one per event, and the window can never be pushed out
-   * indefinitely — discovery is never starved.
-   */
   function scheduleScan(): void {
     if (scanTimer) return;
-    const delay = Math.max(
-      SCAN_DEBOUNCE_MS,
-      SCAN_MIN_SPACING_MS - (Date.now() - lastScanAt)
-    );
+    const delay = Math.max(SCAN_DEBOUNCE_MS, SCAN_MIN_SPACING_MS - (Date.now() - lastScanAt));
     scanTimer = setTimeout(() => {
       scanTimer = null;
-      // PA-04: scan only the dirs the watchers named. An event that named
-      // nothing (a pure 'change') leaves the set empty → the full sweep runs,
-      // exactly as before. Snapshot first: dirs added while the scan ran must
-      // survive it, and readDirectory() clears each dir it re-enumerates.
       const dirty = dirtyDirectories.size > 0 ? new Set(dirtyDirectories) : undefined;
+      dirtyDirectories.clear();
       runScan(dirty);
-      if (dirty) for (const dir of dirty) dirtyDirectories.delete(dir);
     }, delay);
   }
 
   function start(): void {
     if (pollInterval) return;
-
-    // Look the window up per tick — a window destroyed and recreated (macOS
+    // Look the window up per tick - a window destroyed and recreated (macOS
     // dock re-activate) must not kill the polling fallback for good.
     pollInterval = setInterval(() => {
       if (watchedSessions.size === 0) return;
@@ -398,18 +211,14 @@ export function createCompatibleSessionWatcher(
   }
 
   function watchDir(dir: string): void {
-    const existing = dirWatchers.get(dir);
-    if (existing) return;
+    if (dirWatchers.get(dir)) return;
     try {
-      const w = fs.watch(dir, (event) => {
-        if (event === 'rename') dirtyDirectories.add(dir);
+      const w = fs.watch(dir, () => {
+        dirtyDirectories.add(dir);
         scheduleScan();
       });
-      // An FSWatcher error (EMFILE, the watched dir removed) emits 'error'
-      // on the watcher; with no listener that is an uncaught exception in
-      // main — it takes down the process and every live PTY with it. Log
-      // once per watcher, release the slot, and keep the polling fallback
-      // alive (same contract as hook-status/session-transcript-sync).
+      // An FSWatcher 'error' with no listener is an uncaught exception in
+      // main. Log once, release the slot, keep the poll.
       let errorLogged = false;
       w.on('error', () => {
         if (!errorLogged) {
@@ -441,10 +250,7 @@ export function createCompatibleSessionWatcher(
       pollInterval = null;
     }
     watchedSessions.clear();
-    histories.clear();
-    directoryCache.clear();
     dirtyDirectories.clear();
-    assignedIds.clear();
   }
 
   return { start, registerPending, unregister, stop };

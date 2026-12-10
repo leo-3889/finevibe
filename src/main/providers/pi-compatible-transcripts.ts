@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 import * as readline from 'readline';
 import type { TranscriptDescriptor } from './provider';
 import type { CliSessionStatus } from '../../shared/types';
@@ -411,47 +412,47 @@ export async function readSessionHeaderAsync(filePath: string): Promise<Compatib
 }
 
 /**
- * Audit 109v — ACCEPTED LIMIT. The seed header pins Pi's CURRENT_SESSION_VERSION
- * (`3`), the exact line the CLI writes on create. There is no cheap probe to
- * read at seed time: the only version probe in the codebase is
- * `claude-version.ts getClaudeVersion`, a 3 s `execSync`, and the Pi family has
- * none — a spawn per launch on the PTY hot path costs more (a blocking probe
- * before every Pi/Pi-Bolt terminal) than the mismatch it would prevent, since
- * the seed exists only so the CLI's `--session-id` lookup HITS: the CLI opens
- * the file and appends, and today's Pi/Pi-Bolt accept a v3 header without
- * migrating it.
- *
- * Ceiling: if the Pi family bumps CURRENT_SESSION_VERSION behind a required
- * shape change, a seed file is an old-version transcript the CLI migrates (or
- * refuses) at open. Owner-visible note: docs/provider-contracts.md
- * launch-arguments paragraph (the audit-109v accepted-limit sentence) — bump
- * this constant with the CLI, pinned by
- * `pi-compatible-transcripts.test.ts §seedLaunchTranscript`.
+ * The user's own session-folder override, resolved the way the CLIs do
+ * (pi 1.7.0 `main.js`: `--session-dir` > PI_CODING_AGENT_SESSION_DIR >
+ * settings `sessionDir`; omp 18.12.6 `cli/args.ts` honours the env var).
+ * FineVibe never passes `--session-dir`, so the env var wins, then - for the
+ * Pi settings readers - the project `.pi/settings.json`, then the agent
+ * dir's `settings.json`. An override is a FLAT folder shared by every
+ * project (no per-cwd subfolder), so lookups in it must check the cwd.
+ * Undefined = the CLI's default per-cwd store.
  */
-export const SEED_SESSION_VERSION = 3;
-
-/**
- * Seed an empty transcript (header line only) for a fresh Pi/Pi-Bolt
- * launch that pins `--session-id <id>`: the CLI looks the id up in its
- * `--session-dir` before creating, and warns
- * "No project session found with id ...; creating a new session" when the
- * file is absent. Writing the header first makes the lookup hit — the CLI
- * opens the file and appends to it, silently. Call AFTER the watcher
- * registers the dir (its registration snapshots existing files as
- * never-adoptable; a post-registration file is adopted as the launch's
- * transcript).
- */
-export function seedLaunchTranscript(sessionDir: string, cliSessionId: string, cwd: string): void {
-  const timestamp = new Date().toISOString();
-  const file = path.join(sessionDir, `${timestamp.replace(/[:.]/g, '-')}_${cliSessionId}.jsonl`);
-  const header = {
-    type: 'session',
-    version: SEED_SESSION_VERSION,
-    id: cliSessionId,
-    timestamp,
-    cwd: path.resolve(cwd),
+export function sessionDirOverride(
+  agentDirPath: string,
+  cwd: string | undefined,
+  readSettings: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const isHome = (value: string): boolean => value === '~' || value.startsWith('~/') || value.startsWith('~\\');
+  const expand = (value: string, base: string): string =>
+    path.resolve(base, isHome(value) ? path.join(os.homedir(), value.slice(1)) : value);
+  // The CLI resolves a relative env value against ITS cwd - the project the
+  // tab runs in - not FineVibe's own process cwd (System32 for a Start-menu
+  // launch). Without a cwd (global search) only an absolute value is usable.
+  const fromEnv = env.PI_CODING_AGENT_SESSION_DIR;
+  if (fromEnv) {
+    if (cwd) return expand(fromEnv, cwd);
+    return isHome(fromEnv) || path.isAbsolute(fromEnv) ? expand(fromEnv, '/') : undefined;
+  }
+  if (!readSettings) return undefined;
+  const fromSettings = (file: string): string | undefined => {
+    try {
+      const v = JSON.parse(fs.readFileSync(file, 'utf8'))?.sessionDir;
+      return typeof v === 'string' && v ? v : undefined;
+    } catch {
+      return undefined;
+    }
   };
-  fs.writeFileSync(file, `${JSON.stringify(header)}\n`, { flag: 'wx' });
+  if (cwd) {
+    const project = fromSettings(path.join(cwd, '.pi', 'settings.json'));
+    if (project) return expand(project, cwd);
+  }
+  const global = fromSettings(path.join(agentDirPath, 'settings.json'));
+  return global ? expand(global, agentDirPath) : undefined;
 }
 
 /**
@@ -613,19 +614,24 @@ export function findTranscriptPathSync(
  * (see launch-session-dir.ts) hold transcripts directly, with no per-cwd
  * subdirs.
  *
- * The cwd rule is deliberately NOT applied here, and that is a difference from
- * the shared-tree search above, not an oversight: a launch dir is named after
+ * The cwd rule is NOT applied by default (`requireCwd` is false for a launch
+ * dir), and that is a difference from the shared-tree search above, not an
+ * oversight: a launch dir is named after
  * the FineVibe session id (`<userData>/<provider>-sessions/<uiSessionId>`), so
  * only that session's launches ever write into it and the id in the filename is
  * already the ownership proof. Requiring `sameCwd` on top meant a project that
  * was moved or renamed stopped resolving - its icon AND title froze indefinitely
  * behind a 2 s-to-60 s backoff - while the watcher kept adopting the same file by
- * id. The shared tree has no such exclusivity, so it keeps the cwd rule.
+ * id. The shared tree has no such exclusivity, so it keeps the cwd rule, and so
+ * does a user `sessionDir` override folder (flat but shared by every project):
+ * its callers pass `requireCwd = true`.
  */
 export function findTranscriptPathInFlatDir(
   flatDir: string,
   cliSessionId: string,
-  _projectPath: string
+  projectPath: string,
+  /** True for a folder shared by every project (a user `sessionDir` override). */
+  requireCwd = false
 ): string | null {
   try {
     if (!fs.existsSync(flatDir)) return null;
@@ -638,6 +644,7 @@ export function findTranscriptPathInFlatDir(
       // session the filename claims, and it is untrusted input (see the
       // COMPATIBLE_SESSION_ID_RE gate upstream).
       if (!header || header.id !== cliSessionId) continue;
+      if (requireCwd && !sameCwd(header.cwd, projectPath)) continue;
       return full;
     }
     return null;

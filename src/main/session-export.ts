@@ -21,9 +21,10 @@ export interface SessionExportParams {
 }
 
 /**
- * The exclusive per-launch session dir of a Pi/OMP tab, when the export
- * carries the live (or finalizing) UI session id. Their transcripts live
- * ONLY in that dir — the provider tree scan never sees them.
+ * The launch dir of a Pi/OMP tab, when the export carries the live (or
+ * finalizing) UI session id. A tab launched before the move to the CLI
+ * default store has its transcript ONLY there; newer ones are in the CLI
+ * store, which the provider scans after this dir.
  */
 export function resolveLaunchSessionDir(providerId: ProviderId, liveSessionId?: string): string | undefined {
   if ((providerId !== 'pi' && providerId !== 'omp' && providerId !== 'pi-bolt') || !liveSessionId) return undefined;

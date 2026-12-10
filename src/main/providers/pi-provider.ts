@@ -9,8 +9,8 @@ import { startPiSessionWatcher, registerPendingPiSession, unregisterPiSession, s
  *
  *  - Binary `pi`, agent dir `~/.pi/agent` (relocated via PI_CODING_AGENT_DIR),
  *    transcripts in `<agentDir>/sessions`, config surface `mcp.json`.
- *  - Fresh launches pin a FineVibe-generated id with `--session-id`; resumes
- *    use `--session <path|id>`.
+ *  - Transcripts go to the CLI's own store (or the user's `sessionDir`
+ *    override, also read from settings.json); resumes use `--session <path|id>`.
  *  - Global search enumerates the shared `~/.pi/agent` corpus — Pi owns it,
  *    including sessions a terminal `pi-bolt` run writes into the same tree.
  *  - Plan mode: permanent non-support. The Pi author states it as an explicit
@@ -31,7 +31,8 @@ export class PiProvider extends createPiCompatibleProvider({
   sessionsRoot: piSessionsRoot,
   mcpConfigDir: piAgentDir,
   readTitle: readTranscriptTitleWithSessionInfoSync,
-  pinsSessionId: true,
+  readsSettingsSessionDir: true,
+  copiesLegacyTranscripts: true,
   resumeFlag: '--session',
   discoverSharedRoots: true,
 }) {}
