@@ -5,7 +5,7 @@ import { t } from './i18n.js';
 import type { SelectOption } from './components/custom-select.js';
 import type { Profile, ProjectRecord, ProviderId } from '../shared/types.js';
 
-/** Profiles whose provider declares `capabilities.profiles` (today: Claude, Pi, OMP). */
+/** Profiles whose provider declares `capabilities.profiles` (today: Claude, Pi, Pi-Bolt, OMP). */
 export function profileCapableProfiles(): Profile[] {
   return appState.profiles.filter((p) => getProviderCapabilities(p.providerId)?.profiles === true);
 }
