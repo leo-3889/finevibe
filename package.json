@@ -1,6 +1,6 @@
 {
   "name": "finevibe",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "A terminal-centric IDE for AI-powered CLI tools, built on Electron",
   "author": {
     "name": "leo-3889",

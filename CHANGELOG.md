@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.0.1] - 2026-12-11
+
+### Features
+
+- Active Sessions can list all six statuses: idle and stopped now have their own Appearance checkboxes (off by default, so the default view is unchanged)
+
+### Fixes
+
+- Pi, Pi-Bolt and OMP sessions now live in the CLI's own per-project session store (or your `PI_CODING_AGENT_SESSION_DIR` / settings `sessionDir`), so `pi -r` in a project lists them; older Pi and Pi-Bolt transcripts are copied there once at startup, and the originals are kept
+- A restored or resumed Pi-family tab reopens its real conversation instead of starting a new one
+- Ctrl-click opens file links in the terminal on Windows and Linux (it was Cmd-only)
+- Insight alerts show and act only on the project that raised them
+- The "Resume with <provider>" menu item is translated
+- Resuming a conversation re-opens its history row instead of adding a new one, and deep search matches projects by path regardless of case or separators
+- A renderer crash reloads at most three times a minute, then asks, and stops every terminal before reloading
+- Tighter IPC checks: resume ids, opened URLs, project-scope MCP adds, the default projects folder, Open in Editor on Windows and trashing a project root
+- Git discard refuses an untracked folder holding ignored files and says why
+- CLI config writes stay out of user-owned settings, and atomic JSON writes keep file modes
+- Editing a team agent writes it to the member's profile; the share guest validates every host frame
+- Config-dir watchers re-arm when a folder appears or vanishes later; a failing status-watcher re-arm is retried instead of crashing
+- Small UI defects: a cached modal title, banner and draw-error timers, theme colours in help
+
+### Changes
+
+- Test coverage raised to 79/71/76/81 (statements/branches/functions/lines), with new tests for the largest previously untested widgets
+- The feature reference is split into topic files, with stale claims corrected
+
 ## [4.0.0] - 2026-12-06
 
 ### Features
