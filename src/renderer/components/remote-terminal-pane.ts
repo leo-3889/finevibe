@@ -6,8 +6,10 @@ import { getTerminalTheme } from '../terminal-theme.js';
 import { FitAddon } from '@xterm/addon-fit';
 import type { ShareMode } from '../../shared/sharing-types.js';
 import { appState } from '../state.js';
-import { attachCopyOnSelect, loadWebglWithFallback } from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachMouseForwardingGate, initTerminalRenderer , releaseTerminalRenderer, writeWithBackpressure} from './terminal-utils.js';
+import { attachWin32TerminalKeys, unlatchWin32Key } from './win32-terminal-keys.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
+import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-shared.js';
 
 interface RemoteTerminalInstance {
   terminal: Terminal;
@@ -59,19 +61,35 @@ export function createRemoteTerminalPane(
   // Copy / Select all / Paste on right-click, same as local panes. Read-only
   // panes get a write function that drops everything: the menu's Paste must
   // not reach a peer's PTY through a viewer.
+  // Snapshot the selection at right-mousedown (capture phase, before xterm
+  // runs): with SGR mouse reporting (pi-bolt) xterm forwards the right-click
+  // as a report, which fires onUserInput and clears the selection before the
+  // contextmenu event — without the snapshot Copy opens greyed out.
+  let selectionAtRightMousedown = '';
+  element.addEventListener('mousedown', (e: MouseEvent) => {
+    // ctrl+click synthesizes a button-0 contextmenu; any other press clears the
+    // snapshot so an abandoned right-click can't enable a stale Copy later.
+    if (e.button === 2 || (e.button === 0 && e.ctrlKey)) selectionAtRightMousedown = terminal.getSelection();
+    else selectionAtRightMousedown = '';
+  }, true);
   element.addEventListener('contextmenu', (e: MouseEvent) => {
     e.preventDefault();
+    const snapshot = selectionAtRightMousedown;
+    selectionAtRightMousedown = '';
     showTerminalContextMenu(
       e.clientX,
       e.clientY,
       terminal,
       mode === 'readwrite' ? onInput : () => {},
+      snapshot,
     );
   });
   const terminal = new Terminal({
     theme: getTerminalTheme(appState.preferences.theme ?? 'dark'),
     fontSize: 14,
     fontFamily: "'JetBrains Mono', 'Fira Code', 'SF Mono', Menlo, monospace",
+    scrollback: TERMINAL_SCROLLBACK,
+    macOptionIsMeta: TERMINAL_MAC_OPTION_IS_META,
     cursorBlink: mode === 'readwrite',
     allowProposedApi: true,
     disableStdin: mode === 'readonly',
@@ -87,6 +105,23 @@ export function createRemoteTerminalPane(
     terminal.onData((data) => {
       onInput(data);
     });
+    // The guest pane renders the host's PTY output, so the host's ConPTY
+    // win32-input-mode (?9001h) arrives here through writeRemoteData; while it
+    // is armed, a bare ESC forwarded to the host stalls in ConPTY's parser and VT
+    // arrows split into text. Encode the affected keys as INPUT_RECORDs. The
+    // host OS is unknown, so the pane latches only on a real ?9001h sighting —
+    // keyed by session id, so a guest pane re-created on a live host session
+    // starts encoded (a re-attached xterm cannot re-arm ConPTY, and the mode
+    // never comes back off). macOS/Linux hosts never emit mode 9001: inert.
+    const handleWin32Key = attachWin32TerminalKeys(terminal, onInput, { latchKey: `remote:${sessionId}` });
+    // Rows 92/70 follow-up: this pane had ONLY the win32 encoder, so on a mac
+    // the Edit-menu chords came back dead (the menu hands Cmd+C/X/Z/A to the
+    // renderer and xterm writes no byte for a meta-only chord) and Ctrl+Shift+C
+    // copied nothing from a guest pane. Same wiring as the local panes
+    // (terminal-pane.ts / project-terminal.ts): the encoder rides along as the
+    // `extend` handler, because xterm keeps ONE custom key handler — the last
+    // attach wins, so both chords must live behind this single call.
+    attachClipboardCopyHandler(terminal, handleWin32Key, onInput);
   }
 
   const instance: RemoteTerminalInstance = {
@@ -115,8 +150,9 @@ export function attachRemoteToContainer(sessionId: string, container: HTMLElemen
     container.appendChild(instance.element);
     instance.terminal.open(xtermWrap as HTMLElement);
     attachCopyOnSelect(instance.terminal);
+    attachMouseForwardingGate(instance.terminal);
 
-    loadWebglWithFallback(instance.terminal);
+    initTerminalRenderer(instance.terminal);
   } else if (instance.element.parentElement !== container) {
     container.appendChild(instance.element);
   }
@@ -143,7 +179,27 @@ export function hideAllRemotePanes(): void {
 export function writeRemoteData(sessionId: string, data: string): void {
   const instance = instances.get(sessionId);
   if (instance) {
-    instance.terminal.write(data);
+    // OPEN-24 consumer guard. sessionId is null on purpose: a P2P guest pane
+    // has no local PTY for main to pause - the peer is the producer and is
+    // not gateable from here.
+    writeWithBackpressure(instance.terminal, null, data);
+  }
+}
+/**
+ * S3-02: apply a host-driven resize. The protocol (sharing-types resize),
+ * the host sender (peer-host) and the guest API (peer-guest onResize) all
+ * existed, but the join flow registered no onResize handler and this module
+ * exported no resize — the guest pane stayed frozen at join-time cols, so
+ * host window/split resizes re-wrapped every incoming line and garbled
+ * full-screen TUI output for the rest of the session.
+ */
+export function resizeRemoteTerminal(sessionId: string, cols: number, rows: number): void {
+  const instance = instances.get(sessionId);
+  if (!instance) return;
+  try {
+    instance.terminal.resize(cols, rows);
+  } catch {
+    // xterm throws when the element is detached mid-teardown.
   }
 }
 
@@ -175,7 +231,12 @@ export function destroyRemoteTerminal(sessionId: string): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
 
+  releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
+  // C2R-13: release this session's mode-9001 latch entry (the attach above keys
+  // it `remote:<sessionId>`), otherwise every shared pane viewed by this
+  // renderer leaves a permanent entry in the module-level set.
+  unlatchWin32Key(`remote:${sessionId}`);
   instance.element.remove();
   instances.delete(sessionId);
 }

@@ -1,6 +1,7 @@
 import { appState } from '../state.js';
 import { createModalShell, createModalButton } from './modal-shell.js';
-import { pushModal } from './modal-manager.js';
+import { pushModal, modalStackDepth } from './modal-manager.js';
+import { ModalCloser } from './modal-close.js';
 import { t } from '../i18n.js';
 import type { PreferencesContext, Section, SectionController } from './preferences/section.js';
 import { createGeneralSection } from './preferences/general-section.js';
@@ -9,11 +10,11 @@ import { createBrowserSection } from './preferences/browser-section.js';
 import { createShortcutsSection } from './preferences/shortcuts-section.js';
 import { createProfilesSection } from './preferences/profiles-section.js';
 import { createSetupSection, updateSetupBadge } from './preferences/setup-section.js';
-import { createAgentmemorySection } from './preferences/agentmemory-section.js';
+import { createStorageSection } from './preferences/storage-section.js';
 import { createAboutSection } from './preferences/about-section.js';
 import { createHelpSection } from './preferences/help-section.js';
 
-let cleanupFn: (() => void) | null = null;
+const closer = new ModalCloser();
 
 let openModal: (() => void) | null = null;
 
@@ -24,7 +25,7 @@ const SECTIONS: { id: Section; labelKey: string; create: (ctx: PreferencesContex
   { id: 'shortcuts', labelKey: 'preferencesNav.shortcuts', create: createShortcutsSection },
   { id: 'profiles', labelKey: 'preferencesNav.profiles', create: createProfilesSection },
   { id: 'setup', labelKey: 'preferencesNav.setup', create: createSetupSection },
-  { id: 'agentmemory', labelKey: 'preferencesNav.agentmemory', create: createAgentmemorySection },
+  { id: 'storage', labelKey: 'preferencesNav.storage', create: createStorageSection },
   { id: 'help', labelKey: 'preferencesNav.help', create: createHelpSection },
   { id: 'about', labelKey: 'preferencesNav.about', create: createAboutSection },
 ];
@@ -35,8 +36,7 @@ export function rerenderOpenPreferencesModal(): void {
 }
 
 export function showPreferencesModal(initialSection: Section = 'general'): void {
-  cleanupFn?.();
-  cleanupFn = null;
+  closer.reset();
 
   const { overlay, body: bodyEl, actions, titleEl } = createModalShell({
     id: 'preferences-overlay',
@@ -45,6 +45,15 @@ export function showPreferencesModal(initialSection: Section = 'general'): void 
   });
   bodyEl.innerHTML = '';
   actions.innerHTML = '';
+
+  // SA-P2-10: zoom/locale/plan-mode/shortcut rows persist on change while
+  // theme restores on Cancel - the audit's prescribed fix is to say so in the
+  // modal instead of pretending every control is deferred.
+  const applyHint = document.createElement('span');
+  applyHint.className = 'modal-actions-hint';
+  applyHint.id = 'preferences-apply-hint';
+  applyHint.textContent = t('preferences.applyHint');
+  actions.appendChild(applyHint);
 
   const btnCancel = createModalButton(t('preferences.cancel'), false);
   btnCancel.id = 'preferences-cancel';
@@ -90,6 +99,10 @@ export function showPreferencesModal(initialSection: Section = 'general'): void 
     rerenderSection: (section) => renderSection(section),
     setSetupBadge: (hasIssue) => {
       menuItems.get('setup')?.classList.toggle('has-badge', hasIssue);
+    },
+    getActiveProject: () => {
+      const p = appState.activeProject;
+      return p ? { name: p.name, path: p.path } : null;
     },
     beginRecorder: (recorder) => { activeRecorder = recorder; },
     endRecorder: () => {
@@ -140,11 +153,7 @@ export function showPreferencesModal(initialSection: Section = 'general'): void 
     }
   };
 
-  const close = () => {
-    overlay.style.display = 'none';
-    cleanupFn?.();
-    cleanupFn = null;
-  };
+  const close = () => closer.close(overlay);
 
   const handleConfirm = () => {
     save();
@@ -161,6 +170,10 @@ export function showPreferencesModal(initialSection: Section = 'general'): void 
     // centralized modal manager (capture phase) so it works over a focused
     // terminal and never leaks to the PTY.
     if (activeRecorder) return;
+    // Enter must only confirm the top dialog: a nested Add-profile / Rename /
+    // Delete dialog from modal.ts has its own Enter handler, and confirming
+    // Preferences underneath it closes the modal the nested dialog lives in.
+    if (modalStackDepth() > 1) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       handleConfirm();
@@ -177,7 +190,7 @@ export function showPreferencesModal(initialSection: Section = 'general'): void 
   btnCancel.addEventListener('click', handleCancel);
   document.addEventListener('keydown', handleKeydown);
 
-  cleanupFn = () => {
+  closer.setCleanup(() => {
     ctx.endRecorder();
     for (const controller of controllers.values()) {
       controller.destroy?.();
@@ -187,11 +200,12 @@ export function showPreferencesModal(initialSection: Section = 'general'): void 
     btnCancel.removeEventListener('click', handleCancel);
     document.removeEventListener('keydown', handleKeydown);
     openModal = null;
-  };
+  });
 
   openModal = () => {
     // Refresh the modal title and footer buttons (in case they were re-translated).
     titleEl.textContent = t('preferences.title');
+    applyHint.textContent = t('preferences.applyHint');
     btnCancel.textContent = t('preferences.cancel');
     btnConfirm.textContent = t('preferences.done');
     // Refresh the sidebar menu labels.

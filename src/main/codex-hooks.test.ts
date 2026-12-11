@@ -1,4 +1,4 @@
-import { vi } from 'vitest';
+import { vi, type MockedFunction } from 'vitest';
 
 vi.mock('fs', () => ({
   existsSync: vi.fn(),
@@ -15,15 +15,16 @@ vi.mock('os', () => ({
 vi.mock('./hook-commands', () => ({
   installHookScripts: vi.fn(),
   installEventScript: vi.fn(),
-  statusCmd: vi.fn((e: string, s: string, _v: string, marker: string) => `echo ${e}:${s} > $VIBEYARD_SESSION_ID.status ${marker}`),
-  captureSessionIdCmd: vi.fn((_v: string, marker: string) => `capture .sessionid $VIBEYARD_SESSION_ID ${marker}`),
+  statusCmd: vi.fn((e: string, s: string, _v: string, marker: string) => `echo ${e}:${s} > $FINEVIBE_SESSION_ID.status ${marker}`),
+  captureSessionIdCmd: vi.fn((_v: string, marker: string) => `capture .sessionid $FINEVIBE_SESSION_ID ${marker}`),
   captureToolFailureCmd: vi.fn((_v: string, marker: string) => `capture-toolfailure ${marker}`),
-  wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event $VIBEYARD_SESSION_ID .events ${marker}`),
+  wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event $FINEVIBE_SESSION_ID .events ${marker}`),
 }));
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { installCodexHooks, validateCodexHooks, cleanupCodexHooks, CODEX_HOOK_MARKER } from './codex-hooks';
+import { installEventScript } from './hook-commands';
 
 const mockReadFileSync = vi.mocked(fs.readFileSync);
 const mockWriteFileSync = vi.mocked(fs.writeFileSync);
@@ -41,12 +42,71 @@ function mockFiles(rawFiles: Record<string, string>): void {
   mockReadFileSync.mockImplementation((p: any) => {
     const content = files[n(String(p))];
     if (content !== undefined) return content;
-    throw new Error('ENOENT');
+    // Real fs carries `.code`; the strict installer read (P2-60) tells a
+    // missing file (ENOENT) from a corrupt one, so mocks must match.
+    throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
   });
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+// P2-60: a truncated/corrupt hooks.json used to be collapsed to `{}` by
+// `readJsonSafe(...) ?? {}` and the install persisted that: every user-authored
+// Codex hook and every other top-level key gone. The guard (mirror of
+// gemini-hooks) aborts the install and leaves the file untouched.
+describe('install over a corrupt hooks.json (P2-60)', () => {
+  const TOML = '[features]\ncodex_hooks = true\n';
+  // Spy PER TEST: the P1-6 console-guard afterEach mockRestores every console
+  // spy after each test, so a describe-scope spy (created once at collection)
+  // is inert for every test after the file's first - shuffled order made the
+  // warn assertion see 0 calls. Fresh spy per case, restored after.
+  let warn: MockedFunction<(...args: unknown[]) => void>;
+  beforeEach(() => {
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {}) as MockedFunction<(...args: unknown[]) => void>;
+  });
+  afterEach(() => warn.mockRestore());
+
+  it('syntax-broken hooks.json: no write to hooks.json, warning logged', () => {
+    mockFiles({ [CONFIG_TOML]: TOML, [HOOKS_JSON]: '{"hooks": {"Stop": [' });
+    installCodexHooks();
+    expect(mockWriteFileSync.mock.calls.some((c) => n(String(c[0])) === n(HOOKS_JSON))).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('not valid JSON'));
+  });
+
+  it('a corrupt hooks.json leaves config.toml alone: no flag without hooks (OPEN-54)', () => {
+    mockFiles({ [CONFIG_TOML]: 'model = "o3"\n', [HOOKS_JSON]: '{"hooks": {"Stop": [' });
+    installCodexHooks();
+    expect(mockWriteFileSync.mock.calls.some((c) => n(String(c[0])) === n(CONFIG_TOML))).toBe(false);
+  });
+
+  it('non-object hooks.json is corrupt too (the collapse ran through the spread)', () => {
+    mockFiles({ [CONFIG_TOML]: TOML, [HOOKS_JSON]: '[1,2]' });
+    installCodexHooks();
+    expect(mockWriteFileSync.mock.calls.some((c) => n(String(c[0])) === n(HOOKS_JSON))).toBe(false);
+  });
+
+  it('a missing hooks.json still installs fresh (ENOENT is not corruption)', () => {
+    mockFiles({ [CONFIG_TOML]: TOML });
+    installCodexHooks();
+    expect(mockWriteFileSync.mock.calls.some((c) => n(String(c[0])) === n(HOOKS_JSON))).toBe(true);
+  });
+
+  it('user keys outside hooks survive an install over a valid file', () => {
+    mockFiles({
+      [CONFIG_TOML]: TOML,
+      // No marker on the user command: cleanHooks must keep it (only our own
+      // marked commands are ever stripped).
+      [HOOKS_JSON]: JSON.stringify({ model: 'gpt-x', hooks: { Stop: [{ matcher: '', hooks: [{ type: 'command', command: 'python user_hook.py' }] }] } }),
+    });
+    installCodexHooks();
+    const call = mockWriteFileSync.mock.calls.find((c) => n(String(c[0])) === n(HOOKS_JSON))!;
+    const written = JSON.parse(String(call[1]));
+    expect(written.model).toBe('gpt-x');
+    const stopCommands = written.hooks.Stop.flatMap((m: { hooks: { command: string }[] }) => m.hooks.map((h: { command: string }) => h.command));
+    expect(stopCommands).toContain('python user_hook.py');
+  });
 });
 
 describe('ensureCodexHooksFeatureFlag (via installCodexHooks)', () => {
@@ -167,7 +227,7 @@ describe('installCodexHooks', () => {
     expect(hasSessionIdCapture('Stop')).toBe(false);
   });
 
-  it('all hook commands contain the vibeyard marker', () => {
+  it('all hook commands contain the finevibe marker', () => {
     installCodexHooks();
 
     const hooksCall = mockWriteFileSync.mock.calls.find(c => String(c[0]) === HOOKS_JSON);
@@ -182,7 +242,7 @@ describe('installCodexHooks', () => {
     }
   });
 
-  it('all hook commands reference $VIBEYARD_SESSION_ID', () => {
+  it('all hook commands reference $FINEVIBE_SESSION_ID', () => {
     installCodexHooks();
 
     const hooksCall = mockWriteFileSync.mock.calls.find(c => String(c[0]) === HOOKS_JSON);
@@ -191,7 +251,7 @@ describe('installCodexHooks', () => {
     for (const [, matchers] of Object.entries(hooks) as [string, any[]][]) {
       for (const matcher of matchers) {
         for (const h of matcher.hooks) {
-          expect(h.command).toContain('VIBEYARD_SESSION_ID');
+          expect(h.command).toContain('FINEVIBE_SESSION_ID');
         }
       }
     }
@@ -223,11 +283,11 @@ describe('installCodexHooks', () => {
     );
     expect(userMatcher).toBeDefined();
 
-    // Vibeyard hooks also present
-    const vibeyardMatcher = hooks.SessionStart.find(
+    // FineVibe hooks also present
+    const fineVibeMatcher = hooks.SessionStart.find(
       (m: any) => m.hooks.some((h: any) => h.command.includes(CODEX_HOOK_MARKER))
     );
-    expect(vibeyardMatcher).toBeDefined();
+    expect(fineVibeMatcher).toBeDefined();
   });
 
   it('is idempotent — no duplicate hooks on second run', () => {
@@ -291,7 +351,7 @@ describe('validateCodexHooks', () => {
     });
 
     const result = validateCodexHooks();
-    expect(result.statusLine).toBe('vibeyard');
+    expect(result.statusLine).toBe('finevibe');
     expect(result.hooks).toBe('complete');
     expect(result.hookDetails.SessionStart).toBe(true);
     expect(result.hookDetails.UserPromptSubmit).toBe(true);
@@ -347,7 +407,7 @@ describe('validateCodexHooks', () => {
 });
 
 describe('cleanupCodexHooks', () => {
-  it('removes vibeyard hooks and preserves user hooks', () => {
+  it('removes finevibe hooks and preserves user hooks', () => {
     const existing = {
       hooks: {
         SessionStart: [
@@ -367,7 +427,7 @@ describe('cleanupCodexHooks', () => {
     expect(written.hooks.SessionStart[0].hooks[0].command).toBe('echo user-hook');
   });
 
-  it('removes hooks key when all hooks are vibeyard hooks', () => {
+  it('removes hooks key when all hooks are finevibe hooks', () => {
     const existing = {
       version: '1.0',
       hooks: {
@@ -390,5 +450,107 @@ describe('cleanupCodexHooks', () => {
     mockFiles({});
     expect(() => cleanupCodexHooks()).not.toThrow();
     expect(mockWriteFileSync).not.toHaveBeenCalled();
+  });
+
+  // P2-61: cleanup is the inverse of install — installCodexHooks writes
+  // `codex_hooks = true` into config.toml, and cleanup must strip it,
+  // otherwise the user's remaining hooks.json entries keep firing on every
+  // Codex run outside FineVibe with no in-app way to turn the feature off.
+  const finevibeHooks = JSON.stringify({
+    hooks: { SessionStart: [{ matcher: '', hooks: [{ type: 'command', command: `echo ${CODEX_HOOK_MARKER}` }] }] },
+  });
+
+  function tomlWrite(): string | undefined {
+    const call = mockWriteFileSync.mock.calls.find(c => String(c[0]) === CONFIG_TOML);
+    return call ? String(call[1]) : undefined;
+  }
+
+  // OPEN-54: the line FineVibe writes carries the marker; only that one is stripped.
+  const OURS = `codex_hooks = true ${CODEX_HOOK_MARKER}`;
+
+  it('writes the flag with the ownership marker', () => {
+    mockFiles({ [CONFIG_TOML]: 'model = "o3"\n' });
+    installCodexHooks();
+    expect(tomlWrite()).toContain(`[features]\n${OURS}`);
+  });
+
+  it('keeps a codex_hooks flag the user set themselves (OPEN-54)', () => {
+    mockFiles({
+      [CONFIG_TOML]: '[features]\ncodex_hooks = true\n',
+      [HOOKS_JSON]: finevibeHooks,
+    });
+    installCodexHooks();
+    cleanupCodexHooks();
+    // install saw the user's flag and left it; cleanup finds no marked line.
+    expect(tomlWrite()).toBeUndefined();
+  });
+
+  it('strips codex_hooks from config.toml, keeping other keys, comments and sections', () => {
+    mockFiles({
+      [CONFIG_TOML]: `model = "o3"\n[features]\n${OURS}\n# keep me\nshell = "pwsh"\n[profiles]\nx = 1\n`,
+      [HOOKS_JSON]: finevibeHooks,
+    });
+    cleanupCodexHooks();
+    const content = tomlWrite();
+    expect(content).toBeDefined();
+    expect(content).not.toContain('codex_hooks');
+    expect(content).toContain('[features]');
+    expect(content).toContain('# keep me');
+    expect(content).toContain('shell = "pwsh"');
+    expect(content).toContain('model = "o3"');
+    expect(content).toContain('[profiles]');
+  });
+
+  it('drops the [features] header when codex_hooks was its only entry', () => {
+    mockFiles({
+      [CONFIG_TOML]: `[features]\n${OURS}\n[other]\nx = 1\n`,
+      [HOOKS_JSON]: finevibeHooks,
+    });
+    cleanupCodexHooks();
+    expect(tomlWrite()).toBe('[other]\nx = 1\n');
+  });
+
+  it('strips the flag from a CRLF config keeping the line endings', () => {
+    mockFiles({
+      [CONFIG_TOML]: `[features]\r\n${OURS}\r\nshell = "pwsh"\r\n`,
+      [HOOKS_JSON]: finevibeHooks,
+    });
+    cleanupCodexHooks();
+    expect(tomlWrite()).toBe('[features]\r\nshell = "pwsh"\r\n');
+  });
+
+  it('strips the flag even when hooks.json is already gone', () => {
+    mockFiles({ [CONFIG_TOML]: `[features]\n${OURS}\n` });
+    cleanupCodexHooks();
+    expect(tomlWrite()).toBe('');
+    expect(mockWriteFileSync.mock.calls.filter(c => String(c[0]) === HOOKS_JSON)).toHaveLength(0);
+  });
+
+  it('leaves config.toml untouched when the flag was never set', () => {
+    mockFiles({
+      [CONFIG_TOML]: 'model = "o3"\n',
+      [HOOKS_JSON]: finevibeHooks,
+    });
+    cleanupCodexHooks();
+    expect(tomlWrite()).toBeUndefined();
+  });
+});
+
+describe('UTF-8 stdin guard (codex capture script)', () => {
+  it('reconfigures stdin to UTF-8 before the first json.load(sys.stdin)', () => {
+    // Windows: Python <3.15 decodes sys.stdin with the ANSI code page, so a
+    // non-ASCII payload raises UnicodeDecodeError and event capture dies
+    // silently (see STDIN_UTF8_GUARD in shared/python.ts).
+    mockFiles({});
+    installCodexHooks();
+    const call = vi.mocked(installEventScript).mock.calls
+      .find(([name]) => String(name).startsWith('codex_event_'));
+    expect(call, 'no codex event script installed').toBeDefined();
+    const body = String(call![1]);
+    const guard = body.indexOf('sys.stdin.reconfigure(encoding="utf-8")');
+    const read = body.indexOf('json.load(sys.stdin)');
+    expect(guard, 'no UTF-8 guard in the codex event body').not.toBe(-1);
+    expect(guard).toBeLessThan(read);
+    expect(body.startsWith('import sys'), 'guard precedes the sys import').toBe(true);
   });
 });

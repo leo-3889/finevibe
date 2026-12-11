@@ -1,36 +1,42 @@
 import type { ProviderId, CliProviderMeta, CliProviderCapabilities } from '../shared/types.js';
 
 let cachedProviders: CliProviderMeta[] | null = null;
-let cachedAvailability: Map<ProviderId, boolean> | null = null;
-let availabilityLoadPromise: Promise<void> | null = null;
+// Availability is a per-machine fact: probe the local binaries once.
+const cachedAvailability = new Map<ProviderId, boolean>();
+let loadPromise: Promise<void> | null = null;
 
 export async function loadProviderMetas(): Promise<void> {
   if (!cachedProviders) {
-    cachedProviders = await window.vibeyard.provider.listProviders();
+    cachedProviders = await window.finevibe.provider.listProviders();
   }
 }
 
 export async function loadProviderAvailability(): Promise<void> {
-  if (cachedAvailability) return;
-  if (availabilityLoadPromise) return availabilityLoadPromise;
-  availabilityLoadPromise = (async () => {
+  if (cachedAvailability.size) return;
+  if (loadPromise) return loadPromise;
+  loadPromise = (async () => {
     await loadProviderMetas();
     const checks = await Promise.all(
-      cachedProviders!.map(async p => ({ id: p.id, ok: await window.vibeyard.provider.checkBinary(p.id) }))
+      cachedProviders!.map(async p => ({ id: p.id, ok: await window.finevibe.provider.checkBinary(p.id) }))
     );
-    cachedAvailability = new Map(checks.map(c => [c.id, c.ok]));
+    for (const c of checks) cachedAvailability.set(c.id, c.ok);
   })();
   try {
-    await availabilityLoadPromise;
+    await loadPromise;
   } finally {
-    availabilityLoadPromise = null;
+    loadPromise = null;
   }
 }
 
+function availabilityFor(): Map<ProviderId, boolean> | null {
+  return cachedAvailability.size ? cachedAvailability : null;
+}
+
 export function hasMultipleAvailableProviders(): boolean {
-  if (!cachedAvailability) return false;
+  const availability = availabilityFor();
+  if (!availability) return false;
   let count = 0;
-  for (const ok of cachedAvailability.values()) {
+  for (const ok of availability.values()) {
     if (ok) count++;
     if (count > 1) return true;
   }
@@ -41,10 +47,11 @@ export function getProviderAvailabilitySnapshot(): {
   providers: CliProviderMeta[];
   availability: Map<ProviderId, boolean>;
 } | null {
-  if (!cachedProviders || !cachedAvailability) return null;
+  const availability = availabilityFor();
+  if (!cachedProviders || !availability) return null;
   return {
     providers: cachedProviders,
-    availability: cachedAvailability,
+    availability,
   };
 }
 
@@ -53,8 +60,9 @@ export function getCachedProviderMetas(): CliProviderMeta[] {
 }
 
 export function getAvailableProviderMetas(): CliProviderMeta[] {
-  if (!cachedProviders || !cachedAvailability) return [];
-  return cachedProviders.filter(p => cachedAvailability!.get(p.id));
+  const availability = availabilityFor();
+  if (!cachedProviders || !availability) return [];
+  return cachedProviders.filter(p => availability.get(p.id));
 }
 
 export function getTeamChatProviderMetas(): CliProviderMeta[] {

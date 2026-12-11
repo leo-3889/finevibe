@@ -15,15 +15,16 @@ vi.mock('os', () => ({
 vi.mock('./hook-commands', () => ({
   installHookScripts: vi.fn(),
   installEventScript: vi.fn(),
-  statusCmd: vi.fn((e: string, s: string, _v: string, marker: string) => `echo ${e}:${s} > $VIBEYARD_SESSION_ID.status ${marker}`),
-  captureSessionIdCmd: vi.fn((_v: string, marker: string) => `capture .sessionid $VIBEYARD_SESSION_ID ${marker}`),
+  statusCmd: vi.fn((e: string, s: string, _v: string, marker: string) => `echo ${e}:${s} > $FINEVIBE_SESSION_ID.status ${marker}`),
+  captureSessionIdCmd: vi.fn((_v: string, marker: string) => `capture .sessionid $FINEVIBE_SESSION_ID ${marker}`),
   captureToolFailureCmd: vi.fn((_v: string, marker: string) => `capture-toolfailure ${marker}`),
-  wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event $VIBEYARD_SESSION_ID .events ${marker}`),
+  wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event $FINEVIBE_SESSION_ID .events ${marker}`),
 }));
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { installGeminiHooks, validateGeminiHooks, cleanupGeminiHooks, GEMINI_HOOK_MARKER } from './gemini-hooks';
+import { installEventScript } from './hook-commands';
 
 const mockReadFileSync = vi.mocked(fs.readFileSync);
 const mockWriteFileSync = vi.mocked(fs.writeFileSync);
@@ -65,7 +66,7 @@ describe('installGeminiHooks', () => {
     expect(hooks.SessionEnd).toBeDefined();
   });
 
-  it('all hook commands contain the vibeyard marker', () => {
+  it('all hook commands contain the finevibe marker', () => {
     mockFiles({});
     installGeminiHooks();
 
@@ -81,7 +82,7 @@ describe('installGeminiHooks', () => {
     }
   });
 
-  it('all hook commands reference $VIBEYARD_SESSION_ID', () => {
+  it('all hook commands reference $FINEVIBE_SESSION_ID', () => {
     mockFiles({});
     installGeminiHooks();
 
@@ -91,7 +92,7 @@ describe('installGeminiHooks', () => {
     for (const [, matchers] of Object.entries(hooks) as [string, any[]][]) {
       for (const matcher of matchers) {
         for (const h of matcher.hooks) {
-          expect(h.command).toContain('VIBEYARD_SESSION_ID');
+          expect(h.command).toContain('FINEVIBE_SESSION_ID');
         }
       }
     }
@@ -130,10 +131,10 @@ describe('installGeminiHooks', () => {
     );
     expect(userMatcher).toBeDefined();
 
-    const vibeyardMatcher = hooks.SessionStart.find(
+    const fineVibeMatcher = hooks.SessionStart.find(
       (m: any) => m.hooks.some((h: any) => h.command.includes(GEMINI_HOOK_MARKER))
     );
-    expect(vibeyardMatcher).toBeDefined();
+    expect(fineVibeMatcher).toBeDefined();
   });
 
   it('is idempotent — no duplicate hooks on second run', () => {
@@ -182,7 +183,7 @@ describe('installGeminiHooks', () => {
 
     const hasSessionIdCapture = (event: string) =>
       hooks[event]?.some((m: any) =>
-        m.hooks.some((h: any) => h.name === 'vibeyard-sessionid')
+        m.hooks.some((h: any) => h.name === 'finevibe-sessionid')
       );
 
     expect(hasSessionIdCapture('SessionStart')).toBe(true);
@@ -203,7 +204,7 @@ describe('validateGeminiHooks', () => {
     mockFiles({ [SETTINGS_PATH]: content });
 
     const result = validateGeminiHooks();
-    expect(result.statusLine).toBe('vibeyard');
+    expect(result.statusLine).toBe('finevibe');
     expect(result.hooks).toBe('complete');
     expect(result.hookDetails.SessionStart).toBe(true);
     expect(result.hookDetails.BeforeAgent).toBe(true);
@@ -246,7 +247,7 @@ describe('validateGeminiHooks', () => {
 });
 
 describe('cleanupGeminiHooks', () => {
-  it('removes vibeyard hooks and preserves user hooks', () => {
+  it('removes finevibe hooks and preserves user hooks', () => {
     const existing = {
       hooks: {
         SessionStart: [
@@ -266,7 +267,7 @@ describe('cleanupGeminiHooks', () => {
     expect(written.hooks.SessionStart[0].hooks[0].command).toBe('echo user-hook');
   });
 
-  it('removes hooks key when all hooks are vibeyard hooks', () => {
+  it('removes hooks key when all hooks are finevibe hooks', () => {
     const existing = {
       theme: 'dark',
       hooks: {
@@ -289,5 +290,52 @@ describe('cleanupGeminiHooks', () => {
     mockFiles({});
     expect(() => cleanupGeminiHooks()).not.toThrow();
     expect(mockWriteFileSync).not.toHaveBeenCalled();
+  });
+
+  it('leaves the file untouched when FineVibe installed nothing (OPEN-54)', () => {
+    // Hand-formatted user file with only their own hooks: a quit used to
+    // re-serialize it with 2-space JSON every time.
+    mockFiles({ [SETTINGS_PATH]: '{"theme":"dark","hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"echo mine"}]}]}}' });
+    cleanupGeminiHooks();
+    expect(mockWriteFileSync).not.toHaveBeenCalled();
+  });
+
+  it('leaves a non-object settings.json untouched', () => {
+    mockFiles({ [SETTINGS_PATH]: '[1,2]' });
+    expect(() => cleanupGeminiHooks()).not.toThrow();
+    expect(mockWriteFileSync).not.toHaveBeenCalled();
+  });
+});
+
+describe('installGeminiHooks over a non-object settings.json (OPEN-54)', () => {
+  it.each(['null', '[]', '"x"'])('%s: no throw, no write, warning logged', (raw) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockFiles({ [SETTINGS_PATH]: raw });
+      expect(() => installGeminiHooks()).not.toThrow();
+      expect(mockWriteFileSync.mock.calls.some((c) => n(String(c[0])) === n(SETTINGS_PATH))).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('not valid JSON'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('UTF-8 stdin guard (gemini capture script)', () => {
+  it('reconfigures stdin to UTF-8 before the first json.load(sys.stdin)', () => {
+    // Windows: Python <3.15 decodes sys.stdin with the ANSI code page, so a
+    // non-ASCII payload raises UnicodeDecodeError and event capture dies
+    // silently (see STDIN_UTF8_GUARD in shared/python.ts).
+    mockFiles({});
+    installGeminiHooks();
+    const call = vi.mocked(installEventScript).mock.calls
+      .find(([name]) => String(name).startsWith('gemini_event_'));
+    expect(call, 'no gemini event script installed').toBeDefined();
+    const body = String(call![1]);
+    const guard = body.indexOf('sys.stdin.reconfigure(encoding="utf-8")');
+    const read = body.indexOf('json.load(sys.stdin)');
+    expect(guard, 'no UTF-8 guard in the gemini event body').not.toBe(-1);
+    expect(guard).toBeLessThan(read);
+    expect(body.startsWith('import sys'), 'guard precedes the sys import').toBe(true);
   });
 });

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.stubGlobal('window', {
-  vibeyard: { store: { load: vi.fn(), save: vi.fn() } },
+  finevibe: { store: { load: vi.fn(), save: vi.fn() } },
 });
 
 let uuidCounter = 0;
@@ -46,10 +46,12 @@ type StubEl = {
   title: string;
   draggable: boolean;
   dataset: Record<string, string>;
+  attrs: Record<string, string>;
   children: StubEl[];
   _listeners: Record<string, Function[]>;
   appendChild(child: StubEl): StubEl;
   addEventListener(event: string, cb: Function): void;
+  setAttribute(name: string, value: string): void;
   querySelector(): null;
 };
 
@@ -62,9 +64,11 @@ function makeEl(tag = 'div'): StubEl {
     title: '',
     draggable: false,
     dataset: {},
+    attrs: {},
     children: [],
     _listeners: {},
     appendChild(child) { this.children.push(child); return child; },
+    setAttribute(name, value) { this.attrs[name] = value; },
     addEventListener(event, cb) {
       if (!this._listeners[event]) this._listeners[event] = [];
       this._listeners[event].push(cb);
@@ -87,6 +91,7 @@ import {
   runTask,
 } from './board-card';
 import { hasMultipleAvailableProviders } from '../../provider-availability.js';
+import { showTaskModal } from './board-task-modal.js';
 import type { CostInfo, ContextWindowInfo } from '../../../shared/types.js';
 
 beforeEach(() => {
@@ -375,6 +380,49 @@ describe('createCardElement assignee badge', () => {
   });
 });
 
+describe('createCardElement keyboard activation', () => {
+  function fireKey(card: StubEl, key: string, fromButton = false) {
+    const ev = {
+      key,
+      target: { closest: (sel: string) => (fromButton && sel === 'button' ? {} : null) },
+      preventDefault: vi.fn(),
+    };
+    for (const cb of card._listeners['keydown'] ?? []) cb(ev);
+    return ev;
+  }
+
+  const newTask = () => addTask({ title: 'T', prompt: 'p', columnId: 'col-backlog' })!;
+
+  it('is keyboard focusable (tabindex=0)', () => {
+    const card = createCardElement(newTask()) as unknown as StubEl;
+    expect(card.attrs.role).toBe('button');
+    expect(card.attrs.tabindex).toBe('0');
+  });
+
+  it('Enter opens the edit modal, same as a body click', () => {
+    const task = newTask();
+    fireKey(createCardElement(task) as unknown as StubEl, 'Enter');
+    expect(showTaskModal).toHaveBeenCalledWith('edit', task);
+  });
+
+  it('Space opens the edit modal and suppresses scrolling', () => {
+    const task = newTask();
+    const ev = fireKey(createCardElement(task) as unknown as StubEl, ' ');
+    expect(showTaskModal).toHaveBeenCalledWith('edit', task);
+    expect(ev.preventDefault).toHaveBeenCalled();
+  });
+
+  it('ignores other keys', () => {
+    fireKey(createCardElement(newTask()) as unknown as StubEl, 'a');
+    expect(showTaskModal).not.toHaveBeenCalled();
+  });
+
+  it('ignores keys originating from the run button (it handles its own Enter)', () => {
+    fireKey(createCardElement(newTask()) as unknown as StubEl, 'Enter', true);
+    expect(showTaskModal).not.toHaveBeenCalled();
+  });
+});
+
 describe('runTask assignee', () => {
   it('starts a team-chat session for the assigned member', async () => {
     const chatSpy = vi.spyOn(appState, 'startTeamChat').mockReturnValue({ id: 'team-sess' } as never);
@@ -410,5 +458,55 @@ describe('runTask assignee', () => {
 
     expect(chatSpy).toHaveBeenCalled();
     expect(addSpy).toHaveBeenCalled();
+  });
+});
+
+// P2 I2: the lead-review verdict row (team-lead-persona-plan M2).
+describe('createCardElement lead review', () => {
+  const review = (over = {}) => ({
+    v: 1 as const,
+    sessionId: 'sess-1',
+    verdict: 'approved' as const,
+    summary: 'Tests green, ship it.',
+    createdAt: 1700000000000,
+    ...over,
+  });
+
+  it('renders the approved verdict as a compact labeled row', () => {
+    const task = addTask({ title: 'T', prompt: 'p', columnId: 'col-done' })!;
+    task.leadReview = review();
+
+    const card = createCardElement(task) as unknown as StubEl;
+    const row = card.children.find((c) => c.className === 'board-card-review approved');
+    expect(row).toBeTruthy();
+    expect(row!.children[0].textContent).toBe('\u2713');
+    expect(row!.children[1].textContent).toBe('Lead approved');
+    expect(row!.title).toContain('Tests green, ship it.');
+  });
+
+  it('renders the flagged verdict with its own glyph and class', () => {
+    const task = addTask({ title: 'T', prompt: 'p', columnId: 'col-done' })!;
+    task.leadReview = review({ verdict: 'flagged', summary: 'Missing migration.' });
+
+    const card = createCardElement(task) as unknown as StubEl;
+    const row = card.children.find((c) => c.className === 'board-card-review flagged');
+    expect(row!.children[0].textContent).toBe('!');
+    expect(row!.children[1].textContent).toBe('Lead flagged');
+    expect(row!.title).toContain('Missing migration.');
+  });
+
+  it('zero-delta: an unreviewed card emits no review row', () => {
+    const task = addTask({ title: 'T', prompt: 'p', columnId: 'col-active' })!;
+    task.sessionId = 'sess-1';
+    mockGetCost.mockReturnValue(fullCost);
+
+    const unreviewed = createCardElement(task) as unknown as StubEl;
+    expect(unreviewed.children.some((c) => c.className.startsWith('board-card-review'))).toBe(false);
+
+    task.leadReview = review();
+    const reviewed = createCardElement(task) as unknown as StubEl;
+    expect(reviewed.children.filter((c) => c.className.startsWith('board-card-review'))).toHaveLength(1);
+    // The row is appended: everything the unreviewed card had is still there.
+    expect(reviewed.children).toHaveLength(unreviewed.children.length + 1);
   });
 });

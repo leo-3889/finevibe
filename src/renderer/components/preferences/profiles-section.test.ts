@@ -61,13 +61,14 @@ vi.mock('../../provider-availability.js', () => ({
   }),
 }));
 vi.mock('../custom-select.js', () => ({
-  createCustomSelect: (id: string, options: Array<{ value: string; label: string }>, defaultValue: string) => {
+  createCustomSelect: (id: string, options: Array<{ value: string; label: string }>, defaultValue: string, onChange?: (value: string) => void) => {
     const element = makeElement('div');
     element.className = 'custom-select';
     const instance = {
       options,
       value: defaultValue,
       element,
+      onChange,
       getValue() { return instance.value; },
       setValue(value: string) { instance.value = value; },
       destroy() { selectState.destroyed.push(id); },
@@ -181,7 +182,7 @@ describe('createProfilesSection', () => {
       body: makeElement('body'),
     });
     vi.stubGlobal('window', {
-      vibeyard: { profiles: { keychainStatus: mockKeychainStatus } },
+      finevibe: { profiles: { keychainStatus: mockKeychainStatus } },
     });
   });
 

@@ -1,11 +1,12 @@
 vi.mock('./session-search-index', () => ({ readSearchIndex: vi.fn(async () => null), writeSearchIndex: vi.fn(async () => {}), pruneSearchIndex: vi.fn(async () => {}) }));
 import { vi, describe, it, expect, beforeEach } from 'vitest';
-import type { CliProvider, TranscriptDescriptor } from './providers/provider';
+import type { CliProvider, TranscriptDescriptor, TranscriptDiscovery } from './providers/provider';
 import type { ProviderId } from '../shared/types';
 
 vi.mock('fs', () => ({
   promises: {
     stat: vi.fn(),
+    realpath: vi.fn(),
   },
 }));
 
@@ -15,10 +16,11 @@ vi.mock('./providers/registry', () => ({
 }));
 
 import * as fs from 'fs';
-import { readSearchIndex, writeSearchIndex } from './session-search-index';
+import { readSearchIndex, writeSearchIndex, pruneSearchIndex } from './session-search-index';
 import { searchSessions, _resetForTesting } from './session-deep-search';
 
 const mockStat = vi.mocked(fs.promises.stat);
+const mockRealpath = vi.mocked(fs.promises.realpath);
 
 function makeStat(mtime: number): Awaited<ReturnType<typeof fs.promises.stat>> {
   return { mtimeMs: mtime } as Awaited<ReturnType<typeof fs.promises.stat>>;
@@ -39,9 +41,15 @@ interface FakeProviderOpts {
   id: ProviderId;
   descriptors?: TranscriptDescriptor[];
   index?: Record<string, { text: string; cwd: string }>;
+  /** Roots whose scan failed: the pass is reported incomplete (P2-70). */
+  incompleteRoots?: string[];
   discoverThrows?: boolean;
   omitDiscover?: boolean;
   omitIndex?: boolean;
+}
+
+function discovery(descriptors: TranscriptDescriptor[], incompleteRoots: string[] = []): TranscriptDiscovery {
+  return { descriptors, complete: incompleteRoots.length === 0, incompleteRoots };
 }
 
 function fakeProvider(opts: FakeProviderOpts): CliProvider {
@@ -51,11 +59,11 @@ function fakeProvider(opts: FakeProviderOpts): CliProvider {
   if (!opts.omitDiscover) {
     provider.discoverTranscripts = async () => {
       if (opts.discoverThrows) throw new Error('boom');
-      return opts.descriptors ?? [];
+      return discovery(opts.descriptors ?? [], opts.incompleteRoots);
     };
   }
   if (!opts.omitIndex) {
-    provider.indexTranscript = async (p: string) => opts.index?.[p] ?? { text: '', cwd: '' };
+    provider.indexTranscript = vi.fn(async (p: string) => opts.index?.[p] ?? { text: '', cwd: '' });
   }
   return provider as CliProvider;
 }
@@ -64,6 +72,7 @@ beforeEach(() => {
   vi.mocked(readSearchIndex).mockReset().mockResolvedValue(null);
   vi.mocked(writeSearchIndex).mockReset().mockResolvedValue(undefined);
   vi.clearAllMocks();
+  mockRealpath.mockImplementation((async (p: string) => p) as unknown as typeof fs.promises.realpath);
   _resetForTesting();
   providersForTest.length = 0;
 });
@@ -292,9 +301,9 @@ describe('searchSessions()', () => {
     const indexSpy = vi.fn(async () => ({ text: 'cached body content', cwd: '/x' }));
     const provider: CliProvider = {
       meta: { id: 'claude', displayName: 'c', binaryName: 'c', capabilities: {} as any, defaultContextWindowSize: 0 },
-      discoverTranscripts: async () => [{ cliSessionId: 'a', transcriptPath: '/a' }],
+      discoverTranscripts: async () => discovery([{ cliSessionId: 'a', transcriptPath: '/a' }]),
       indexTranscript: indexSpy,
-    } as CliProvider;
+    } as unknown as CliProvider;
     providersForTest.push(provider);
     mockStat.mockResolvedValue(makeStat(42));
 
@@ -307,9 +316,9 @@ describe('searchSessions()', () => {
     const indexSpy = vi.fn(async () => ({ text: 'updated body content', cwd: '/x' }));
     const provider: CliProvider = {
       meta: { id: 'claude', displayName: 'c', binaryName: 'c', capabilities: {} as any, defaultContextWindowSize: 0 },
-      discoverTranscripts: async () => [{ cliSessionId: 'a', transcriptPath: '/a' }],
+      discoverTranscripts: async () => discovery([{ cliSessionId: 'a', transcriptPath: '/a' }]),
       indexTranscript: indexSpy,
-    } as CliProvider;
+    } as unknown as CliProvider;
     providersForTest.push(provider);
     mockStat
       .mockResolvedValueOnce(makeStat(100))
@@ -317,6 +326,75 @@ describe('searchSessions()', () => {
     await searchSessions('updated body');
     await searchSessions('updated body');
     expect(indexSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the derived index when a root scan reported incomplete (P2-70)', async () => {
+    // The prune allow-list is over the WHOLE corpus: pruning off a partial
+    // (or empty) descriptor list unlinks every index entry the scan failed
+    // to see, and every later search re-reads the entire corpus. A root
+    // whose readdir threw transiently must therefore suspend the prune.
+    providersForTest.push(fakeProvider({
+      id: 'claude',
+      descriptors: [{ cliSessionId: 'a', transcriptPath: '/a' }],
+      incompleteRoots: ['/mock/home/.claude/projects'],
+      index: { '/a': { text: 'survivor body content', cwd: '' } },
+    }));
+    mockStat.mockResolvedValue(makeStat(1));
+    const results = await searchSessions('survivor body');
+    expect(results).toHaveLength(1); // the partial scan still answers
+    expect(pruneSearchIndex).not.toHaveBeenCalled();
+  });
+
+  it('prunes with the full descriptor list on a complete pass', async () => {
+    providersForTest.push(fakeProvider({
+      id: 'claude',
+      descriptors: [{ cliSessionId: 'a', transcriptPath: '/a' }],
+      index: { '/a': { text: 'complete body content', cwd: '' } },
+    }));
+    mockStat.mockResolvedValue(makeStat(1));
+    await searchSessions('complete body');
+    expect(pruneSearchIndex).toHaveBeenCalledWith('claude', ['/a']);
+  });
+
+  // UI2-8: the prune is a full readdir of the provider's derived-index dir plus
+  // an unlink per vanished source, and every search pass used to end with one —
+  // a query burst (one pass per keystroke) paid a full sweep per keystroke.
+  it('rate-limits pruning to one sweep per provider per interval', async () => {
+    providersForTest.push(fakeProvider({
+      id: 'claude',
+      descriptors: [{ cliSessionId: 'a', transcriptPath: '/a' }],
+      index: { '/a': { text: 'complete body content', cwd: '' } },
+    }));
+    providersForTest.push(fakeProvider({
+      id: 'codex',
+      descriptors: [{ cliSessionId: 'b', transcriptPath: '/b' }],
+      index: { '/b': { text: 'complete body content', cwd: '' } },
+    }));
+    mockStat.mockResolvedValue(makeStat(1));
+
+    let now = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await searchSessions('complete body');
+      expect(pruneSearchIndex).toHaveBeenCalledTimes(2); // one sweep per provider
+
+      // A burst inside the window prunes nothing: the corpus has not changed.
+      await searchSessions('complete body');
+      await searchSessions('complete body');
+      expect(pruneSearchIndex).toHaveBeenCalledTimes(2);
+
+      // The budget is per provider and per window: 29 s is still throttled...
+      now += 29_000;
+      await searchSessions('complete body');
+      expect(pruneSearchIndex).toHaveBeenCalledTimes(2);
+
+      // ...and once each provider's 30 s window closes, both sweep again.
+      now += 1_000;
+      await searchSessions('complete body');
+      expect(pruneSearchIndex).toHaveBeenCalledTimes(4);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('drops zero-score sessions', async () => {
@@ -390,7 +468,7 @@ it('stops scheduling transcript reads after cancellation', async () => {
   const provider = fakeProvider({ id: 'claude', descriptors: Array.from({length: 1000}, (_, i) => ({cliSessionId: `s${i}`, transcriptPath: `/p${i}`})) });
   provider.indexTranscript = vi.fn(async () => { controller.abort(); return {text: 'match', cwd: ''}; });
   providersForTest.push(provider); mockStat.mockResolvedValue(makeStat(1));
-  expect(await searchSessions('match', controller.signal)).toEqual([]);
+  expect(await searchSessions('match', undefined, controller.signal)).toEqual([]);
   expect(provider.indexTranscript).toHaveBeenCalledTimes(4);
 });
 
@@ -410,4 +488,163 @@ it('does not reparse unchanged transcripts when the corpus exceeds the memory ca
   _resetForTesting();
   await searchSessions('match');
   expect(provider.indexTranscript).toHaveBeenCalledTimes(1000);
+});
+
+it('skips transcripts whose stat failed, without queueing them behind the read gate (PA-18)', async () => {
+  // The batched preflight swallows the ENOENT: the dead path never reaches
+  // the gate, the live one indexes normally.
+  providersForTest.push(fakeProvider({
+    id: 'claude',
+    descriptors: [
+      { cliSessionId: 'dead', transcriptPath: '/dead' },
+      { cliSessionId: 'ok', transcriptPath: '/ok' },
+    ],
+    index: { '/ok': { text: 'find me here', cwd: '' } },
+  }));
+  mockStat.mockImplementation((async (p: unknown) => {
+    if (String(p) === '/dead') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    return makeStat(1);
+  }) as typeof fs.promises.stat);
+  const results = await searchSessions('find me');
+  expect(results.map(r => r.cliSessionId)).toEqual(['ok']);
+});
+
+it('starts provider discovery concurrently (PA-18)', async () => {
+  // A parks in discovery until B has been discovered: a serial provider loop
+  // deadlocks this test; the shared read gate (not serialization) bounds IO.
+  let bDiscovered = false;
+  let releaseA!: () => void;
+  const aGate = new Promise<void>((resolve) => { releaseA = resolve; });
+
+  const providerA = fakeProvider({
+    id: 'claude',
+    descriptors: [{ cliSessionId: 'a', transcriptPath: '/a' }],
+    index: { '/a': { text: 'find me alpha', cwd: '' } },
+  });
+  const realDiscoverA = providerA.discoverTranscripts!;
+  providerA.discoverTranscripts = async (signal?: AbortSignal) => {
+    await aGate;
+    return realDiscoverA.call(providerA, signal);
+  };
+  const providerB = fakeProvider({
+    id: 'codex',
+    descriptors: [{ cliSessionId: 'b', transcriptPath: '/b' }],
+    index: { '/b': { text: 'find me beta', cwd: '' } },
+  });
+  const realDiscoverB = providerB.discoverTranscripts!;
+  providerB.discoverTranscripts = async (signal?: AbortSignal) => {
+    bDiscovered = true;
+    return realDiscoverB.call(providerB, signal);
+  };
+  providersForTest.push(providerA, providerB);
+  mockStat.mockResolvedValue(makeStat(1));
+
+  const search = searchSessions('find me');
+  await waitFor(() => bDiscovered, 'provider B discovery starts while provider A discovery is parked');
+  releaseA();
+  const results = await search;
+  expect(results.map(r => r.providerId)).toEqual(['claude', 'codex']);
+});
+describe('searchSessions() with a project scope', () => {
+  beforeEach(() => mockStat.mockResolvedValue(makeStat(1)));
+
+  it('keeps only transcripts in the project root or below it', async () => {
+    providersForTest.push(fakeProvider({
+      id: 'claude',
+      descriptors: [
+        { cliSessionId: 'root', transcriptPath: '/root' },
+        { cliSessionId: 'sub', transcriptPath: '/sub' },
+        { cliSessionId: 'other', transcriptPath: '/other' },
+        { cliSessionId: 'sibling', transcriptPath: '/sibling' },
+      ],
+      index: {
+        '/root': { text: 'find me', cwd: '/dev/app' },
+        '/sub': { text: 'find me', cwd: '/dev/app/src' },
+        '/other': { text: 'find me', cwd: '/dev/website' },
+        '/sibling': { text: 'find me', cwd: '/dev/app-legacy' },
+      },
+    }));
+    const results = await searchSessions('find me', { projectPath: '/dev/app/' });
+    expect(results.map(r => r.cliSessionId).sort()).toEqual(['root', 'sub']);
+  });
+
+  it('never indexes descriptors whose known cwd is outside the project', async () => {
+    const provider = fakeProvider({
+      id: 'codex',
+      descriptors: [
+        { cliSessionId: 'in', transcriptPath: '/in', projectCwd: '/dev/app' },
+        { cliSessionId: 'out', transcriptPath: '/out', projectCwd: '/elsewhere' },
+      ],
+      index: { '/in': { text: 'find me', cwd: '' }, '/out': { text: 'find me', cwd: '' } },
+    });
+    providersForTest.push(provider);
+    const indexTranscript = vi.mocked(provider.indexTranscript!);
+
+    const results = await searchSessions('find me', { projectPath: '/dev/app' });
+    expect(results.map(r => r.cliSessionId)).toEqual(['in']);
+    expect(indexTranscript).toHaveBeenCalledTimes(1);
+    expect(indexTranscript).toHaveBeenCalledWith('/in');
+  });
+
+  it('includes sessions the project already knows about even when their cwd differs', async () => {
+    providersForTest.push(fakeProvider({
+      id: 'codex',
+      descriptors: [{ cliSessionId: 'moved', transcriptPath: '/moved', projectCwd: '/somewhere-else' }],
+      index: { '/moved': { text: 'find me', cwd: '' } },
+    }));
+    const results = await searchSessions('find me', { projectPath: '/dev/app', cliSessionIds: ['moved'] });
+    expect(results.map(r => r.cliSessionId)).toEqual(['moved']);
+  });
+
+  it('matches a Windows-style cwd against the project path regardless of separators', async () => {
+    providersForTest.push(fakeProvider({
+      id: 'claude',
+      descriptors: [{ cliSessionId: 'win', transcriptPath: '/win' }],
+      index: { '/win': { text: 'find me', cwd: 'C:\\dev\\app\\src' } },
+    }));
+    const results = await searchSessions('find me', { projectPath: 'C:/dev/app' });
+    expect(results.map(r => r.cliSessionId)).toEqual(['win']);
+  });
+
+  it('matches transcripts recorded under the realpath of a symlinked project path', async () => {
+    mockRealpath.mockImplementation((async () => '/private/tmp/work') as unknown as typeof fs.promises.realpath);
+    providersForTest.push(fakeProvider({
+      id: 'claude',
+      descriptors: [{ cliSessionId: 'real', transcriptPath: '/real' }],
+      index: { '/real': { text: 'find me', cwd: '/private/tmp/work' } },
+    }));
+    const results = await searchSessions('find me', { projectPath: '/tmp/work' });
+    expect(results.map(r => r.cliSessionId)).toEqual(['real']);
+  });
+
+  it('treats a filesystem-root project as containing every absolute path, not as an empty prefix', async () => {
+    providersForTest.push(fakeProvider({
+      id: 'claude',
+      descriptors: [{ cliSessionId: 'a', transcriptPath: '/a' }, { cliSessionId: 'rel', transcriptPath: '/rel' }],
+      index: { '/a': { text: 'find me', cwd: '/dev/app' }, '/rel': { text: 'find me', cwd: 'relative/dir' } },
+    }));
+    const results = await searchSessions('find me', { projectPath: '/' });
+    expect(results.map(r => r.cliSessionId)).toEqual(['a']);
+  });
+
+  it('skips Claude transcripts whose folder slug rules out the project, without reading them', async () => {
+    const provider = fakeProvider({
+      id: 'claude',
+      descriptors: [
+        { cliSessionId: 'in', transcriptPath: '/in', projectSlug: '-dev-app' },
+        { cliSessionId: 'sub', transcriptPath: '/sub', projectSlug: '-dev-app-src' },
+        { cliSessionId: 'out', transcriptPath: '/out', projectSlug: '-dev-website' },
+      ],
+      index: {
+        '/in': { text: 'find me', cwd: '/dev/app' },
+        '/sub': { text: 'find me', cwd: '/dev/app/src' },
+        '/out': { text: 'find me', cwd: '/dev/website' },
+      },
+    });
+    providersForTest.push(provider);
+
+    const results = await searchSessions('find me', { projectPath: '/dev/app' });
+    expect(results.map(r => r.cliSessionId).sort()).toEqual(['in', 'sub']);
+    expect(vi.mocked(provider.indexTranscript!).mock.calls.map(([p]) => p).sort()).toEqual(['/in', '/sub']);
+  });
 });

@@ -1,5 +1,7 @@
 import type { CliProviderCapabilities, Preferences, Profile, ProjectRecord, ProviderId, SessionRecord } from '../../shared/types.js';
 import { isAbsolutePath } from '../../shared/platform.js';
+import { resolveDefaultProfileId } from '../../shared/profile-keys.js';
+import { getProviderCapabilities } from '../provider-availability.js';
 
 /** Resolve the provider id for a plan session: override → active session's → default → claude. */
 export function resolvePlanProvider(
@@ -22,6 +24,31 @@ export function buildPlanSessionArgs(
   return [base, planArg].filter(Boolean).join(' ').trim() || undefined;
 }
 
+/**
+ * Single source of truth for plan-mode support: a provider supports plan mode
+ * exactly when it declares a verified `planModeArg` startup flag (see the
+ * plan-mode matrix in docs/provider-contracts.md). Surfaces gate their
+ * "Plan mode" checkbox on this so a tick can never be silently dropped.
+ */
+export function isPlanModeSupported(providerId: ProviderId): boolean {
+  return !!getProviderCapabilities(providerId)?.planModeArg;
+}
+
+/**
+ * The effective plan-mode checkbox value for a provider: plan-capable
+ * providers follow the per-provider preference (absent = `true`, i.e. the
+ * pre-setting behavior — no upgrade surprise); providers without a verified
+ * `planModeArg` are always off (`buildPlanSessionArgs` drops the flag for
+ * them anyway). Single source of truth for the New Session modal, the
+ * Preferences rows, the Kanban task modal, and every quick send.
+ */
+export function resolvePlanModePreference(
+  prefs: Pick<Preferences, 'planModeDefaults'>,
+  providerId: ProviderId,
+): boolean {
+  return isPlanModeSupported(providerId) && (prefs.planModeDefaults?.[providerId] ?? true);
+}
+
 /** Resolve the providerId used when creating a plain CLI session. */
 export function resolveCliProvider(prefs: Preferences, override: ProviderId | undefined, project?: ProjectRecord): ProviderId {
   return override ?? project?.defaultProvider ?? prefs.defaultProvider ?? 'claude';
@@ -40,11 +67,11 @@ export function resolveProfile(
   providerId: ProviderId,
   profiles: Profile[],
 ): Profile | undefined {
-  const id = session?.profileId ?? project?.defaultProfileId ?? prefs.defaultProfiles?.[providerId];
+  // Resolution chain: the session's own pin, then the project default, then the
+  // provider's global default. A pin on another provider never wins.
+  const id = session?.profileId ?? project?.defaultProfileId ?? resolveDefaultProfileId(prefs, providerId);
   if (!id) return undefined;
-  const profile = profiles.find((p) => p.id === id);
-  if (!profile || profile.providerId !== providerId) return undefined;
-  return profile;
+  return profiles.find((p) => p.id === id && p.providerId === providerId);
 }
 
 export function findExistingDiffViewer(

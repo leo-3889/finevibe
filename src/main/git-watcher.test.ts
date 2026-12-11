@@ -5,7 +5,8 @@ import type { Dirent, FSWatcher, WatchListener } from 'fs';
 // Mock fs and child_process before importing the module
 vi.mock('fs', () => ({
   watch: vi.fn(),
-  readdirSync: vi.fn(),
+  // PA-17: the BFS walk is async (fs.promises.readdir per dir).
+  promises: { readdir: vi.fn() },
 }));
 
 vi.mock('child_process', () => ({
@@ -22,13 +23,20 @@ vi.mock('./platform', () => ({
   get isWin() { return false; },
 }));
 
+// git-watcher resolves the git binary through git-status's probe; the suite
+// pins the resolved name so the probe never spawns via the execFile mock.
+vi.mock('./git-status', () => ({
+  gitBinaryPath: () => 'git',
+  ensureGitProbe: vi.fn(),
+}));
+
+import * as path from 'path';
 import * as fs from 'fs';
 import { execFile } from 'child_process';
-import * as path from 'path';
-import { startGitWatcher, stopGitWatcher, notifyGitChanged } from './git-watcher';
+import { startGitWatcher, stopGitWatcher, notifyGitChanged, onGitChanged } from './git-watcher';
 
 const mockWatch = vi.mocked(fs.watch);
-const mockReaddirSync = vi.mocked(fs.readdirSync);
+const mockReaddir = vi.mocked(fs.promises.readdir);
 const mockExecFile = vi.mocked(execFile);
 
 type Tree = Record<string, string[]>; // dir path -> immediate subdir names
@@ -47,10 +55,10 @@ function makeDirent(name: string, isDir: boolean): Dirent {
 }
 
 function installTree(tree: Tree) {
-  mockReaddirSync.mockImplementation(((dir: unknown) => {
+  mockReaddir.mockImplementation((async (dir: unknown) => {
     const subs = tree[dir as string] ?? [];
     return subs.map((name) => makeDirent(name, true));
-  }) as unknown as typeof fs.readdirSync);
+  }) as unknown as typeof fs.promises.readdir);
 }
 
 function installWatch() {
@@ -58,6 +66,7 @@ function installWatch() {
     path: string;
     listener: WatchListener<string>;
     close: () => void;
+    errorHandlers: Array<(err: unknown) => void>;
   }> = [];
   mockWatch.mockImplementation(((p: unknown, listenerOrOpts: unknown, maybeListener?: unknown) => {
     // Two call shapes used by the module: fs.watch(path, listener)
@@ -67,10 +76,14 @@ function installWatch() {
       path: String(p),
       listener: listener as WatchListener<string>,
       close: vi.fn(),
+      errorHandlers: [] as Array<(err: unknown) => void>,
     };
     const watcher = {
       close: entry.close,
-      on: vi.fn().mockReturnThis(),
+      on: vi.fn((event: string, cb: (err: unknown) => void) => {
+        if (event === 'error') entry.errorHandlers.push(cb);
+        return watcher;
+      }),
     } as unknown as FSWatcher;
     watchers.push(entry);
     return watcher;
@@ -155,7 +168,7 @@ describe('startGitWatcher', () => {
     expect(watchedPaths).not.toContain(path.join(root, '__pycache__'));
     // .git itself is ignored by the working-tree walker but watched separately below
     // (non-recursive on .git dir) — assert here that we did NOT walk INTO .git
-    expect(mockReaddirSync).not.toHaveBeenCalledWith(path.join(root, '.git'), expect.anything());
+    expect(mockReaddir).not.toHaveBeenCalledWith(path.join(root, '.git'), expect.anything());
   });
 
   it('(Linux) caps the number of working-tree watches', async () => {
@@ -267,6 +280,32 @@ describe('startGitWatcher', () => {
     await startGitWatcher(win as never, root);
     expect(mockWatch.mock.calls.length).toBe(firstCallCount);
   });
+  it('(S2-04) stops arming fs.watch handles once a superseding call invalidates the walk', async () => {
+    platform.isLinux = true;
+    const root = path.join('/big-proj');
+    const gate = Promise.withResolvers<Dirent[]>();
+    mockReaddir.mockImplementation((async (dir: unknown) => {
+      if (dir === root) {
+        await gate.promise;
+        return Array.from({ length: 50 }, (_, i) => makeDirent(`d${i}`, true));
+      }
+      return [];
+    }) as unknown as typeof fs.promises.readdir);
+    const watchers = installWatch();
+    stubGitRevParse(path.join(root, '.git'));
+
+    const p = startGitWatcher(makeWin() as never, root);
+    // Let the BFS reach its pending root readdir.
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    stopGitWatcher(); // supersedes the in-flight walk (generation bump)
+    gate.resolve([]);
+    await p;
+
+    // Without the generation guard every queued subdir would be armed.
+    expect(watchers.filter((w) => w.path.includes(`${path.sep}d`))).toHaveLength(0);
+    expect(watchers.length).toBeLessThanOrEqual(1); // at most the root, closed by the caller
+  });
+
 });
 
 describe('startGitWatcher (macOS/Windows recursive working tree)', () => {
@@ -283,7 +322,7 @@ describe('startGitWatcher (macOS/Windows recursive working tree)', () => {
     const opts = rootCalls[0][1] as { recursive?: boolean };
     expect(opts.recursive).toBe(true);
     // No per-dir BFS: the tree is never read, and subdirs are never watched.
-    expect(mockReaddirSync).not.toHaveBeenCalled();
+    expect(mockReaddir).not.toHaveBeenCalled();
     expect(mockWatch.mock.calls.map((c) => String(c[0]))).not.toContain(path.join(root, 'src'));
   });
 
@@ -338,5 +377,88 @@ describe('notifyGitChanged', () => {
     expect(win.webContents.send).not.toHaveBeenCalled();
     vi.advanceTimersByTime(300);
     expect(win.webContents.send).toHaveBeenCalledWith('git:changed');
+  });
+
+  // PA-07: main-process subscribers (the Quick Open enumeration cache) get
+  // the signal immediately, not behind the renderer's debounce.
+  it('notifies onGitChanged listeners immediately, and unsubscribing works', async () => {
+    const root = path.join('/proj');
+    installTree({ [root]: [] });
+    installWatch();
+    stubGitRevParse(path.join(root, '.git'));
+    await startGitWatcher(makeWin() as never, root);
+
+    const listener = vi.fn();
+    const off = onGitChanged(listener);
+    notifyGitChanged();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    off();
+    notifyGitChanged();
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('watcher resilience', () => {
+  it('first watcher error warns once with the code and arms the periodic rescan', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const root = path.join('/proj');
+    installTree({ [root]: [] });
+    const watchers = installWatch();
+    stubGitRevParse(path.join(root, '.git'));
+    const win = makeWin();
+    await startGitWatcher(win as never, root);
+    const send = (win.webContents as unknown as { send: ReturnType<typeof vi.fn> }).send;
+
+    watchers
+      .find((w) => w.path === root)!
+      .errorHandlers.forEach((h) => h(Object.assign(new Error('native events died'), { code: 'EMFILE' })));
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('EMFILE');
+
+    // The rescan drives the same debounced `git:changed` signal the renderer
+    // listens for: a 2s tick + the 300ms flush must reach the window.
+    send.mockClear();
+    await vi.advanceTimersByTimeAsync(2300);
+    expect(send).toHaveBeenCalledWith('git:changed');
+
+    // A second error on another watcher: no second warn (warn-once contract).
+    warn.mockClear();
+    watchers
+      .find((w) => w.path === path.join(root, '.git'))!
+      .errorHandlers.forEach((h) => h(Object.assign(new Error('again'), { code: 'EMFILE' })));
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('Linux ENOSPC warns with the inotify-limit text', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    platform.isLinux = true;
+    const root = path.join('/proj');
+    installTree({ [root]: [] });
+    const watchers = installWatch();
+    stubGitRevParse(path.join(root, '.git'));
+    await startGitWatcher(makeWin() as never, root);
+    watchers
+      .find((w) => w.path === root)!
+      .errorHandlers.forEach((h) => h(Object.assign(new Error('queue overflow'), { code: 'ENOSPC' })));
+    expect(String(warn.mock.calls[0][0])).toContain('inotify limit reached (fs.inotify.max_user_watches)');
+  });
+
+  it('stopGitWatcher tears the rescan down (no sends after stop)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const root = path.join('/proj');
+    installTree({ [root]: [] });
+    const watchers = installWatch();
+    stubGitRevParse(path.join(root, '.git'));
+    const win = makeWin();
+    await startGitWatcher(win as never, root);
+    const send = (win.webContents as unknown as { send: ReturnType<typeof vi.fn> }).send;
+    watchers
+      .find((w) => w.path === root)!
+      .errorHandlers.forEach((h) => h(Object.assign(new Error('boom'), { code: 'EMFILE' })));
+    stopGitWatcher();
+    send.mockClear();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(send).not.toHaveBeenCalled();
   });
 });

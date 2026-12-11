@@ -5,6 +5,25 @@ import { getTeamCapableProviderIds } from '../provider-availability.js';
 import { isCliSession } from '../session-utils.js';
 import { resolveProfile } from './specialized-sessions.js';
 import { buildCliSession } from './session-factory.js';
+import { rlog } from '../log.js';
+
+/**
+ * C4TM-06: hard cap on a member's system prompt. The prompt ships to the
+ * CLI as a spawn argument, and an oversized one dies in `spawn E2BIG`
+ * (argv-size class); 64 KiB sits well under the conservative OS argv
+ * budgets and far above any legitimate persona.
+ */
+export const MAX_SYSTEM_PROMPT_BYTES = 64 * 1024;
+
+/** UTF-8 encoded size of a system prompt (the argv budget is bytes, not UTF-16 length). */
+export function systemPromptByteLength(prompt: string): number {
+  return new TextEncoder().encode(prompt).length;
+}
+
+/** True when a present system prompt exceeds MAX_SYSTEM_PROMPT_BYTES. */
+export function isSystemPromptOversize(prompt: string | undefined): boolean {
+  return prompt !== undefined && systemPromptByteLength(prompt) > MAX_SYSTEM_PROMPT_BYTES;
+}
 
 export function buildNewMember(
   input: Omit<TeamMember, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
@@ -24,6 +43,20 @@ export function buildNewMember(
     createdAt: now,
     updatedAt: now,
   };
+}
+
+/**
+ * C4TM-03: predefined-member ids come from upstream frontmatter, so they
+ * are attacker-influenced; two members sharing an id make one card's
+ * delete remove both. Suffix a colliding id on add: `id-2`, `id-3`, …
+ * (the first free slot; a fresh random id never collides).
+ */
+export function uniqueMemberId(members: readonly TeamMember[], id: string): string {
+  const taken = new Set(members.map((m) => m.id));
+  if (!taken.has(id)) return id;
+  let n = 2;
+  while (taken.has(`${id}-${n}`)) n++;
+  return `${id}-${n}`;
 }
 
 /** Apply a patch to a member in place; returns a snapshot of the prior state, or undefined if not found. */
@@ -48,7 +81,7 @@ export function removeMember(team: TeamData, id: string): TeamMember | undefined
 }
 
 /** Assign a unique agentSlug to a member if it doesn't already have one. Returns true if a slug was assigned. */
-export function ensureAgentSlug(team: TeamData, member: TeamMember): boolean {
+function ensureAgentSlug(team: TeamData, member: TeamMember): boolean {
   if (member.agentSlug) return false;
   const taken = new Set(team.members.filter((m) => m !== member && m.agentSlug).map((m) => m.agentSlug!));
   member.agentSlug = ensureUniqueSlug(nameToSlug(member.name), taken);
@@ -59,7 +92,7 @@ export function ensureAgentSlug(team: TeamData, member: TeamMember): boolean {
  * Pick the provider for a team chat session: override → active CLI session's provider → default → claude,
  * filtered by which providers actually support team chat.
  */
-export function pickTeamChatProvider(
+function pickTeamChatProvider(
   activeSession: SessionRecord | undefined,
   defaultProvider: ProviderId | undefined,
   override: ProviderId | undefined,
@@ -116,20 +149,61 @@ export function resolveTeamChatBackend(
   return { providerId, profileId: profile?.id };
 }
 
-/** Build the SessionRecord for a team chat session, including the pendingSystemPrompt and teamMemberId. */
+/** New-session-modal fields forwarded onto a team-chat session record. */
+export interface TeamChatOpts {
+  name?: string;
+  args?: string;
+  envVars?: string;
+}
+
+/**
+ * C4T-01: the next `'<name> - Session N'` ordinal — one past the highest N
+ * among the member's existing session names. Counting live sessions reused
+ * a number as soon as a tab closed, and the new tab collided with a
+ * surviving `Session N` name. Truncated/foreign names simply do not match
+ * the `'<name> - Session <digits>'` pattern.
+ */
+export function nextSessionOrdinal(baseName: string, existingNames: Iterable<string>): number {
+  const prefix = `${baseName} - Session `;
+  let max = 0;
+  for (const name of existingNames) {
+    if (!name.startsWith(prefix)) continue;
+    const tail = name.slice(prefix.length);
+    if (!/^\d+$/.test(tail)) continue;
+    const n = Number(tail);
+    if (n > max) max = n;
+  }
+  return max + 1;
+}
+
+/**
+ * Build the SessionRecord for a team chat session, including the pendingSystemPrompt and teamMemberId.
+ * `opts` carries the New Session modal's fields: an explicit `name` (blank keeps the
+ * member-derived "Name - Session N", derived by nextSessionOrdinal from
+ * `existingNames` — the member's sessions incl. the state-wide session
+ * index — when the caller supplies them, falling back to this project's
+ * live tabs), an explicit `args` — a present key wins even when
+ * undefined, so clearing the field clears the args; an absent key keeps the project
+ * default — and `envVars`.
+ */
 export function buildTeamChatSession(
   project: ProjectRecord,
   member: TeamMember,
   providerId: ProviderId,
   maxNameLength: number,
   profileId?: string,
+  opts?: TeamChatOpts,
+  existingNames?: Iterable<string>,
 ): SessionRecord {
-  const sessionNum = project.sessions.filter((s) => s.teamMemberId === member.id).length + 1;
+  const names = existingNames
+    ?? project.sessions.filter((s) => s.teamMemberId === member.id).map((s) => s.name);
+  const sessionNum = nextSessionOrdinal(member.name, names);
   const base = buildCliSession({
-    name: `${member.name} - Session ${sessionNum}`.slice(0, maxNameLength),
+    name: (opts?.name?.trim() || `${member.name} - Session ${sessionNum}`).slice(0, maxNameLength),
     providerId,
-    args: project.defaultArgs,
+    args: opts && 'args' in opts ? opts.args : project.defaultArgs,
     profileId,
+    envVars: opts?.envVars,
   });
   return {
     ...base,
@@ -138,26 +212,30 @@ export function buildTeamChatSession(
   };
 }
 
-export interface AgentApi {
-  installAgent(slug: string, content: string): Promise<unknown>;
+interface AgentApi {
+  installAgent(slug: string, content: string, configDir?: string): Promise<unknown>;
   removeAgent(slug: string): Promise<unknown>;
 }
 
 /**
  * Assign a slug if needed, then write the agent markdown to all installed providers.
  * `persistSlug` is invoked when a new slug is assigned so the caller can persist state.
+ * `configDir` (P2-116) is the member's pinned profile config dir - a profiled
+ * Claude run reads agents from CLAUDE_CONFIG_DIR, so the install must target
+ * that tree, not the hardcoded ~/.claude/agents.
  */
 export async function syncAgentInstall(
   api: AgentApi,
   team: TeamData,
   member: TeamMember,
   persistSlug: () => void,
+  configDir?: string,
 ): Promise<void> {
   if (ensureAgentSlug(team, member)) persistSlug();
   try {
-    await api.installAgent(member.agentSlug!, buildAgentMarkdown(member.agentSlug!, member));
+    await api.installAgent(member.agentSlug!, buildAgentMarkdown(member.agentSlug!, member), configDir);
   } catch (err) {
-    console.warn('installAgent failed:', err);
+    rlog('warn', 'installAgent failed:', err);
   }
 }
 
@@ -168,12 +246,13 @@ export async function reconcileAgent(
   before: TeamMember,
   after: TeamMember,
   persistSlug: () => void,
+  configDir?: string,
 ): Promise<void> {
   const wasOn = !!before.installAsAgent;
   const isOn = !!after.installAsAgent;
   if (!wasOn && !isOn) return;
   if (!wasOn && isOn) {
-    await syncAgentInstall(api, team, after, persistSlug);
+    await syncAgentInstall(api, team, after, persistSlug, configDir);
     return;
   }
   if (wasOn && !isOn) {
@@ -182,7 +261,7 @@ export async function reconcileAgent(
     persistSlug();
     if (slug) {
       try { await api.removeAgent(slug); }
-      catch (err) { console.warn('removeAgent failed:', err); }
+      catch (err) { rlog('warn', 'removeAgent failed:', err); }
     }
     return;
   }
@@ -191,11 +270,20 @@ export async function reconcileAgent(
     const newContent = buildAgentMarkdown(after.agentSlug, after);
     if (oldContent === newContent) return;
   }
-  await syncAgentInstall(api, team, after, persistSlug);
+  // OPEN-56: the rewrite must target the member's pinned profile tree like
+  // the install branch above; without configDir a profiled member's edited
+  // agent landed in the default ~/.claude/agents its CLI never reads.
+  await syncAgentInstall(api, team, after, persistSlug, configDir);
+  // A renamed slug leaves the old file behind; main's removal scans every
+  // profile tree and only unlinks FineVibe-marked files (P2-117).
+  if (before.agentSlug && after.agentSlug && before.agentSlug !== after.agentSlug) {
+    try { await api.removeAgent(before.agentSlug); }
+    catch (err) { rlog('warn', 'removeAgent failed:', err); }
+  }
 }
 
 export function fireAndForgetRemoveAgent(api: AgentApi, slug: string): void {
   void api.removeAgent(slug).catch((err) => {
-    console.warn('removeAgent failed:', err);
+    rlog('warn', 'removeAgent failed:', err);
   });
 }

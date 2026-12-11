@@ -3,15 +3,16 @@ import * as readline from 'readline';
 import * as path from 'path';
 import * as os from 'os';
 import type { BrowserWindow } from 'electron';
-import type { CliProvider, TranscriptDescriptor } from './provider';
+import type { CliProvider, TranscriptDiscovery } from './provider';
 import type { CliProviderMeta, ProviderConfig, SettingsValidationResult } from '../../shared/types';
 import { tokenizeArgs } from '../../shared/launch-args';
+import { removeEnvKey } from '../../shared/env-vars';
 import { getFullPath } from '../pty-manager';
-import { resolveBinary, validateBinaryExists } from './resolve-binary';
+import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
 import { getCopilotConfig, AGENT_EXT } from '../copilot-config';
 import { installCopilotHooks, validateCopilotHooks, cleanupCopilotHooks, SESSION_ID_VAR } from '../copilot-hooks';
 import { startConfigWatcher as startConfigWatch, stopConfigWatcher as stopConfigWatch } from '../config-watcher';
-import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, UUID_RE } from './transcript-utils';
+import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, UUID_RE, TranscriptDiscoveryScan, readdirForDiscovery } from './transcript-utils';
 import { writeAgentFile, deleteAgentFile } from './agent-files';
 
 const binaryCache = { path: null as string | null };
@@ -37,6 +38,7 @@ export class CopilotProvider implements CliProvider {
       costTracking: false,
       contextWindow: false,
       hookStatus: true,
+      hookScope: 'project',
       configReading: true,
       shiftEnterNewline: false,
       pendingPromptTrigger: 'startup-arg',
@@ -53,14 +55,31 @@ export class CopilotProvider implements CliProvider {
     return resolveBinary('copilot', binaryCache);
   }
 
+  // Row 17: spawn-lane twin — the cold path spawns `which` (and `npm prefix -g`
+  // on Windows); sync that blocked main in front of every first spawn.
+  resolveBinaryPathAsync(): Promise<string> {
+    return resolveBinaryAsync('copilot', binaryCache);
+  }
+
   validatePrerequisites(): boolean {
     return validateBinaryExists('copilot');
   }
 
-  buildEnv(sessionId: string, baseEnv: Record<string, string>, _opts?: { configDir?: string }): Record<string, string> {
+  // PA-01: async twin so boot can probe every provider concurrently.
+  validatePrerequisitesAsync(): Promise<boolean> {
+    return validateBinaryExistsAsync('copilot');
+  }
+
+  buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string; pathEnv?: string }): Record<string, string> {
     const env = { ...baseEnv };
     env[SESSION_ID_VAR] = sessionId;
-    env.PATH = getFullPath();
+    env.PATH = opts?.pathEnv ?? getFullPath();
+    // P2-85: an ambient COPILOT_HOME in the app's own launch environment
+    // reached the child via baseEnv and relocated the CLI's data tree away
+    // from every consumer (transcript sync, search) — the inherited-value
+    // twin of the per-session drop in env-vars.ts (codex-provider's
+    // CODEX_HOME guard).
+    removeEnvKey(env, 'COPILOT_HOME');
     return env;
   }
 
@@ -114,8 +133,13 @@ export class CopilotProvider implements CliProvider {
     return validateCopilotHooks(projectPath);
   }
 
-  reinstallSettings(): void {
-    installCopilotHooks();
+  // P2-55: the warning banner (and its Fix Settings CTA) is computed from a
+  // project's scoped hooks, so the repair must target THAT project — same
+  // source of truth as installHooks at spawn (pty-manager passes the session
+  // cwd). Without it the CTA falls back to the last installed project and
+  // repairs the wrong file.
+  reinstallSettings(_configDir?: string, projectPath?: string): void {
+    installCopilotHooks(projectPath);
   }
 
   agentsDir(): string {
@@ -139,32 +163,32 @@ export class CopilotProvider implements CliProvider {
     return fs.existsSync(filePath) ? filePath : null;
   }
 
-  async discoverTranscripts(signal?: AbortSignal): Promise<TranscriptDescriptor[]> {
+  async discoverTranscripts(signal?: AbortSignal): Promise<TranscriptDiscovery> {
+    // A readdir failure on the root (other than "root missing") marks the
+    // pass incomplete, so the caller keeps the derived index instead of
+    // pruning it off a scan that saw nothing (P2-70).
     const root = path.join(os.homedir(), '.copilot', 'session-state');
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(root, { withFileTypes: true });
-    } catch {
-      return [];
-    }
-    const out: TranscriptDescriptor[] = [];
-    for (const entry of entries) {
-      if (signal?.aborted) return out;
-      if (!entry.isDirectory() || !UUID_RE.test(entry.name)) continue;
-      const cliSessionId = entry.name;
-      const dir = path.join(root, cliSessionId);
-      const transcriptPath = path.join(dir, 'events.jsonl');
-      let projectCwd = '';
-      try {
-        const yaml = await fs.promises.readFile(path.join(dir, 'workspace.yaml'), 'utf-8');
-        const m = yaml.match(/^cwd:\s*"?([^"\n]+?)"?\s*$/m);
-        if (m) projectCwd = m[1].trim();
-      } catch {
-        // workspace.yaml may be absent on partial-init sessions; cwd stays empty
+    const scan = new TranscriptDiscoveryScan();
+    await scan.collect(root, async () => {
+      const entries = await readdirForDiscovery(root, true);
+      for (const entry of entries) {
+        if (signal?.aborted) return;
+        if (!entry.isDirectory() || !UUID_RE.test(entry.name)) continue;
+        const cliSessionId = entry.name;
+        const dir = path.join(root, cliSessionId);
+        const transcriptPath = path.join(dir, 'events.jsonl');
+        let projectCwd = '';
+        try {
+          const yaml = await fs.promises.readFile(path.join(dir, 'workspace.yaml'), 'utf-8');
+          const m = yaml.match(/^cwd:\s*"?([^"\n]+?)"?\s*$/m);
+          if (m) projectCwd = m[1].trim();
+        } catch {
+          // workspace.yaml may be absent on partial-init sessions; cwd stays empty
+        }
+        scan.descriptors.push({ cliSessionId, transcriptPath, projectCwd });
       }
-      out.push({ cliSessionId, transcriptPath, projectCwd });
-    }
-    return out;
+    });
+    return scan.result();
   }
 
   async indexTranscript(transcriptPath: string): Promise<{ text: string; cwd: string }> {
@@ -182,12 +206,18 @@ export class CopilotProvider implements CliProvider {
     const lines = readline.createInterface({ input, crlfDelay: Infinity });
     try {
       for await (const line of lines) {
-        if (!line.trim() || budget.full) continue;
+        if (!line.trim()) continue;
+        // C3M-07: terminate the read once the budget is spent — `continue`
+        // kept streaming (and reading) to the byte end for nothing.
+        if (budget.full) break;
         try {
           const entry = JSON.parse(line);
           if (entry.type !== 'user.message') continue;
+          // P2-56: index string content only. A non-string shape (array,
+          // object) threw into the best-effort catch and silently dropped
+          // the entry from the persistent index — guard, don't guess.
           const c = entry.data?.content;
-          budget.push(c);
+          if (typeof c === 'string' && c) budget.push(c);
         } catch {
           // partial-write tolerance
         }

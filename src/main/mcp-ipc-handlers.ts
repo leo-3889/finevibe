@@ -27,7 +27,10 @@ export function mcpUrlPolicy(url: string): { ok: boolean; needsConfirm: boolean;
     return { ok: false, needsConfirm: false, reason: `Unsupported MCP URL scheme "${parsed.protocol}" (http/https only)` };
   }
   const host = parsed.hostname;
-  if (host in LOCAL_HOSTS || /^127(\.\d{1,3}){3}$/.test(host)) {
+  // `host in LOCAL_HOSTS` would walk the prototype chain: `constructor`,
+  // `__proto__`, `toString` are inherited keys and would hit the exemption,
+  // bypassing the confirm dialog. The exact-host promise covers own keys only.
+  if (Object.hasOwn(LOCAL_HOSTS, host) || /^127(\.\d{1,3}){3}$/.test(host)) {
     return { ok: true, needsConfirm: false };
   }
   return { ok: true, needsConfirm: true };
@@ -38,7 +41,7 @@ async function confirmRemoteHost(host: string): Promise<boolean> {
     type: 'warning',
     title: 'Connect to MCP server?',
     message: `Connect to ${host}?`,
-    detail: 'Vibeyard will send requests to this host from the main process. Only continue for servers you trust.',
+    detail: 'FineVibe will send requests to this host from the main process. Only continue for servers you trust.',
     buttons: ['Cancel', 'Confirm'],
     defaultId: 0,
     cancelId: 0,
@@ -49,6 +52,13 @@ async function confirmRemoteHost(host: string): Promise<boolean> {
 }
 
 export function registerMcpHandlers(): void {
+  // CI-14: a slow connect (stdio server spawn, remote confirm dialog) can
+  // complete AFTER its pane was destroyed - destroyInspectorPane's
+  // mcp:disconnect then tears down a connection that does not exist yet and
+  // the late connect registers an orphaned transport (server process) keyed
+  // by the session id. mcp:disconnect marks the id while it runs; a connect
+  // that lands against a live tombstone closes what it just created.
+  const disconnecting = new Set<string>();
   // Errors go back as McpResult.error: the renderer's doConnect renders
   // result.error and a rejected invoke would leave the pane stuck on
   // "Connecting...", so the result channel is the surfacing mechanism here.
@@ -66,11 +76,22 @@ export function registerMcpHandlers(): void {
         return { success: false, error: `Connection to ${host} cancelled` };
       }
     }
-    return mcpClient.connect(id, url);
+    const result = await mcpClient.connect(id, url);
+    if (disconnecting.has(id)) {
+      await mcpClient.disconnect(id);
+      return { success: false, error: 'Connection closed: the pane was destroyed while connecting' };
+    }
+    return result;
   });
 
-  ipcMain.handle('mcp:disconnect', (_event, id: string) =>
-    mcpClient.disconnect(id));
+  ipcMain.handle('mcp:disconnect', async (_event, id: string) => {
+    disconnecting.add(id);
+    try {
+      return await mcpClient.disconnect(id);
+    } finally {
+      disconnecting.delete(id);
+    }
+  });
 
   ipcMain.handle('mcp:listTools', (_event, id: string) =>
     mcpClient.listTools(id));

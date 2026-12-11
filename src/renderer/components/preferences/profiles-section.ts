@@ -5,14 +5,21 @@ import { showModal, closeModal, setModalError, showConfirmDialog, type FieldDef 
 import { t } from '../../i18n.js';
 import { loadProviderAvailability, getAvailableProviderMetas, getCachedProviderMetas, getProviderDisplayName } from '../../provider-availability.js';
 import { profileCapableProfiles } from '../../profile-utils.js';
+import { resolveDefaultProfileId } from '../../../shared/profile-keys.js';
 import type { Profile, ProviderId } from '../../../shared/types.js';
 import type { PreferencesContext, SectionController } from './section.js';
 
+// Cached keychain-isolation status (macOS), fetched once per render and reused
+// by the Add Profile guard so it doesn't re-probe the keychain via IPC.
+// SR2-b sibling (C3RP-10): the modal's Enter keydown re-fires the confirm
+// handler even with the button disabled, so N re-triggers while the
+// keychain probe / addProfile await would spawn N provisions. The guard
+// arms synchronously at handler entry and disarms in the handler's finally.
+let provisioningProfile = false;
+
 export function createProfilesSection(ctx: PreferencesContext): SectionController {
   let profileDefaultSelects: CustomSelectInstance[] = [];
-  // Cached keychain-isolation status (macOS), fetched once per render and reused
-  // by the Add Profile guard so it doesn't re-probe the keychain via IPC.
-  let cachedKeychainStatus: Awaited<ReturnType<typeof window.vibeyard.profiles.keychainStatus>> | null = null;
+  let cachedKeychainStatus: Awaited<ReturnType<typeof window.finevibe.profiles.keychainStatus>> | null = null;
 
   function render(container: HTMLElement) {
     for (const s of profileDefaultSelects) s.destroy();
@@ -28,8 +35,8 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
     desc.textContent = t('profiles.description');
     container.appendChild(desc);
 
-    // Per-provider setup hints (today: Claude, Pi + OMP, the profile-capable CLIs).
-    for (const hintKey of ['profiles.descriptionClaude', 'profiles.descriptionPi', 'profiles.descriptionOmp']) {
+    // Per-provider setup hints (today: Claude, Pi, Pi-Bolt + OMP, the profile-capable CLIs).
+    for (const hintKey of ['profiles.descriptionClaude', 'profiles.descriptionPi', 'profiles.descriptionPiBolt', 'profiles.descriptionOmp']) {
       const hint = document.createElement('div');
       hint.className = 'preferences-section-desc';
       hint.textContent = t(hintKey);
@@ -42,7 +49,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
     if (isMac) {
       const warnSlot = document.createElement('div');
       container.appendChild(warnSlot);
-      void window.vibeyard.profiles.keychainStatus().then((res) => {
+      void window.finevibe.profiles.keychainStatus().then((res) => {
         cachedKeychainStatus = res;
         if (res.status === 'supported') return;
         const warn = document.createElement('div');
@@ -54,7 +61,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
       }).catch(() => { /* status check is best-effort */ });
     }
 
-    // All profile-capable providers (capabilities.profiles), not just Claude.
+    // All profile-capable providers (capabilities.profiles).
     const profiles = profileCapableProfiles();
 
     // Group profiles by provider. Groups are ordered by the provider
@@ -82,7 +89,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
       const select = createCustomSelect(
         `pref-default-profile-${providerId}`,
         [{ value: '', label: t('sidebar.defaultProfileOption') }, ...providerProfiles.map((p) => ({ value: p.id, label: p.name }))],
-        appState.preferences.defaultProfiles?.[providerId] ?? '',
+        resolveDefaultProfileId(appState.preferences, providerId) ?? '',
         (value) => appState.setProviderDefaultProfile(providerId, value || undefined),
       );
       profileDefaultSelects.push(select);
@@ -172,6 +179,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
     addRow.className = 'profiles-add-row';
     const addBtn = document.createElement('button');
     addBtn.className = 'btn-primary';
+    // pi-lens-ignore: xss-innerhtml, slop, no-inner-html — static SVG + i18n label, no user data
     addBtn.innerHTML =
       '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" ' +
       'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">' +
@@ -196,6 +204,9 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
       { label: t('profiles.addPathLabel'), id: 'profile-path', placeholder: t('profiles.addPathPlaceholder') },
     ];
     showModal(t('profiles.addModalTitle'), fields, async (values) => {
+      if (provisioningProfile) return;
+      provisioningProfile = true;
+      try {
       const name = values['profile-name']?.trim();
       if (!name) { setModalError('profile-name', t('profiles.nameRequired')); return; }
       const providerId = (values['profile-provider'] || 'claude') as ProviderId;
@@ -203,7 +214,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
       // macOS — otherwise the new profile would silently share the default
       // account's keychain login. Other providers have no keychain concern.
       if (isMac && providerId === 'claude') {
-        const { status, version } = cachedKeychainStatus ?? await window.vibeyard.profiles.keychainStatus();
+        const { status, version } = cachedKeychainStatus ?? await window.finevibe.profiles.keychainStatus();
         if (status === 'unsupported') {
           setModalError('profile-name', t('profiles.unsupportedMacError', { version: version ? ` ${version}` : '' }));
           return;
@@ -218,6 +229,9 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
       }
       closeModal();
       ctx.rerenderSection('profiles');
+      } finally {
+        provisioningProfile = false;
+      }
     });
   }
 

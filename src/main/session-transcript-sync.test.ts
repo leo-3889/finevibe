@@ -3,24 +3,51 @@ import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 const mockGetProvider = vi.hoisted(() => vi.fn());
 const mockWriteName = vi.hoisted(() => vi.fn());
 const mockWriteStatus = vi.hoisted(() => vi.fn());
-const mockExistsSync = vi.hoisted(() => vi.fn());
+const mockStatSync = vi.hoisted(() => vi.fn());
+// The 2s tick gates both content reads on the transcript's (mtime,size) tuple
+// (PA-02), so the mock file has one shared identity a test can move.
+const fileTuple = vi.hoisted(() => ({ mtimeMs: 1_000, size: 100 }));
+// A transcript the poller has resolved; `false` = the path is gone.
+const filePresent = vi.hoisted(() => ({ value: true }));
 // Captures each fs.watch registration so a test can fire the change callback.
 const watchRecs = vi.hoisted(() => [] as Array<{ fire: () => void; closed: boolean }>);
 
 vi.mock('./providers/registry', () => ({ getProvider: mockGetProvider }));
+const mockRequestLeadReview = vi.hoisted(() => vi.fn());
 vi.mock('./hook-status', () => ({
-  STATUS_DIR: '/tmp/vibeyard',
+  STATUS_DIR: '/tmp/finevibe',
   writeCliSessionName: mockWriteName,
   writeStatus: mockWriteStatus,
 }));
+// The on-complete lead review hook (team-lead-persona-plan I3): the lead module
+// spawns CLIs, so this suite drives it through a spy only.
+vi.mock('./lead-review', () => ({ requestLeadReview: mockRequestLeadReview }));
 vi.mock('fs', () => ({
-  existsSync: mockExistsSync,
+  statSync: mockStatSync,
   watch: (_p: string, cb: () => void) => {
     const rec = { fire: cb, closed: false };
     watchRecs.push(rec);
     return { on: () => {}, close: () => { rec.closed = true; } };
   },
 }));
+
+/** Simulate a write to the transcript: a real append moves (mtime,size). */
+function writeTranscript(): void {
+  fileTuple.mtimeMs += 1_000;
+  fileTuple.size += 64;
+}
+
+/** Remove the cached transcript (recreated/moved path → forces a re-resolve). */
+function removeTranscript(): void {
+  filePresent.value = false;
+}
+
+function statImpl(): (p: string) => { mtimeMs: number; size: number } {
+  return () => {
+    if (!filePresent.value) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    return fileTuple;
+  };
+}
 
 import {
   registerTranscriptSync,
@@ -59,7 +86,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   _resetTranscriptSyncForTesting();
   mockGetProvider.mockImplementation(() => provider);
-  mockExistsSync.mockReturnValue(true); // cached path exists by default
+  filePresent.value = true;
+  fileTuple.mtimeMs = 1_000;
+  fileTuple.size = 100;
+  mockStatSync.mockImplementation(statImpl()); // cached path exists, unchanged
   watchRecs.length = 0;
 });
 
@@ -89,6 +119,7 @@ describe('title mirroring', () => {
     provider = makeProvider({ selfTitles: true, title, path: '/t.jsonl' });
     registerTranscriptSync('ui-1', 'omp', 'cli-1', '/proj');
     vi.advanceTimersByTime(2000);
+    writeTranscript(); // the title change is a real transcript write (PA-02)
     title.value = 'Two';
     vi.advanceTimersByTime(2000);
     expect(mockWriteName).toHaveBeenLastCalledWith('ui-1', 'Two', 'cli-1');
@@ -205,17 +236,97 @@ describe('status mirroring', () => {
     provider = makeProvider({ polledStatus: true, status, path: '/t.jsonl' });
     registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
     vi.advanceTimersByTime(2000);
+    writeTranscript(); // a status change is a real transcript write (PA-02)
     status.value = 'completed';
     vi.advanceTimersByTime(2000);
     expect(mockWriteStatus).toHaveBeenLastCalledWith('ui-1', 'completed');
     expect(mockWriteStatus).toHaveBeenCalledTimes(2);
   });
 
-  it('writes nothing while the provider has no status yet', () => {
+  it('re-emits an unchanged status on a new append (post-interrupt refresh)', () => {
+    // After an Escape the renderer shows 'waiting' while the tail still reads
+    // 'working'. The user's new prompt appends a user entry — the tail value
+    // is unchanged, and a value-dedupe here would swallow the refresh, so
+    // every append must re-emit (the renderer dedupes identical statuses).
+    provider = makeProvider({ polledStatus: true, status: { value: 'working' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000); // initial mirror → write #1
+    writeTranscript(); // the new prompt appends; the status value stays 'working'
+    vi.advanceTimersByTime(2000);
+    expect(mockWriteStatus).toHaveBeenCalledTimes(2);
+    expect(mockWriteStatus).toHaveBeenLastCalledWith('ui-1', 'working');
+  });
+
+  it('emits waiting once while the provider has no status yet, then stays quiet', () => {
     provider = makeProvider({ polledStatus: true, status: { value: null }, path: '/t.jsonl' });
     registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
     vi.advanceTimersByTime(2000);
+    // A header-only transcript means "the CLI is up and has not written a turn
+    // yet": a fresh launch, and a /clear that re-adopted a new file. Emitting
+    // nothing there left the previous conversation's glyph painted. The entry's
+    // statusEmitted flag makes the reset fire once, so the quiet ticks after it
+    // write nothing.
+    expect(mockWriteStatus).toHaveBeenCalledWith('ui-1', 'waiting');
+    expect(mockWriteStatus).toHaveBeenCalledTimes(1);
+    // The quiet half of the name. One tick cannot show it: the latch only
+    // matters from tick 2 onward, so without these the test would still pass if
+    // `statusEmitted` were never set - which is exactly the regression 295941c1
+    // fixed (re-emitting 'waiting' on every quiet tick).
+    vi.advanceTimersByTime(6000);
+    expect(mockWriteStatus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('on-complete lead review hook (I3)', () => {
+  it('requests a review when a LOCAL completion is mirrored, with the entry tuple', () => {
+    provider = makeProvider({ polledStatus: true, status: { value: 'completed' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', '/cfg', { sessionDir: '/launch/ui-1' });
+    vi.advanceTimersByTime(2000);
+    expect(mockWriteStatus).toHaveBeenCalledWith('ui-1', 'completed');
+    expect(mockRequestLeadReview).toHaveBeenCalledWith('ui-1', {
+      providerId: 'pi',
+      cliSessionId: 'cli-1',
+      cwd: '/proj',
+      configDir: '/cfg',
+      sessionDir: '/launch/ui-1',
+    });
+  });
+
+  it('requests nothing for a non-completed status', () => {
+    provider = makeProvider({ polledStatus: true, status: { value: 'working' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000);
+    expect(mockRequestLeadReview).not.toHaveBeenCalled();
+  });
+
+  it('requests on the TRANSITION only — repeated completed polls do not re-request (review 7c3238b9-2)', () => {
+    provider = makeProvider({ polledStatus: true, status: { value: 'completed' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000);
+    expect(mockRequestLeadReview).toHaveBeenCalledTimes(1);
+    // A size/mtime append keeps the tail reading `completed`: level, not edge
+    // — the trigger must stay silent (the durable record claim is lock two).
+    writeTranscript();
+    vi.advanceTimersByTime(2000);
+    expect(mockRequestLeadReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('requests nothing when the .status write failed (no completion surfaced)', () => {
+    provider = makeProvider({ polledStatus: true, status: { value: 'completed' }, path: '/t.jsonl' });
+    mockWriteStatus.mockImplementationOnce(() => {
+      throw new Error('STATUS_DIR unwritable');
+    });
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000);
+    expect(mockRequestLeadReview).not.toHaveBeenCalled();
+  });
+
+  it('requests nothing for a title-only (restored, dead-tab) entry', () => {
+    provider = makeProvider({ polledStatus: true, status: { value: 'completed' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, { titleOnly: true });
+    vi.advanceTimersByTime(2000);
     expect(mockWriteStatus).not.toHaveBeenCalled();
+    expect(mockRequestLeadReview).not.toHaveBeenCalled();
   });
 });
 
@@ -226,17 +337,17 @@ describe('transcript path caching', () => {
     vi.advanceTimersByTime(2000);
     vi.advanceTimersByTime(2000);
     vi.advanceTimersByTime(2000);
-    // Resolved on the first tick only; later ticks hit the cache (existsSync true).
+    // Resolved on the first tick only; later ticks hit the cache (stat ok).
     expect(provider.getTranscriptPath).toHaveBeenCalledTimes(1);
   });
 
   it('re-resolves when the cached transcript path disappears', () => {
     provider = makeProvider({ polledStatus: true, status: { value: 'working' }, path: '/t.jsonl' });
-    mockExistsSync.mockReturnValue(true);
+    filePresent.value = true;
     registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
     vi.advanceTimersByTime(2000); // resolve
     expect(provider.getTranscriptPath).toHaveBeenCalledTimes(1);
-    mockExistsSync.mockReturnValue(false); // transcript recreated / moved
+    removeTranscript(); // transcript recreated / moved
     vi.advanceTimersByTime(2000); // cache miss → re-resolve
     expect(provider.getTranscriptPath).toHaveBeenCalledTimes(2);
   });
@@ -323,6 +434,7 @@ describe('fs.watch fast path', () => {
 
     // Transcript changes; the watch fires. The debounce re-syncs well before
     // the next poll tick (t=4000), proving the watch drives low latency.
+    writeTranscript(); // the watch event follows a real write (PA-02 gate)
     status.value = 'completed';
     watchRecs[0].fire();
     vi.advanceTimersByTime(150); // DEBOUNCE_MS
@@ -337,6 +449,7 @@ describe('fs.watch fast path', () => {
     vi.advanceTimersByTime(2000);
     expect(mockWriteStatus).toHaveBeenCalledTimes(1);
 
+    writeTranscript();
     status.value = 'completed';
     watchRecs[0].fire();
     watchRecs[0].fire();
@@ -352,6 +465,36 @@ describe('fs.watch fast path', () => {
     expect(watchRecs.length).toBe(1);
     unregisterTranscriptSync('ui-1');
     expect(watchRecs[0].closed).toBe(true);
+  });
+
+  // C3R-03: a watch event is positive liveness evidence — the file exists
+  // and is being written. It must lift the C2M-05 read-backoff window, which
+  // exists only to pace pure-tick retries.
+  it('a watch event lifts the read-backoff window', () => {
+    const status = { value: 'working' as CliSessionStatus | 'idle' };
+    provider = {
+      meta: { capabilities: { selfTitles: true, polledStatus: true } },
+      getTranscriptPath: vi.fn(() => '/t.jsonl'),
+      // Every title read throws: each clean tick arms/extends the backoff.
+      readSessionTitle: vi.fn(() => {
+        throw new Error('transcript mid-write');
+      }),
+      readSessionStatus: vi.fn(() => status.value),
+    } as unknown as CliProvider;
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000); // t=2000: read fails → readFailures 1, gate 4000
+    status.value = 'completed';
+    vi.advanceTimersByTime(2000); // t=4000: gate open → status read, read fails → gate 8000
+    expect(mockWriteStatus).toHaveBeenCalledTimes(2);
+    status.value = 'idle';
+    vi.advanceTimersByTime(2000); // t=6000: inside the window — tick is gated
+    expect(mockWriteStatus).toHaveBeenCalledTimes(2); // no third read
+
+    writeTranscript();
+    watchRecs[0].fire();
+    vi.advanceTimersByTime(150); // DEBOUNCE_MS
+    expect(mockWriteStatus).toHaveBeenCalledTimes(3); // watch event read through
+    expect(mockWriteStatus).toHaveBeenLastCalledWith('ui-1', 'idle');
   });
 });
 
@@ -463,5 +606,137 @@ describe('unresolvable transcript backoff', () => {
     vi.advanceTimersByTime(8000);
     expect(provider.getTranscriptPath).toHaveBeenCalledTimes(3);
     expect(mockWriteStatus).not.toHaveBeenCalled();
+  });
+});
+
+describe('per-tick read gating (PA-02)', () => {
+  it('reads neither head nor tail while (mtime,size) is unchanged', () => {
+    provider = makeProvider({
+      selfTitles: true,
+      polledStatus: true,
+      title: { value: 'T' },
+      status: { value: 'working' },
+      path: '/t.jsonl',
+    });
+    registerTranscriptSync('ui-1', 'omp', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000); // resolve + the one read pair
+    expect(provider.readSessionTitle).toHaveBeenCalledTimes(1);
+    expect(provider.readSessionStatus).toHaveBeenCalledTimes(1);
+
+    // Two idle ticks: one statSync each, zero open+read+close triples. This is
+    // the 200-tab case — the old poll re-read the head and the tail every 2s.
+    vi.advanceTimersByTime(2000);
+    vi.advanceTimersByTime(2000);
+    expect(provider.readSessionTitle).toHaveBeenCalledTimes(1);
+    expect(provider.readSessionStatus).toHaveBeenCalledTimes(1);
+    expect(mockStatSync).toHaveBeenCalledTimes(3);
+
+    // A write moves the tuple, so the very next tick reads again.
+    writeTranscript();
+    vi.advanceTimersByTime(2000);
+    expect(provider.readSessionTitle).toHaveBeenCalledTimes(2);
+    expect(provider.readSessionStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-reads on a size change with an unchanged mtime (tuple, not mtime alone)', () => {
+    provider = makeProvider({ polledStatus: true, status: { value: 'working' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000);
+    expect(provider.readSessionStatus).toHaveBeenCalledTimes(1);
+
+    fileTuple.size += 1; // a coarse-mtime filesystem can report the same mtime
+    vi.advanceTimersByTime(2000);
+    expect(provider.readSessionStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves the entry due when a read throws (transcript mid-write)', () => {
+    provider = makeProvider({ selfTitles: true, title: { value: 'T' }, path: '/t.jsonl' });
+    const reader = vi.fn()
+      .mockImplementationOnce(() => { throw new Error('EAGAIN'); })
+      .mockImplementation(() => 'T');
+    provider.readSessionTitle = reader as unknown as CliProvider['readSessionTitle'];
+    registerTranscriptSync('ui-1', 'omp', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000); // read throws → the tuple must NOT be recorded
+    expect(reader).toHaveBeenCalledTimes(1);
+    expect(mockWriteName).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(2000); // retried on the same (mtime,size)
+    expect(reader).toHaveBeenCalledTimes(2);
+    expect(mockWriteName).toHaveBeenCalledWith('ui-1', 'T', 'cli-1');
+  });
+
+  it('re-reads from scratch after a /clear re-adoption moves the file', () => {
+    provider = makeProvider({ selfTitles: true, title: { value: 'Old' }, path: '/old.jsonl' });
+    registerTranscriptSync('ui-1', 'omp', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000);
+    vi.advanceTimersByTime(2000);
+    expect(provider.readSessionTitle).toHaveBeenCalledTimes(1); // gated idle tick
+
+    provider = makeProvider({ selfTitles: true, title: { value: 'New' }, path: '/new.jsonl' });
+    registerTranscriptSync('ui-1', 'omp', 'cli-2', '/proj');
+    vi.advanceTimersByTime(2000);
+    expect(provider.readSessionTitle).toHaveBeenCalledTimes(1);
+    expect(mockWriteName).toHaveBeenLastCalledWith('ui-1', 'New', 'cli-2');
+  });
+});
+
+describe('source launch dir (resume of a FineVibe-launched Pi session)', () => {
+  /**
+   * A FineVibe launch writes its transcript ONLY into its own launch dir, so a
+   * resumed tab's conversation lives in the SOURCE launch's dir while the sync
+   * entry carries the NEW launch's (empty) one. Resolving only the new dir
+   * finds nothing and the tab mirrors no title/status at all.
+   */
+  it('resolves the source dir transcript before the new launch dir', () => {
+    const getTranscriptPath = vi.fn((...args: [string, string, string | undefined, string | undefined]) =>
+      args[3] === '/launch/ui-old' ? '/t-source.jsonl' : null);
+    provider = { ...makeProvider({ selfTitles: true, title: { value: 'Source conversation' } }) };
+    provider.getTranscriptPath = getTranscriptPath as unknown as CliProvider['getTranscriptPath'];
+
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, {
+      sessionDir: '/launch/ui-new',
+      sourceSessionDir: '/launch/ui-old',
+    });
+    vi.advanceTimersByTime(2000);
+
+    expect(getTranscriptPath).toHaveBeenNthCalledWith(1, 'cli-1', '/proj', undefined, '/launch/ui-old');
+    expect(mockWriteName).toHaveBeenCalledWith('ui-1', 'Source conversation', 'cli-1');
+  });
+
+  it('falls back to the new launch dir when the source dir has no transcript', () => {
+    const getTranscriptPath = vi.fn((...args: [string, string, string | undefined, string | undefined]) =>
+      args[3] === '/launch/ui-new' ? '/t-new.jsonl' : null);
+    provider = { ...makeProvider({ selfTitles: true, title: { value: 'New conversation' } }) };
+    provider.getTranscriptPath = getTranscriptPath as unknown as CliProvider['getTranscriptPath'];
+
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, {
+      sessionDir: '/launch/ui-new',
+      sourceSessionDir: '/launch/ui-old',
+    });
+    vi.advanceTimersByTime(2000);
+
+    expect(getTranscriptPath).toHaveBeenNthCalledWith(2, 'cli-1', '/proj', undefined, '/launch/ui-new');
+    expect(mockWriteName).toHaveBeenCalledWith('ui-1', 'New conversation', 'cli-1');
+  });
+
+  it('drops the source dir when a re-registration no longer names one', () => {
+    const getTranscriptPath = vi.fn((...args: [string, string, string | undefined, string | undefined]) =>
+      args[3] === '/launch/ui-old' ? '/t-source.jsonl' : args[3] === '/launch/ui-new' ? '/t-new.jsonl' : null);
+    provider = { ...makeProvider({ selfTitles: true, title: { value: 'Source conversation' } }) };
+    provider.getTranscriptPath = getTranscriptPath as unknown as CliProvider['getTranscriptPath'];
+
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, {
+      sessionDir: '/launch/ui-new',
+      sourceSessionDir: '/launch/ui-old',
+    });
+    vi.advanceTimersByTime(2000);
+    expect(mockWriteName).toHaveBeenCalledWith('ui-1', 'Source conversation', 'cli-1');
+
+    // A /clear adoption re-registers with the launch dir and no source dir.
+    // Every other coordinate is identical, so unless the source dir is part of
+    // the entry identity the incumbent (and its cached source path) survives.
+    registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj', undefined, { sessionDir: '/launch/ui-new' });
+    vi.advanceTimersByTime(2000);
+    expect(getTranscriptPath).toHaveBeenLastCalledWith('cli-1', '/proj', undefined, '/launch/ui-new');
   });
 });

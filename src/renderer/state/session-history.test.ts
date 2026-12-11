@@ -3,12 +3,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mockLoad = vi.fn();
 const mockSave = vi.fn();
 const mockTranscriptExists = vi.fn();
-const mockTranscriptExistsSync = vi.fn();
 
 vi.stubGlobal('window', {
-  vibeyard: {
+  finevibe: {
     store: { load: mockLoad, save: mockSave },
-    session: { transcriptExists: mockTranscriptExists, transcriptExistsSync: mockTranscriptExistsSync },
+    session: { transcriptExists: mockTranscriptExists },
   },
 });
 
@@ -41,7 +40,7 @@ beforeEach(() => {
   uuidCounter = 0;
   mockGetCost.mockReturnValue(null);
   mockTranscriptExists.mockResolvedValue(true);
-  mockTranscriptExistsSync.mockReturnValue(true);
+
   _resetForTesting();
 });
 
@@ -139,13 +138,16 @@ describe('archiveSession via removeSession()', () => {
     expect(row.closedAt).toBeDefined();
   });
 
-  it('closes the row with transcriptAvailable=false when no transcript exists on disk', () => {
+  it('closes the row with transcriptAvailable=false when no transcript exists on disk', async () => {
     // cliSessionId is assigned at spawn (SessionStart hook) before any prompt; the row
     // still exists (created at spawn) but is not resumable — transcript gates resume, not presence.
-    mockTranscriptExistsSync.mockReturnValue(false);
+    mockTranscriptExists.mockResolvedValue(false);
     const project = addProject();
     const session = appState.addSession(project.id, 'Spawned')!;
     appState.updateSessionCliId(project.id, session.id, 'cli-spawn-only');
+    // Let the async availability probe settle so its transcript-gone answer
+    // is cached before the close path reads the flag.
+    await mockTranscriptExists.mock.results[0]!.value;
     appState.removeSession(project.id, session.id);
     const history = appState.getSessionHistory(project.id);
     expect(history).toHaveLength(1);
@@ -158,11 +160,11 @@ describe('archiveSession via removeSession()', () => {
     const session = appState.addSession(project.id, 'NoId')!;
     appState.removeSession(project.id, session.id);
     expect(appState.getSessionHistory(project.id)).toHaveLength(1);
-    expect(mockTranscriptExistsSync).not.toHaveBeenCalled();
+    expect(mockTranscriptExists).not.toHaveBeenCalled();
   });
 
   it('archives once a transcript exists on disk', () => {
-    mockTranscriptExistsSync.mockReturnValue(true);
+    mockTranscriptExists.mockResolvedValue(true);
     const project = addProject();
     const session = appState.addSession(project.id, 'Used')!;
     appState.updateSessionCliId(project.id, session.id, 'cli-used');
@@ -170,11 +172,11 @@ describe('archiveSession via removeSession()', () => {
     expect(appState.getSessionHistory(project.id)).toHaveLength(1);
   });
 
-  it('archives the cleared incarnation and keeps the tab row live', () => {
+  it('archives the cleared incarnation and keeps the tab row live', async () => {
     const project = addProject();
     const session = appState.addSession(project.id, 'S1')!;
     // Only the first incarnation has a transcript on disk.
-    mockTranscriptExistsSync.mockImplementation((_p: string, cliId: string) => cliId === 'cli-first');
+    mockTranscriptExists.mockImplementation(async (_p: string, cliId: string) => cliId === 'cli-first');
     appState.updateSessionCliId(project.id, session.id, 'cli-first');
     // /clear: a new cliSessionId arrives — the first (real) incarnation is archived closed.
     appState.updateSessionCliId(project.id, session.id, 'cli-second');
@@ -183,6 +185,9 @@ describe('archiveSession via removeSession()', () => {
     expect(cleared.find((a) => a.cliSessionId === 'cli-first')!.state).toBe('closed');
     const live = cleared.find((a) => a.cliSessionId === 'cli-second')!;
     expect(live.state).toBe('active');
+    // Let the probe for the cleared cli id settle: its transcript never
+    // materializes, so the close below must record flag=false.
+    await mockTranscriptExists.mock.results[1]!.value;
     // Close the cleared session whose transcript never materialized: its row closes, not archived away.
     appState.removeSession(project.id, session.id);
     const history = appState.getSessionHistory(project.id);
@@ -191,13 +196,15 @@ describe('archiveSession via removeSession()', () => {
     expect(history.find((a) => a.cliSessionId === 'cli-second')!.transcriptAvailable).toBe(false);
   });
 
-  it('keeps the row (with cost) when only cost data exists and no transcript on disk', () => {
+  it('keeps the row (with cost) when only cost data exists and no transcript on disk', async () => {
     // Cost no longer gates archiving (rows exist from creation); it decorates the closed row.
     mockCostData();
-    mockTranscriptExistsSync.mockReturnValue(false);
+    mockTranscriptExists.mockResolvedValue(false);
     const project = addProject();
     const session = appState.addSession(project.id, 'CostOnly')!;
     appState.updateSessionCliId(project.id, session.id, 'cli-cost-no-transcript');
+    // Probe settles to false: cost decorates the closed row, no resume.
+    await mockTranscriptExists.mock.results[0]!.value;
     appState.removeSession(project.id, session.id);
     const history = appState.getSessionHistory(project.id);
     expect(history).toHaveLength(1);
@@ -226,40 +233,44 @@ describe('archiveSession via removeSession()', () => {
     expect(appState.getSessionHistory(project.id)).toHaveLength(0);
   });
 
-  it('keeps one row per session lifecycle sharing a cliSessionId', () => {
+  it('keeps ONE row per conversation across resume -> close -> resume -> close (OPEN-37)', () => {
     const project = addProject();
     const session = appState.addSession(project.id, 'S1')!;
     activateSession(project.id, session.id, 'cli-abc');
     appState.removeSession(project.id, session.id);
     expect(appState.getSessionHistory(project.id)).toHaveLength(1);
+    const rowId = appState.getSessionHistory(project.id)[0].id;
 
-    // Resume and close again: the resumed tab is its own lifecycle with its own row.
-    const resumed = appState.resumeFromHistory(project.id, appState.getSessionHistory(project.id)[0].id)!;
-    appState.removeSession(project.id, resumed.id);
+    // Resuming re-opens the conversation's row; closing finalizes that same row.
+    for (let i = 0; i < 2; i++) {
+      const resumed = appState.resumeFromHistory(project.id, rowId)!;
+      expect(appState.getSessionHistory(project.id)).toHaveLength(1);
+      expect(appState.getSessionHistory(project.id)[0].state).toBe('active');
+      appState.removeSession(project.id, resumed.id);
+    }
     const history = appState.getSessionHistory(project.id);
-    expect(history).toHaveLength(2);
-    expect(history.every((a) => a.cliSessionId === 'cli-abc' && a.state === 'closed')).toBe(true);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ id: rowId, cliSessionId: 'cli-abc', state: 'closed' });
   });
 
-  it('records cost on the resumed lifecycle row', () => {
+  it('records cost on the resumed conversation row', () => {
     const project = addProject();
     const session = appState.addSession(project.id, 'S1')!;
     activateSession(project.id, session.id, 'cli-abc');
     appState.removeSession(project.id, session.id);
     expect(appState.getSessionHistory(project.id)[0].cost).toBeNull();
 
-    // Resume with cost data — the cost lands on the resumed row, not the original.
+    // Resume with cost data — the cost lands on the conversation's one row.
     const resumed = appState.resumeFromHistory(project.id, appState.getSessionHistory(project.id)[0].id)!;
     mockCostData();
     appState.removeSession(project.id, resumed.id);
     const history = appState.getSessionHistory(project.id);
-    expect(history).toHaveLength(2);
-    expect(history[0].cost).toBeNull();
-    expect(history[1].cost).not.toBeNull();
-    expect(history[1].cost!.totalCostUsd).toBe(0.42);
+    expect(history).toHaveLength(1);
+    expect(history[0].cost).not.toBeNull();
+    expect(history[0].cost!.totalCostUsd).toBe(0.42);
   });
 
-  it('records the renamed name on the resumed lifecycle row', () => {
+  it('records the renamed name on the resumed conversation row', () => {
     const project = addProject();
     const session = appState.addSession(project.id, 'Original')!;
     activateSession(project.id, session.id, 'cli-abc');
@@ -269,9 +280,8 @@ describe('archiveSession via removeSession()', () => {
     appState.renameSession(project.id, resumed.id, 'Renamed');
     appState.removeSession(project.id, resumed.id);
     const history = appState.getSessionHistory(project.id);
-    expect(history).toHaveLength(2);
-    expect(history[0].name).toBe('Original');
-    expect(history[1].name).toBe('Renamed');
+    expect(history).toHaveLength(1);
+    expect(history[0].name).toBe('Renamed');
   });
 
   it('caps history at 500 entries', () => {
@@ -313,7 +323,7 @@ describe('archiveSession via removeSession()', () => {
 
   it('bulk removeAllSessions archives each', () => {
     const { project, sessions } = addProjectWithSessions(3);
-    sessions.forEach((s, i) => activateSession(project.id, s.id, `cli-bulk-${i}`));
+    sessions.forEach((s, i) => { activateSession(project.id, s.id, `cli-bulk-${i}`); });
     appState.removeAllSessions(project.id);
     expect(appState.getSessionHistory(project.id)).toHaveLength(3);
   });
@@ -459,7 +469,7 @@ describe('removeHistoryEntry()', () => {
 describe('clearSessionHistory()', () => {
   it('clears all history for a project', () => {
     const { project, sessions } = addProjectWithSessions(3);
-    sessions.forEach((s, i) => activateSession(project.id, s.id, `cli-clear-${i}`));
+    sessions.forEach((s, i) => { activateSession(project.id, s.id, `cli-clear-${i}`); });
     appState.removeAllSessions(project.id);
     expect(appState.getSessionHistory(project.id)).toHaveLength(3);
     appState.clearSessionHistory(project.id);
@@ -518,7 +528,7 @@ describe('clearSessionHistory()', () => {
 
   it('preserves bookmarked sessions when clearing', () => {
     const { project, sessions } = addProjectWithSessions(3);
-    sessions.forEach((s, i) => activateSession(project.id, s.id, `cli-bm-clear-${i}`));
+    sessions.forEach((s, i) => { activateSession(project.id, s.id, `cli-bm-clear-${i}`); });
     appState.removeAllSessions(project.id);
     const historyBefore = appState.getSessionHistory(project.id);
     expect(historyBefore).toHaveLength(3);
@@ -798,16 +808,52 @@ describe('resumeFromHistorySafe()', () => {
     const resumed = await appState.resumeFromHistorySafe(project.id, archived.id);
     expect(resumed).toBeDefined();
     expect(resumed!.cliSessionId).toBe('cli-exists');
-    // The resumed tab owns a new active row alongside the closed original.
-    expect(appState.getSessionHistory(project.id)).toHaveLength(2);
+    // The resumed tab re-opens the conversation's row (OPEN-37).
+    expect(appState.getSessionHistory(project.id)).toHaveLength(1);
+    expect(appState.getSessionHistory(project.id)[0]).toMatchObject({ id: archived.id, state: 'active', liveSessionId: resumed!.id });
   });
 
-  it('drops the stale entry and returns undefined when the transcript is missing', async () => {
-    mockTranscriptExists.mockResolvedValue(false);
+  it('marks the stale row transcriptAvailable=false, persists and emits transcript-missing instead of deleting', async () => {
+    // Archive while the probe still says "exists" so the row is NOT pre-marked
+    // (a pre-marked row short-circuits before the probe); flip it for resume.
     const { project, archived } = archiveOne('cli-gone');
+    mockTranscriptExists.mockResolvedValue(false);
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+    mockSave.mockClear();
+
     const resumed = await appState.resumeFromHistorySafe(project.id, archived.id);
+
+    // Assert the observable contract, not the mock echo: the row SURVIVES the
+    // failed probe, marked; the save and the event are what the history panel
+    // consumes to drop Resume and explain why.
     expect(resumed).toBeUndefined();
-    expect(appState.getSessionHistory(project.id)).toHaveLength(0);
+    const history = appState.getSessionHistory(project.id);
+    expect(history).toHaveLength(1);
+    expect(history[0].transcriptAvailable).toBe(false);
+    appState.flushPersist();
+    expect(mockSave).toHaveBeenCalled();
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: archived.id });
+  });
+
+  it('leaves a crash row untouched when the transcript is missing (no mark, no event, no delete)', async () => {
+    const project = addProject();
+    const session = appState.addSession(project.id, 'S1')!;
+    activateSession(project.id, session.id, 'cli-crash');
+    appState.removeSession(project.id, session.id, { exitReason: 'unhandled_rejection', exitCode: 1 });
+    const archived = appState.getSessionHistory(project.id)[0];
+    mockTranscriptExists.mockResolvedValue(false);
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const resumed = await appState.resumeFromHistorySafe(project.id, archived.id);
+
+    expect(resumed).toBeUndefined();
+    const history = appState.getSessionHistory(project.id);
+    expect(history).toHaveLength(1);
+    expect(history[0].exitReason).toBe('unhandled_rejection');
+    expect(history[0].transcriptAvailable).not.toBe(false);
+    expect(cb).not.toHaveBeenCalled();
   });
 
   it('returns undefined without checking the transcript when there is no cliSessionId', async () => {
@@ -845,10 +891,10 @@ describe('renameSession() history sync', () => {
 
     const resumed = appState.resumeFromHistory(project.id, appState.getSessionHistory(project.id)[0].id)!;
     appState.renameSession(project.id, resumed.id, 'Updated');
-    // A live tab renames its own (active) row; closed rows are immutable history.
+    // A live tab renames its own (active) row: the conversation's one row.
     const history = appState.getSessionHistory(project.id);
-    expect(history.find((a) => a.state === 'active')!.name).toBe('Updated');
-    expect(history[0].name).toBe('Original');
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ state: 'active', name: 'Updated' });
   });
 
   it('emits history-changed on rename', () => {

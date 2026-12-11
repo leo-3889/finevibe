@@ -3,15 +3,16 @@ import * as path from 'path';
 import { STATUS_DIR, SCRIPT_DIR } from './hook-status';
 import { installEventScript, installHookScripts } from './hook-commands';
 import { readFileSafe, readJsonSafe } from './fs-utils';
-import { pythonBin } from './platform';
+import { isWin, pythonBin } from './platform';
+import { STDIN_UTF8_GUARD } from '../shared/python';
 import type { SettingsValidationResult, InspectorEventType } from '../shared/types';
 
 type HookStatus = 'waiting' | 'working' | 'completed';
 
-export const COPILOT_HOOK_MARKER = '# vibeyard-hook';
-export const SESSION_ID_VAR = 'VIBEYARD_SESSION_ID';
+export const COPILOT_HOOK_MARKER = '# finevibe-hook';
+export const SESSION_ID_VAR = 'FINEVIBE_SESSION_ID';
 
-const HOOK_FILENAME = 'vibeyard-copilot-hooks.json';
+const HOOK_FILENAME = 'finevibe-copilot-hooks.json';
 const EVENT_CAPTURE_SCRIPT = 'copilot_event_capture.py';
 
 // Per https://docs.github.com/en/copilot/concepts/agents/cloud-agent/about-hooks
@@ -38,10 +39,16 @@ interface HookEntry {
 
 type HooksConfig = Record<string, HookEntry[]>;
 
-// The last project path we installed hooks for. reinstallSettings() and
-// validateSettings() are called without a projectPath from the IPC layer,
-// so we remember the last one here.
+// The last project path we installed hooks for. validateSettings() is still
+// called without a projectPath from some IPC paths, so we remember the last
+// one here for the read fallback. For quit cleanup, `installedHookFiles` is
+// the source of truth: hooks are installed per project, so a single "last"
+// path would strand every earlier project's hook file (P2-98).
 let lastProjectPath: string | null = null;
+
+// Every project-scope hook file we wrote this session. Quit cleanup unlinks
+// all of them, not just the most recent project.
+const installedHookFiles = new Set<string>();
 
 function hookFilePath(projectPath: string): string {
   return path.join(projectPath, '.github', 'hooks', HOOK_FILENAME);
@@ -53,7 +60,7 @@ function isIdeHook(h: HookEntry): boolean {
 
 // The Python dispatcher script handles all six events. Dispatched by argv[1].
 // Reads stdin JSON (Copilot hook payload), writes .status + .events keyed off
-// $VIBEYARD_SESSION_ID, opportunistically captures the Copilot session ID into
+// $FINEVIBE_SESSION_ID, opportunistically captures the Copilot session ID into
 // .sessionid, and for postToolUse failures / errorOccurred also writes a
 // .toolfailure record.
 //
@@ -67,11 +74,11 @@ function isIdeHook(h: HookEntry): boolean {
 // Some Copilot builds nest the payload under `input` / `data`, so the script
 // checks all three shapes before deciding whether it can emit .sessionid.
 //
-// The hook subprocess still keys its sidecar files off the Vibeyard session ID
+// The hook subprocess still keys its sidecar files off the FineVibe session ID
 // from CopilotProvider.buildEnv(), but when Copilot also includes its own
 // session ID we persist that separately for resume/history support.
 const EVENT_CAPTURE_SCRIPT_BODY = `import sys,json,os,time,random,string
-try:
+${STDIN_UTF8_GUARD}try:
     d=json.load(sys.stdin)
 except:
     d={}
@@ -148,11 +155,18 @@ function buildHookEntry(event: string): HookEntry {
   const { status, type } = COPILOT_EVENTS[event];
   const script = path.join(SCRIPT_DIR, EVENT_CAPTURE_SCRIPT).replace(/\\/g, '/');
   const statusDir = STATUS_DIR.replace(/\\/g, '/');
-  // Hook subprocesses spawned by Copilot CLI inherit VIBEYARD_SESSION_ID from
+  // Hook subprocesses spawned by Copilot CLI inherit FINEVIBE_SESSION_ID from
   // the PTY env. The Python script reads argv[4] as the env var *name*.
   const argv = `"${event}" "${type}" "${status}" "${SESSION_ID_VAR}" "${statusDir}"`;
-  const bash = `${pythonBin} "${script}" ${argv} ${COPILOT_HOOK_MARKER}`;
-  const powershell = `python "${script}" ${argv} ${COPILOT_HOOK_MARKER}`;
+  // UTF-8 mode on Windows: Python <3.15 decodes stdin with the ANSI code
+  // page, and a non-ASCII payload kills this script (see STDIN_UTF8_GUARD,
+  // which the body carries for the POSIX side).
+  const py = isWin ? `${pythonBin} -X utf8` : pythonBin;
+  const bash = `${py} "${script}" ${argv} ${COPILOT_HOOK_MARKER}`;
+  // P2-23: PowerShell reads the same live `pythonBin` binding as bash — a
+  // literal `python` here dies silently on installs where the interpreter
+  // was re-pointed (py -3 launcher on Windows, probed candidate on POSIX).
+  const powershell = `${py} "${script}" ${argv} ${COPILOT_HOOK_MARKER}`;
   return { type: 'command', bash, powershell };
 }
 
@@ -189,6 +203,9 @@ export function installCopilotHooks(projectPath?: string): void {
   if (readFileSafe(filePath) !== serialized) {
     fs.writeFileSync(filePath, serialized);
   }
+  // Tracked for quit cleanup even when the write was skipped: the identical
+  // on-disk content IS the payload we would have written, so it is managed.
+  installedHookFiles.add(filePath);
 }
 
 // ---------------------------------------------------------------------------
@@ -202,7 +219,7 @@ export function validateCopilotHooks(projectPath?: string): SettingsValidationRe
   );
 
   if (!target) {
-    return { statusLine: 'vibeyard', hooks: 'missing', hookDetails };
+    return { statusLine: 'finevibe', hooks: 'missing', hookDetails };
   }
 
   const raw = readJsonSafe(hookFilePath(target));
@@ -219,24 +236,40 @@ export function validateCopilotHooks(projectPath?: string): SettingsValidationRe
   if (found === EXPECTED_HOOK_EVENTS.length) status = 'complete';
   else if (found > 0) status = 'partial';
 
-  return { statusLine: 'vibeyard', hooks: status, hookDetails };
+  return { statusLine: 'finevibe', hooks: status, hookDetails };
 }
 
 // ---------------------------------------------------------------------------
 // Cleanup
 // ---------------------------------------------------------------------------
 
+function isManagedHookFile(filePath: string): boolean {
+  const raw = readJsonSafe(filePath);
+  const hooks = (raw?.hooks ?? {}) as HooksConfig;
+  // Same marker test the validation path uses: a file at our path whose
+  // content was replaced with a user's own hooks is theirs, not ours to
+  // unlink.
+  return Object.values(hooks).some((entries) => entries?.some(isIdeHook) ?? false);
+}
+
 export function cleanupCopilotHooks(projectPath?: string): void {
-  const target = projectPath ?? lastProjectPath;
-  if (!target) return;
-  try {
-    fs.unlinkSync(hookFilePath(target));
-  } catch {
-    // already gone
+  // P2-98: quit cleanup (no argument) unlinks EVERY project file written
+  // this session — hooks are installed per project, so cleaning only the
+  // most recent path strands the file in every other repo.
+  const targets = projectPath ? [hookFilePath(projectPath)] : [...installedHookFiles];
+  for (const filePath of targets) {
+    installedHookFiles.delete(filePath);
+    if (!isManagedHookFile(filePath)) continue;
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // already gone
+    }
   }
 }
 
 /** @internal Test-only: reset module state */
 export function _resetForTesting(): void {
   lastProjectPath = null;
+  installedHookFiles.clear();
 }

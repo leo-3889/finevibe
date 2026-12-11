@@ -9,6 +9,8 @@ export interface FieldDef {
   defaultValue?: string;
   rows?: number;
   maxLength?: number;
+  /** Masked `text` field (type=password, autofill off, never prefilled). */
+  secret?: boolean;
   options?: { value: string; label: string; disabled?: boolean }[];
   buttonLabel?: string;
   onButtonClick?: (input: HTMLInputElement) => void;
@@ -24,6 +26,12 @@ const titleEl = document.getElementById('modal-title')!;
 const bodyEl = document.getElementById('modal-body')!;
 const btnCancel = document.getElementById('modal-cancel')!;
 const btnConfirm = document.getElementById('modal-confirm')!;
+
+// Element that held focus when the current modal opened. closeModal() hands
+// focus back to it (standard dialog pattern) so dialogs opened from a live
+// input — e.g. the Ask AI composer's "Send to custom session" — never strand
+// keyboard focus on `body` after Cancel/Create.
+let opener: HTMLElement | null = null;
 
 /** Register a teardown callback for resources injected into the open modal
  *  (e.g. a custom-select created outside the standard FieldDef flow). Runs
@@ -51,7 +59,16 @@ export function setModalError(fieldId: string, message: string): void {
 
 export function closeModal(): void {
   overlay.classList.add('hidden');
+  const restore = opener;
+  opener = null;
   cleanup();
+  // Only a still-connected, non-body opener is restored; the rAF keeps the
+  // focus() running after the `hidden` class flip. Restoring here (the one
+  // close funnel) rather than in cleanup() avoids stealing focus when a
+  // freshly opened dialog tears down its predecessor's handlers.
+  if (restore && restore !== document.body && restore.isConnected) {
+    requestAnimationFrame(() => restore.focus());
+  }
 }
 
 const DEFAULT_CONFIRM_LABEL = 'Create';
@@ -120,9 +137,17 @@ export function showModal(
       if (!(overlay as any)._selectCleanups) (overlay as any)._selectCleanups = [];
       (overlay as any)._selectCleanups.push(() => sel.destroy());
     } else {
-      input.type = 'text';
+      input.type = field.secret ? 'password' : 'text';
       input.placeholder = field.placeholder ?? '';
-      input.value = field.defaultValue ?? '';
+      if (field.secret) {
+        // Secrets live in the OS keychain and are write-only from this form:
+        // ignore defaultValue so an edit dialog can never echo one back, and
+        // `new-password` keeps Chrome from offering a stored credential.
+        input.autocomplete = 'new-password';
+        input.spellcheck = false;
+      } else {
+        input.value = field.defaultValue ?? '';
+      }
       div.appendChild(label);
 
       if (field.buttonLabel && field.onButtonClick) {
@@ -144,17 +169,20 @@ export function showModal(
     bodyEl.appendChild(div);
   }
 
+  opener = document.activeElement as HTMLElement | null;
   overlay.classList.remove('hidden');
 
-  // Select-only dialogs must take focus away from the terminal as well.
-  const firstInput = bodyEl.querySelector('input[type="text"]') as HTMLInputElement | null;
-  if (firstInput) {
+  // Focus the first row control in DOM order: a text input keeps the
+  // historical focus+select behavior only when it IS the first control, so a
+  // later text row (e.g. the lead-name field) cannot hijack focus from the
+  // first row (a select trigger renders as a button).
+  const firstControl = bodyEl.querySelector<HTMLElement>('input[type="text"], button, textarea, select') ?? btnConfirm;
+  if (firstControl instanceof HTMLInputElement && firstControl.type === 'text') {
     requestAnimationFrame(() => {
-      firstInput.focus();
-      firstInput.select();
+      firstControl.focus();
+      firstControl.select();
     });
   } else {
-    const firstControl = bodyEl.querySelector<HTMLElement>('button, textarea, input:not([type="hidden"])') ?? btnConfirm;
     firstControl.focus();
   }
 
@@ -184,7 +212,20 @@ export function showModal(
 
   // ESC is handled by the centralized modal manager (capture phase) so it works
   // over a focused terminal and never leaks to the PTY.
-  const unregisterEsc = pushModal({ onEscape: handleCancel });
+  // P2-82: the manager swallows ESC wholesale (capture +
+  // stopImmediatePropagation), so a custom-select dropdown open INSIDE this
+  // modal never sees the key. canEscape closes the open dropdown and consumes
+  // the press (returns false); the next ESC cancels the dialog.
+  const unregisterEsc = pushModal({
+    onEscape: handleCancel,
+    canEscape: () => {
+      const open = overlay.querySelector('.custom-select-dropdown.visible');
+      if (!open) return true;
+      open.classList.remove('visible');
+      open.parentElement?.querySelector('.custom-select-trigger.open')?.classList.remove('open');
+      return false;
+    },
+  });
 
   btnConfirm.addEventListener('click', handleConfirm);
   btnCancel.addEventListener('click', handleCancel);
@@ -206,6 +247,9 @@ export function showConfirmDialog(
     confirmLabel?: string;
     cancelLabel?: string;
     onConfirm: () => void;
+    /** Fired when the dialog is dismissed without confirming (Cancel click or
+     *  ESC) — the only way a caller can tell an explicit Cancel from silence. */
+    onCancel?: () => void;
   }
 ): void {
   titleEl.textContent = title;
@@ -219,6 +263,7 @@ export function showConfirmDialog(
   messageEl.textContent = message;
   bodyEl.appendChild(messageEl);
 
+  opener = document.activeElement as HTMLElement | null;
   overlay.classList.remove('hidden');
 
   requestAnimationFrame(() => {
@@ -234,6 +279,7 @@ export function showConfirmDialog(
 
   const handleCancel = () => {
     closeModal();
+    options.onCancel?.();
   };
 
   const handleKeydown = (e: KeyboardEvent) => {
@@ -291,6 +337,7 @@ export function showPropertiesDialog(
   }
   bodyEl.appendChild(list);
 
+  opener = document.activeElement as HTMLElement | null;
   overlay.classList.remove('hidden');
 
   requestAnimationFrame(() => { btnConfirm.focus(); });

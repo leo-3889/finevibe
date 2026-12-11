@@ -27,9 +27,13 @@ export { BrowserWindow };
 
 export const app = {
   getPath: () => '/mock/app-path',
-  getName: () => 'vibeyard',
+  getName: () => 'FineVibe',
   getVersion: () => '0.0.0-test',
   on: noop,
+  // main.ts sets the Windows AppUserModelID at boot (see startMainProcess);
+  // the stub records nothing, so suites that assert on it mock 'electron'
+  // explicitly (main-app-user-model-id.test.ts).
+  setAppUserModelId: noop,
   whenReady: () => Promise.resolve(),
   quit: noop,
 };
@@ -70,6 +74,12 @@ export const session = {
   defaultSession: { cookies: { set: () => Promise.resolve() } },
 };
 
+// app-scheme.ts value-imports these at module scope (protocol registration +
+// net.fetch in the handler); tests only exercise its pure functions, so
+// registration is recorded and fetch is never called.
+export const protocol = { registerSchemesAsPrivileged: noop, handle: noop };
+export const net = { fetch: () => Promise.reject(new Error('electron-stub: net.fetch is not implemented')) };
+
 export default {
   BrowserWindow,
   app,
@@ -80,4 +90,6 @@ export default {
   Menu,
   powerMonitor,
   session,
+  protocol,
+  net,
 };

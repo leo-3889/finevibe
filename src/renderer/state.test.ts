@@ -2,10 +2,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockLoad = vi.fn();
 const mockSave = vi.fn();
+const mockSaveSync = vi.fn(() => true);
 
 vi.stubGlobal('window', {
-  vibeyard: {
-    store: { load: mockLoad, save: mockSave },
+  finevibe: {
+    store: { load: mockLoad, save: mockSave, saveSync: mockSaveSync },
+    session: {
+      transcriptExists: vi.fn(async () => true),
+    },
   },
 });
 
@@ -29,7 +33,8 @@ vi.mock('./provider-availability.js', () => ({
   getTeamChatProviderMetas: vi.fn(() => []),
 }));
 
-import { appState, _resetForTesting, MAX_PROJECT_NAME_LENGTH } from './state';
+import { appState, _resetForTesting, MAX_PROJECT_NAME_LENGTH, MAX_SESSION_NAME_LENGTH } from './state';
+import type { ArchivedSession, ProjectRecord } from '../shared/types.js';
 import { getCost, restoreCost } from './session-cost.js';
 import { restoreContext } from './session-context.js';
 
@@ -220,6 +225,7 @@ describe('load()', () => {
 describe('persist()', () => {
   it('calls store.save after addProject', () => {
     addProject();
+    appState.flushPersist(); // PA-15: persist is frame-coalesced, not synchronous
     expect(mockSave).toHaveBeenCalled();
     const savedState = mockSave.mock.calls[0][0];
     expect(savedState.projects).toHaveLength(1);
@@ -345,8 +351,8 @@ describe('removeProject()', () => {
     appState.on('session-removed', sessionRemovedCb);
     appState.removeProject(p.id);
     expect(sessionRemovedCb).toHaveBeenCalledTimes(2);
-    expect(sessionRemovedCb).toHaveBeenCalledWith({ projectId: p.id, sessionId: s1.id });
-    expect(sessionRemovedCb).toHaveBeenCalledWith({ projectId: p.id, sessionId: s2.id });
+    expect(sessionRemovedCb).toHaveBeenCalledWith({ projectId: p.id, sessionId: s1.id, deferRender: true });
+    expect(sessionRemovedCb).toHaveBeenCalledWith({ projectId: p.id, sessionId: s2.id, deferRender: true });
   });
 });
 
@@ -400,6 +406,37 @@ describe('renameProject()', () => {
     expect(changedCb).toHaveBeenCalled();
     appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
+  });
+});
+
+describe('setProjectLead() (team-lead-persona-plan M1)', () => {
+  it('writes the lead, persists it, and announces the change', () => {
+    const p = addProject();
+    const changedCb = vi.fn();
+    appState.on('project-changed', changedCb);
+    appState.setProjectLead(p.id, { personaId: 'tech-lead', name: 'Tech Lead', charter: 'Own the rollout', enabled: true });
+    expect(appState.projects[0].lead).toEqual({ personaId: 'tech-lead', name: 'Tech Lead', charter: 'Own the rollout', enabled: true });
+    expect(changedCb).toHaveBeenCalled();
+    appState.flushPersist();
+    expect(mockSave.mock.calls[0][0].projects[0].lead.name).toBe('Tech Lead');
+  });
+
+  it('clearing removes the key entirely, so the record serializes as it did pre-feature', () => {
+    const p = addProject();
+    appState.setProjectLead(p.id, { name: 'Tech Lead', charter: '', enabled: true });
+    appState.setProjectLead(p.id, undefined);
+    expect('lead' in appState.projects[0]).toBe(false);
+    appState.flushPersist();
+    expect(mockSave.mock.calls[0][0].projects[0]).not.toHaveProperty('lead');
+  });
+
+  it('is a no-op for an unknown project id', () => {
+    addProject();
+    const changedCb = vi.fn();
+    appState.on('project-changed', changedCb);
+    appState.setProjectLead('nope', { name: 'X', charter: '', enabled: true });
+    expect(appState.projects[0].lead).toBeUndefined();
+    expect(changedCb).not.toHaveBeenCalled();
   });
 });
 
@@ -471,6 +508,46 @@ describe('addPlanSession()', () => {
     appState.addPlanSession(project.id, 'S1', true, 'claude', 'prof-1');
     expect(spy.mock.calls[0][4]).toBe('prof-1');
   });
+
+  it('activates the new session by default', () => {
+    const project = addProject();
+    const session = appState.addPlanSession(project.id, 'S1')!;
+    expect(appState.activeSession!.id).toBe(session.id);
+  });
+
+  // `Preferences.askAiFocus: 'stay'` sends `{activate:false}`: the session must
+  // exist, run, and announce itself — without stealing the active tab.
+  it('activate:false keeps the active tab, skips the nav ring, still emits and archives', () => {
+    const project = addProject();
+    const first = appState.addPlanSession(project.id, 'A')!;
+    const second = appState.addPlanSession(project.id, 'B')!;
+    const addedCb = vi.fn();
+    const changedCb = vi.fn();
+    appState.on('session-added', addedCb);
+    appState.on('session-changed', changedCb);
+
+    const background = appState.addPlanSession(project.id, 'C', true, undefined, undefined, { activate: false })!;
+
+    expect(project.sessions.map((s) => s.id)).toContain(background.id);
+    expect(appState.activeSession!.id).toBe(second.id);
+    expect(addedCb).toHaveBeenCalledTimes(1);
+    expect(addedCb).toHaveBeenCalledWith({ projectId: project.id, session: background });
+    expect(changedCb).toHaveBeenCalledTimes(1);
+    // The history entry is still created at spawn, exactly like an activated session.
+    expect(appState.getSessionHistory(project.id).some((h) => h.liveSessionId === background.id)).toBe(true);
+    // Nav ring unchanged: Cmd+[ walks B → A, never through the background tab.
+    appState.navigateBack();
+    expect(appState.activeSession!.id).toBe(first.id);
+  });
+
+  it('addSession forwards opts.activate:false to the same background path', () => {
+    const project = addProject();
+    const active = appState.addSession(project.id, 'A')!;
+    const background = appState.addSession(project.id, 'B', undefined, undefined, undefined, undefined, { activate: false })!;
+    expect(project.sessions.map((s) => s.id)).toContain(background.id);
+    appState.navigateBack();
+    expect(appState.activeSession!.id).toBe(active.id);
+  });
 });
 
 describe('removeSession()', () => {
@@ -523,6 +600,30 @@ describe('removeSession()', () => {
     appState.removeSession(project.id, session.id);
     expect(removedCb).toHaveBeenCalledWith({ projectId: project.id, sessionId: session.id });
     expect(changedCb).toHaveBeenCalled();
+  });
+
+  it('batch close defers every per-session render and kicks exactly one', () => {
+    // S3-06 contract: consumers gate on `payload.deferRender`. A batch
+    // (Close All) must emit N deferred session-removed + N deferred
+    // session-changed{remove} and then ONE render-triggering kick — so the
+    // strip/layout rebuild once per batch, not once per closed tab.
+    const { project, sessions } = addProjectWithSessions(3);
+    let renderKicks = 0;
+    const removed: Array<Record<string, unknown>> = [];
+    appState.on('session-removed', (data) => {
+      const p = data as { sessionId: string; deferRender?: boolean };
+      removed.push(p as Record<string, unknown>);
+      if (!p.deferRender) renderKicks++;
+    });
+    appState.on('session-changed', (data) => {
+      const p = data as { kind?: string; deferRender?: boolean };
+      if ((p?.kind === 'remove' || p?.kind === 'add') && !p.deferRender) renderKicks++;
+    });
+    appState.removeAllSessions(project.id);
+    expect(removed).toHaveLength(sessions.length);
+    expect(removed.every((r) => r.deferRender === true)).toBe(true);
+    expect(renderKicks).toBe(1);
+    expect(appState.activeProject!.sessions).toHaveLength(0);
   });
 });
 
@@ -586,6 +687,7 @@ describe('preferences', () => {
   it('setPreference updates and persists', () => {
     appState.setPreference('debugMode', true);
     expect(appState.preferences.debugMode).toBe(true);
+    appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
   });
 
@@ -603,6 +705,7 @@ describe('preferences', () => {
   it('setPreference stores zoomFactor', () => {
     appState.setPreference('zoomFactor', 1.5);
     expect(appState.preferences.zoomFactor).toBe(1.5);
+    appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
   });
 });
@@ -611,6 +714,7 @@ describe('setSidebarWidth()', () => {
   it('sets sidebarWidth and persists', () => {
     appState.setSidebarWidth(300);
     expect(appState.sidebarWidth).toBe(300);
+    appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
   });
 });
@@ -623,6 +727,7 @@ describe('toggleSidebar()', () => {
     appState.toggleSidebar();
     expect(appState.sidebarCollapsed).toBe(true);
     expect(cb).toHaveBeenCalledTimes(1);
+    appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
   });
 
@@ -641,6 +746,7 @@ describe('setTerminalPanelOpen()', () => {
     appState.setTerminalPanelOpen(true);
     expect(appState.activeProject!.terminalPanelOpen).toBe(true);
     expect(cb).toHaveBeenCalledTimes(1);
+    appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
   });
 
@@ -656,6 +762,7 @@ describe('setTerminalPanelHeight()', () => {
     addProject();
     appState.setTerminalPanelHeight(250);
     expect(appState.activeProject!.terminalPanelHeight).toBe(250);
+    appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
   });
 });
@@ -681,6 +788,7 @@ describe('setActiveProject()', () => {
     appState.setActiveProject(p1.id);
     expect(appState.activeProjectId).toBe(p1.id);
     expect(cb).toHaveBeenCalled();
+    appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
   });
 });
@@ -692,7 +800,11 @@ describe('updateSessionCliId()', () => {
   // of those by re-appending the terminal pane — blurring the in-pane find bar and
   // collapsing an in-progress selection.
   beforeEach(() => {
-    (window as any).vibeyard.session = { transcriptExistsSync: vi.fn(() => false) };
+    (window as any).finevibe.session = {
+      // PA-25: the archive gate reads an async-prefetched flag now; a resolved
+      // `false` is what makes these sessions non-archivable.
+      transcriptExists: vi.fn(async () => false),
+    };
   });
 
   it('emits and persists the first time an id arrives', () => {
@@ -738,50 +850,129 @@ describe('updateSessionCliId()', () => {
     expect(sessions[0].userRenamed).toBe(false);
     expect(cleared).toHaveBeenCalledWith({ sessionId: sessions[0].id });
   });
+
+  // P2-87: the /clear archive branch must honor "Record session history" like
+  // every other archive site. With the pref OFF nothing may be recorded (the
+  // rows would be invisible in the sidebar yet keep their profile "in use").
+  it('P2-87: /clear archives only when sessionHistoryEnabled is on', () => {
+    const { project, sessions } = addProjectWithSessions(1);
+    appState.setPreference('sessionHistoryEnabled', false);
+    appState.updateSessionCliId(project.id, sessions[0].id, 'cli-1');
+    appState.updateSessionCliId(project.id, sessions[0].id, 'cli-2');
+    const offRows = (project.sessionHistory ?? []).map((h) => h.cliSessionId);
+    expect(offRows).not.toContain('cli-1');
+    expect(offRows).not.toContain('cli-2');
+
+    appState.setPreference('sessionHistoryEnabled', true);
+    appState.updateSessionCliId(project.id, sessions[0].id, 'cli-3');
+    const rows = (project.sessionHistory ?? []).map((h) => h.cliSessionId);
+    expect(rows).toContain('cli-2');
+  });
 });
 
 // --- Session History Tests ---
 
 describe('persist throttle', () => {
-  // A burst of mutations (kanban sync, session moves) serialized the whole
-  // state and cloned it over IPC per mutation. Leading edge: the first
-  // mutation saves at once; later ones coalesce into one trailing save.
-  it('coalesces a mutation burst into one trailing save', () => {
+  // PA-15: a mutation no longer serializes + structured-clones the whole state
+  // synchronously inside the interaction. persist() schedules ONE write on the
+  // coming frame (a 16 ms timer in this node-env suite; rAF in the renderer)
+  // and the leading-edge 200 ms throttle in `throttledWrite` bounds a burst to
+  // one IPC per window.
+  const FRAME_MS = 16;
+
+  it('clones once per frame: a burst writes nothing until the frame lands', () => {
     vi.useFakeTimers();
     try {
-      appState.setPreference('theme', 'light'); // leading save
+      appState.setPreference('theme', 'light');
       appState.setPreference('theme', 'dark');
       appState.setPreference('theme', 'light');
+      // Inside the interaction: zero serialization, zero IPC clones.
+      expect(mockSave).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(FRAME_MS);
+      // ONE clone for the whole burst, carrying the LATEST state.
       expect(mockSave).toHaveBeenCalledTimes(1);
+      expect(mockSave.mock.calls[0][0].preferences.theme).toBe('light');
       vi.advanceTimersByTime(250);
-      expect(mockSave).toHaveBeenCalledTimes(2);
-      expect(mockSave.mock.calls[1][0].preferences.theme).toBe('light');
+      expect(mockSave).toHaveBeenCalledTimes(1); // no phantom trailing write
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('flushPersist writes the armed trailing state and disarms the timer', () => {
+  it('clones an isolated mutation once, on the frame after the action', () => {
     vi.useFakeTimers();
     try {
-      appState.setPreference('theme', 'light'); // leading
-      appState.setPreference('theme', 'dark');  // trailing armed
-      appState.flushPersist();
+      appState.setPreference('theme', 'solo');
+      expect(mockSave).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(FRAME_MS);
+      expect(mockSave).toHaveBeenCalledTimes(1);
+      expect(mockSave.mock.calls[0][0].preferences.theme).toBe('solo');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('S3-03: writes still reach disk while the document is hidden (no rAF starvation)', () => {
+    // The renderer's rAF path never runs for a hidden window; persist() must
+    // fall back to a timer so a minimized app keeps saving.
+    (globalThis as { document?: unknown }).document = { hidden: true };
+    vi.useFakeTimers();
+    try {
+      appState.setPreference('theme', 'hidden-run');
+      expect(mockSave).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(200);
+      expect(mockSave).toHaveBeenCalledTimes(1);
+      expect(mockSave.mock.calls[0][0].preferences.theme).toBe('hidden-run');
+    } finally {
+      vi.useRealTimers();
+      delete (globalThis as { document?: unknown }).document;
+    }
+  });
+
+
+  it('coalesces frames inside the throttle window into one trailing save', () => {
+    vi.useFakeTimers();
+    try {
+      appState.setPreference('theme', 'a');
+      vi.advanceTimersByTime(FRAME_MS); // leading write
+      expect(mockSave).toHaveBeenCalledTimes(1);
+      // A burst that outlives its frame: every later frame returns early
+      // because the trailing save is armed — one IPC for the whole window.
+      for (let i = 0; i < 5; i++) {
+        appState.setPreference('theme', `v${i}`);
+        vi.advanceTimersByTime(FRAME_MS);
+      }
+      expect(mockSave).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(200);
       expect(mockSave).toHaveBeenCalledTimes(2);
-      expect(mockSave.mock.calls[1][0].preferences.theme).toBe('dark');
-      vi.advanceTimersByTime(300);
-      expect(mockSave).toHaveBeenCalledTimes(2);
+      expect(mockSave.mock.calls[1][0].preferences.theme).toBe('v4');
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('saves immediately again once the throttle window has passed', () => {
+  it('flushPersist writes now and cancels the pending frame', () => {
+    vi.useFakeTimers();
+    try {
+      appState.setPreference('theme', 'light'); // frame scheduled
+      appState.setPreference('theme', 'dark');  // coalesced into it
+      appState.flushPersist();
+      expect(mockSave).toHaveBeenCalledTimes(1);
+      expect(mockSave.mock.calls[0][0].preferences.theme).toBe('dark');
+      // The cancelled frame must not arm a trailing save past the quit flush.
+      vi.advanceTimersByTime(300);
+      expect(mockSave).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('takes the leading edge again once the throttle window has passed', () => {
     vi.useFakeTimers();
     try {
       appState.setPreference('theme', 'light');
-      vi.advanceTimersByTime(250);
-      appState.setPreference('theme', 'dark'); // leading again, not trailing
+      vi.advanceTimersByTime(250); // the frame landed long ago
+      appState.setPreference('theme', 'dark');
+      vi.advanceTimersByTime(FRAME_MS);
       expect(mockSave).toHaveBeenCalledTimes(2);
       expect(mockSave.mock.calls[1][0].preferences.theme).toBe('dark');
     } finally {
@@ -792,18 +983,565 @@ describe('persist throttle', () => {
   it('arms the trailing save for the throttle window, not a clock skew', () => {
     // A backwards wall-clock jump (resume-from-suspend NTP correction,
     // restored VM snapshot) puts lastPersistAt in the future. Without the
-    // Math.max clamp in persist(), the timer arms for 200 ms + skew and the
-    // armed-timer guard drops every later mutation, leaving them memory-only.
+    // Math.max clamp in throttledWrite(), the timer arms for 200 ms + skew
+    // and the armed-timer guard drops every later write, leaving mutations
+    // memory-only for that window.
     vi.useFakeTimers();
     try {
-      appState.setPreference('theme', 'light'); // leading save → lastPersistAt = now
+      appState.setPreference('theme', 'light');
+      vi.advanceTimersByTime(FRAME_MS);         // leading write → lastPersistAt = now
       vi.setSystemTime(Date.now() - 60_000);    // clock jumps behind it
       appState.setPreference('theme', 'dark');  // trailing save must arm for ~200 ms
-      vi.advanceTimersByTime(250);
+      vi.advanceTimersByTime(FRAME_MS + 250);
       expect(mockSave).toHaveBeenCalledTimes(2);
       expect(mockSave.mock.calls[1][0].preferences.theme).toBe('dark');
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// --- Session mutators on `state.ts` ---
+// (Formerly `state/session-mutations.test.ts`, renamed into this file: the
+// mutators under test are `state.ts` methods, and FEATURES.md maps coverage
+// to modules by test-file name — `state.test.ts` is where the mapping finds
+// `state.ts` coverage.)
+
+describe('setActiveSession()', () => {
+  it('updates activeSessionId and persists', () => {
+    const { project, sessions } = addProjectWithSessions(2);
+    mockSave.mockClear();
+    appState.setActiveSession(project.id, sessions[0].id);
+    expect(appState.activeProject!.activeSessionId).toBe(sessions[0].id);
+    appState.flushPersist();
+    expect(mockSave).toHaveBeenCalled();
+  });
+});
+
+describe('updateSessionCost()', () => {
+  const sampleCost = {
+    totalCostUsd: 2.5,
+    totalInputTokens: 1000,
+    totalOutputTokens: 400,
+    cacheReadTokens: 50,
+    cacheCreationTokens: 25,
+    totalDurationMs: 3000,
+    totalApiDurationMs: 2000,
+  };
+
+  it('persists cost data on the session record', () => {
+    vi.useFakeTimers();
+    try {
+      const project = addProject();
+      const session = appState.addSession(project.id, 'S1')!;
+      mockSave.mockClear();
+      appState.updateSessionCost(session.id, sampleCost);
+      const updated = appState.activeProject!.sessions.find(s => s.id === session.id)!;
+      expect(updated.cost).toEqual(sampleCost);
+      // PA-15: +16 ms for the coalescing frame (see the context test above).
+      vi.advanceTimersByTime(1016);
+      expect(mockSave).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('no-op for nonexistent session', () => {
+    addProject();
+    mockSave.mockClear();
+    appState.updateSessionCost('nonexistent', sampleCost);
+    expect(mockSave).not.toHaveBeenCalled();
+  });
+
+  it('updates cost across projects', () => {
+    const p1 = addProject('P1', '/p1');
+    const p2 = addProject('P2', '/p2');
+    const s1 = appState.addSession(p1.id, 'S1')!;
+    appState.addSession(p2.id, 'S2');
+    appState.updateSessionCost(s1.id, sampleCost);
+    const found = appState.projects.find(p => p.id === p1.id)!.sessions.find(s => s.id === s1.id)!;
+    expect(found.cost).toEqual(sampleCost);
+  });
+});
+
+describe('updateSessionContext()', () => {
+  const sampleContext = { totalTokens: 5000, contextWindowSize: 200000, usedPercentage: 2.5 };
+
+  it('persists context data on the session record', () => {
+    vi.useFakeTimers();
+    try {
+      const project = addProject();
+      const session = appState.addSession(project.id, 'S1')!;
+      mockSave.mockClear();
+      appState.updateSessionContext(session.id, sampleContext);
+      const updated = appState.activeProject!.sessions.find(s => s.id === session.id)!;
+      expect(updated.contextWindow).toEqual(sampleContext);
+      // PA-15: the persist the cost flush triggers is frame-coalesced, so the
+      // 1 s timer only schedules the write; the frame lands 16 ms later.
+      vi.advanceTimersByTime(1016);
+      expect(mockSave).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('no-op for nonexistent session', () => {
+    addProject();
+    mockSave.mockClear();
+    appState.updateSessionContext('nonexistent', sampleContext);
+    expect(mockSave).not.toHaveBeenCalled();
+  });
+});
+
+describe('renameSession()', () => {
+  it('updates session name and persists', () => {
+    const project = addProject();
+    const session = appState.addSession(project.id, 'Old')!;
+    mockSave.mockClear();
+    appState.renameSession(project.id, session.id, 'New');
+    expect(appState.activeSession!.name).toBe('New');
+    appState.flushPersist();
+    expect(mockSave).toHaveBeenCalled();
+  });
+
+  it('sets userRenamed when passed true', () => {
+    const project = addProject();
+    const session = appState.addSession(project.id, 'Old')!;
+    appState.renameSession(project.id, session.id, 'Manual', true);
+    expect(appState.activeSession!.userRenamed).toBe(true);
+  });
+
+  it('does not set userRenamed when param omitted', () => {
+    const project = addProject();
+    const session = appState.addSession(project.id, 'Old')!;
+    appState.renameSession(project.id, session.id, 'Auto');
+    expect(appState.activeSession!.userRenamed).toBeUndefined();
+  });
+
+  it('truncates name exceeding MAX_SESSION_NAME_LENGTH', () => {
+    const project = addProject();
+    const session = appState.addSession(project.id, 'Old')!;
+    const longName = 'A'.repeat(MAX_SESSION_NAME_LENGTH + 40);
+    appState.renameSession(project.id, session.id, longName);
+    expect(appState.activeSession!.name).toBe('A'.repeat(MAX_SESSION_NAME_LENGTH));
+  });
+
+  it('refuses to rename a kanban session', () => {
+    const project = addProject('My Project');
+    const kanban = appState.openKanbanTab(project.id)!;
+    appState.renameSession(project.id, kanban.id, 'Custom', true);
+    expect(kanban.name).toBe('My Project - Kanban');
+    expect(kanban.userRenamed).toBeUndefined();
+  });
+
+  it('refuses to rename a project-tab session', () => {
+    const project = addProject('My Project');
+    const overview = appState.openProjectTab(project.id)!;
+    appState.renameSession(project.id, overview.id, 'Custom', true);
+    expect(overview.name).toBe('My Project - Overview');
+    expect(overview.userRenamed).toBeUndefined();
+  });
+});
+
+// --- Cross-slice payloads (PA-25 renderer half + the session-changed contract) ---
+
+describe('session-changed payload', () => {
+  const seen: unknown[] = [];
+  beforeEach(() => {
+    seen.length = 0;
+    appState.on('session-changed', (data) => seen.push(data));
+  });
+
+  it('names the mutation class for activation, add, remove and adoption', () => {
+    const { project, sessions } = addProjectWithSessions(2);
+    expect(seen.map((p) => (p as { kind?: string })?.kind)).toEqual(['add', 'add']);
+    expect((seen[0] as { sessionId?: string })?.sessionId).toBe(sessions[0].id);
+
+    seen.length = 0;
+    appState.setActiveSession(project.id, sessions[0].id);
+    expect(seen).toEqual([{ sessionId: sessions[0].id, kind: 'activate' }]);
+
+    seen.length = 0;
+    appState.updateSessionCliId(project.id, sessions[0].id, 'cli-1');
+    expect(seen).toEqual([{ sessionId: sessions[0].id, kind: 'metadata' }]);
+
+    seen.length = 0;
+    appState.renameSession(project.id, sessions[0].id, 'Title');
+    expect(seen).toEqual([{ sessionId: sessions[0].id, kind: 'metadata' }]);
+
+    seen.length = 0;
+    appState.reorderSession(project.id, sessions[0].id, 1);
+    expect(seen).toEqual([{ sessionId: sessions[0].id, kind: 'reorder' }]);
+
+    seen.length = 0;
+    appState.removeSession(project.id, sessions[1].id);
+    expect(seen).toEqual([{ sessionId: sessions[1].id, kind: 'remove' }]);
+  });
+});
+
+describe('archive gate transcript flags (PA-25)', () => {
+  // The gate used to call `session:transcriptExistsSync` on every archivable
+  // close, blocking the renderer on a main-side stat/decompress. The flag is
+  // prefetched asynchronously when a cli id is bound; the sync channel must be
+  // untouched on the close path.
+  let probe: ReturnType<typeof vi.fn>;
+  let probeSync: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    probe = vi.fn(async () => true);
+    probeSync = vi.fn(() => true);
+    (window as any).finevibe.session = {
+      transcriptExists: probe,
+      transcriptExistsSync: probeSync,
+    };
+  });
+
+  const rowFor = (projectId: string, cliSessionId: string) =>
+    appState.projects.find((p) => p.id === projectId)!.sessionHistory!.find((a) => a.cliSessionId === cliSessionId);
+
+  it('probes at cli-id bind and closes with zero sync IPC', async () => {
+    const { project, sessions } = addProjectWithSessions(1);
+    appState.updateSessionCliId(project.id, sessions[0].id, 'cli-1');
+    expect(probe).toHaveBeenCalledWith('claude', 'cli-1', '/test', undefined, sessions[0].id);
+    await Promise.resolve();
+
+    appState.removeSession(project.id, sessions[0].id);
+
+    expect(probeSync).not.toHaveBeenCalled();
+    expect(rowFor(project.id, 'cli-1')?.transcriptAvailable).toBe(true);
+  });
+
+  it('archives best-effort when the flag is unknown (restored tab)', () => {
+    const { project, sessions } = addProjectWithSessions(1);
+    appState.updateSessionCliId(project.id, sessions[0].id, 'cli-1');
+    (appState as any)['transcriptFlags'].clear(); // a tab restored from disk
+
+    appState.removeSession(project.id, sessions[0].id);
+
+    expect(probeSync).not.toHaveBeenCalled();
+    expect(rowFor(project.id, 'cli-1')?.transcriptAvailable).toBe(true);
+  });
+
+  it('marks the row unavailable when the probe found no transcript', async () => {
+    probe.mockImplementation(async () => false);
+    const { project, sessions } = addProjectWithSessions(1);
+    appState.updateSessionCliId(project.id, sessions[0].id, 'cli-1');
+    await Promise.resolve();
+
+    appState.removeSession(project.id, sessions[0].id);
+
+    expect(probeSync).not.toHaveBeenCalled();
+    expect(rowFor(project.id, 'cli-1')?.transcriptAvailable).toBe(false);
+  });
+
+  it('probes the restored tabs after load, one at a time', async () => {
+    mockLoad.mockResolvedValue({
+      version: 1,
+      projects: [{
+        id: 'p1',
+        name: 'P',
+        path: '/test',
+        sessions: [
+          { id: 's1', name: 'S1', cliSessionId: 'cli-a', createdAt: new Date().toISOString(), providerId: 'claude' },
+          { id: 's2', name: 'S2', cliSessionId: 'cli-b', createdAt: new Date().toISOString(), providerId: 'claude' },
+        ],
+        activeSessionId: 's2',
+        layout: { mode: 'tabs', splitPanes: [], splitDirection: 'horizontal' },
+      }],
+      activeProjectId: 'p1',
+    });
+    await appState.load();
+    // load() fires the seed chain without awaiting it: give it the microtasks.
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(probe.mock.calls.map((c) => c[1])).toEqual(['cli-a', 'cli-b']);
+    expect(probeSync).not.toHaveBeenCalled();
+  });
+});
+
+describe('resumeFromHistorySafe: missing transcript keeps the row honest', () => {
+  // The probe used to SILENTLY DELETE non-crash rows whose transcript was
+  // gone, taking the row's name and bookmark with it and leaving no
+  // explanation of why Resume stopped working. The row now survives, marked
+  // `transcriptAvailable: false`, and the UI is told why via the event.
+  let probe: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    probe = vi.fn(async () => false);
+    (window as any).finevibe.session = { transcriptExists: probe };
+  });
+
+  function addClosedRow(project: ProjectRecord, overrides: Partial<ArchivedSession> = {}) {
+    project.sessionHistory = [{
+      id: 'h1',
+      name: 'Old session',
+      providerId: 'claude',
+      cliSessionId: 'cli-1',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      closedAt: '2026-01-01T01:00:00.000Z',
+      cost: null,
+      ...overrides,
+    }];
+  }
+
+  it('marks the row unavailable, persists, and emits transcript-missing instead of deleting', async () => {
+    const project = addProject();
+    addClosedRow(project);
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+    mockSave.mockClear();
+
+    const result = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(result).toBeUndefined();
+    const row = project.sessionHistory!.find((a) => a.id === 'h1');
+    expect(row).toBeDefined();
+    expect(row!.transcriptAvailable).toBe(false);
+    appState.flushPersist();
+    expect(mockSave).toHaveBeenCalled();
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
+  });
+
+  it('leaves crash rows exactly as they were: no mark, no event, no delete', async () => {
+    const project = addProject();
+    addClosedRow(project, { exitReason: 'unhandled_rejection', exitCode: 1 });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const result = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(result).toBeUndefined();
+    const row = project.sessionHistory!.find((a) => a.id === 'h1');
+    expect(row).toBeDefined();
+    expect(row!.transcriptAvailable).toBeUndefined();
+    expect(cb).not.toHaveBeenCalled();
+  });
+
+  it('resumes and carries the liveSessionId of the source row as resumeSourceSessionId', async () => {
+    probe.mockResolvedValue(true);
+    const project = addProject();
+    addClosedRow(project, { liveSessionId: 'ui-old' });
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeDefined();
+    expect(session!.resumeSourceSessionId).toBe('ui-old');
+  });
+});
+
+describe('resumeFromHistorySafe: chained resume source dirs', () => {
+  // Measured in the sandbox (pi-bolt 1.7.0): a resume spawned as
+  // `--session <abs transcript> --session-dir <fresh dir>` appends every new
+  // turn IN PLACE to the source transcript and leaves its own dir EMPTY. So a
+  // resumed row's own liveSessionId points at nothing, and the probe has to try
+  // the chained source dir first.
+  let probe: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    probe = vi.fn(async () => false);
+    (window as any).finevibe.session = { transcriptExists: probe };
+  });
+
+  function addPiRow(project: ProjectRecord, overrides: Partial<ArchivedSession> = {}) {
+    project.sessionHistory = [{
+      id: 'h1',
+      name: 'Gen 2',
+      providerId: 'pi',
+      cliSessionId: 'cli-1',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      closedAt: '2026-01-01T01:00:00.000Z',
+      liveSessionId: 'ui-gen2',
+      cost: null,
+      ...overrides,
+    }];
+  }
+
+  /** The launch-dir argument (5th) of every probe call, in order. */
+  const probedDirs = () => probe.mock.calls.map((c: unknown[]) => c[4]);
+
+  it('probes the chained source dir first and resumes when the own dir is empty', async () => {
+    probe.mockImplementation(async (_p: unknown, _c: unknown, _path: unknown, _cfg: unknown, dir?: string) => dir === 'ui-src');
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src' });
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeDefined();
+    expect(probedDirs()).toEqual(['ui-src']);
+    expect(session!.resumeSourceSessionId).toBe('ui-src');
+  });
+
+  it('falls back to the row own dir (post-/clear shape) when the source dir misses', async () => {
+    probe.mockImplementation(async (_p: unknown, _c: unknown, _path: unknown, _cfg: unknown, dir?: string) => dir === 'ui-gen2');
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src' });
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeDefined();
+    expect(probedDirs()).toEqual(['ui-src', 'ui-gen2']);
+  });
+
+  it('marks and emits when both dirs miss', async () => {
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src' });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeUndefined();
+    expect(probedDirs()).toEqual(['ui-src', 'ui-gen2']);
+    expect(project.sessionHistory![0].transcriptAvailable).toBe(false);
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
+  });
+
+  it('leaves a crash row untouched even when both dirs miss', async () => {
+    const project = addProject();
+    addPiRow(project, { resumeSourceSessionId: 'ui-src', exitReason: 'unhandled_rejection', exitCode: 1 });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeUndefined();
+    expect(project.sessionHistory![0].transcriptAvailable).toBeUndefined();
+    expect(cb).not.toHaveBeenCalled();
+  });
+
+  it('probes once for a non-Pi provider (main ignores the dir there)', async () => {
+    const project = addProject();
+    addPiRow(project, { providerId: 'claude', resumeSourceSessionId: 'ui-src' });
+    const cb = vi.fn();
+    appState.on('transcript-missing', cb);
+
+    const session = await appState.resumeFromHistorySafe(project.id, 'h1');
+
+    expect(session).toBeUndefined();
+    expect(probedDirs()).toEqual(['ui-src']);
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
+  });
+});
+
+describe('githubLastSeen cap (UI2-3)', () => {
+  it('keeps only the newest 200 entries when a single item is stamped past the cap', () => {
+    const project = addProject();
+    const seen: Record<string, string> = {};
+    for (let i = 0; i < 200; i++) seen[`old-${i}`] = `2026-01-01T00:00:${String(i % 60).padStart(2, '0')}Z`;
+    project.githubLastSeen = seen;
+
+    appState.setGithubItemSeen(project.id, 'new-1', '2026-06-01T00:00:00Z');
+
+    const ids = Object.keys(project.githubLastSeen!);
+    expect(ids).toHaveLength(200);
+    expect(project.githubLastSeen!['new-1']).toBe('2026-06-01T00:00:00Z');
+    // The 199 newest olds survive; exactly the oldest (2026-01-01T00:00:00Z) is evicted.
+    expect(ids.filter((id) => id.startsWith('old-'))).toHaveLength(199);
+    expect(project.githubLastSeen!['old-0']).toBeUndefined();
+  });
+
+  it('caps bulk stamps and skips persist when nothing changed', () => {
+    const project = addProject();
+    const entries: Record<string, string> = {};
+    for (let i = 0; i < 250; i++) entries[`bulk-${i}`] = `2026-02-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`;
+
+    appState.setGithubItemsSeenBulk(project.id, entries);
+    expect(Object.keys(project.githubLastSeen!)).toHaveLength(200);
+    // Newest bulk entries (13:00+) survive; the 50 oldest are gone.
+    expect(project.githubLastSeen!['bulk-249']).toBeDefined();
+    expect(project.githubLastSeen!['bulk-0']).toBeUndefined();
+
+    mockSave.mockClear();
+    appState.setGithubItemsSeenBulk(project.id, { 'bulk-249': '2026-02-01T00:00:09Z' });
+    expect(mockSave).not.toHaveBeenCalled();
+  });
+});
+
+describe('flushPersist synchronous flush (S1-03)', () => {
+  it('writes over the sync channel, not the async save, and drops armed timers', () => {
+    const project = addProject();
+    appState.addSession(project.id, 'S1');
+    mockSave.mockClear();
+    mockSaveSync.mockClear();
+
+    appState.flushPersistSync();
+
+    expect(mockSaveSync).toHaveBeenCalledTimes(1);
+    expect(mockSave).not.toHaveBeenCalled();
+    const written = mockSaveSync.mock.calls[0][0] as { projects: { name: string }[] };
+    expect(written.projects[0].name).toBe('Test');
+  });
+
+  it('a mutation after the flush is not swallowed by the dropped trailing save', () => {
+    const project = addProject();
+    appState.addSession(project.id, 'S1'); // arms the trailing window
+    appState.flushPersistSync();
+    mockSaveSync.mockClear();
+
+    appState.renameProject(project.id, 'Renamed');
+    appState.flushPersistSync();
+
+    expect(mockSaveSync).toHaveBeenCalledTimes(1);
+    expect((mockSaveSync.mock.calls[0][0] as { projects: { name: string }[] }).projects[0].name).toBe('Renamed');
+  });
+});
+
+describe('removeProfile reference cleanup (P3-4)', () => {
+  // Regression: the old `if (this.isProfileInUse(id)) return` guard was true
+  // for archived history rows too, so the session/history cleanup loops below
+  // it were dead code and a history-referenced profile was permanently
+  // undeletable (delete button disabled, removeProfile a no-op).
+  function seedProfile(id: string) {
+    appState.profiles.push({ id, name: `P ${id}`, providerId: 'claude', configDir: `/cfg/${id}`, managed: true, createdAt: 0 });
+  }
+  const historyRow = (profileId: string) =>
+    [{ id: 'h1', name: 'old', providerId: 'claude' as const, cliSessionId: 'c', createdAt: '0', closedAt: '0', profileId, cost: null }];
+
+  it('deletes a profile referenced only by archived history and drops the row profileId', () => {
+    const project = addProject();
+    seedProfile('prof-1');
+    project.sessionHistory = historyRow('prof-1');
+
+    appState.removeProfile('prof-1');
+
+    expect(appState.getProfile('prof-1')).toBeUndefined();
+    expect(project.sessionHistory![0].profileId).toBeUndefined();
+  });
+
+  it('deletes a profile referenced by a live session; the session falls back to the provider default', () => {
+    const project = addProject();
+    seedProfile('prof-1');
+    const session = appState.addSession(project.id, 'S', undefined, 'claude', 'prof-1')!;
+    project.defaultProfileId = 'prof-1';
+
+    appState.removeProfile('prof-1');
+
+    expect(appState.getProfile('prof-1')).toBeUndefined();
+    expect(session.profileId).toBeUndefined();
+    expect(project.defaultProfileId).toBeUndefined();
+  });
+
+  it('drops the deleted profile from defaultProfiles without touching other providers', () => {
+    seedProfile('prof-1');
+    appState.preferences.defaultProfiles = { claude: 'prof-1', pi: 'other' };
+
+    appState.removeProfile('prof-1');
+
+    expect(appState.preferences.defaultProfiles).toEqual({ pi: 'other' });
+  });
+
+  it('setProviderDefaultProfile sets and clears the provider key', () => {
+    appState.preferences.defaultProfiles = undefined;
+    appState.setProviderDefaultProfile('claude', 'p-1');
+    expect(appState.preferences.defaultProfiles).toEqual({ claude: 'p-1' });
+
+    appState.setProviderDefaultProfile('claude', undefined);
+    expect(appState.preferences.defaultProfiles).toEqual({});
+  });
+
+  it('isProfileInUse counts live sessions only — the UI delete gate stays usable for history-only profiles', () => {
+    const project = addProject();
+    seedProfile('prof-1');
+    project.sessionHistory = historyRow('prof-1');
+    expect(appState.isProfileInUse('prof-1')).toBe(false);
+
+    appState.addSession(project.id, 'S', undefined, 'claude', 'prof-1');
+    expect(appState.isProfileInUse('prof-1')).toBe(true);
   });
 });

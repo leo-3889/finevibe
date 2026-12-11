@@ -39,13 +39,13 @@ export function findCliSessionTab(project: ProjectRecord, cliSessionId: string):
   return project.sessions.find((s) => s.cliSessionId === cliSessionId);
 }
 
-export interface ResumeSourceData {
+interface ResumeSourceData {
   providerId: ProviderId;
   cliSessionId: string | null | undefined;
   name: string;
   /** Source session's profile, so its transcript can be located in the right config dir. */
   profileId?: string;
-  /** Live tab id, so Pi/OMP handoffs can resolve the exclusive per-launch transcript dir. */
+  /** Live tab id, so Pi/OMP handoffs can resolve a pre-move transcript in its launch dir. */
   liveSessionId?: string;
 }
 

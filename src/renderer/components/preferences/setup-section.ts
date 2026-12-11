@@ -1,5 +1,5 @@
 import { hasProviderIssue, type ProviderStatus } from '../setup-checks.js';
-import type { ProviderId } from '../../../shared/types.js';
+import type { ProviderId, SettingsValidationResult } from '../../../shared/types.js';
 import { t } from '../../i18n.js';
 import type { PreferencesContext, SectionController } from './section.js';
 
@@ -9,14 +9,16 @@ function renderCheckItem(parent: HTMLElement, opts: {
   ok: boolean;
   statusText: string;
   helpText?: string;
+  /** SA-P2-1: neutral amber tier — a deliberate user choice, not an error. */
+  kept?: boolean;
   onFix?: () => Promise<void>;
 }) {
   const row = document.createElement('div');
   row.className = 'setup-check-row';
 
   const icon = document.createElement('span');
-  icon.className = opts.ok ? 'setup-check-icon ok' : 'setup-check-icon error';
-  icon.textContent = opts.ok ? t('setup.iconOk') : t('setup.iconFail');
+  icon.className = opts.kept ? 'setup-check-icon kept' : opts.ok ? 'setup-check-icon ok' : 'setup-check-icon error';
+  icon.textContent = opts.ok || opts.kept ? t('setup.iconOk') : t('setup.iconFail');
 
   const info = document.createElement('div');
   info.className = 'setup-check-info';
@@ -40,7 +42,7 @@ function renderCheckItem(parent: HTMLElement, opts: {
   }
 
   const status = document.createElement('div');
-  status.className = opts.ok ? 'setup-check-status ok' : 'setup-check-status error';
+  status.className = opts.kept ? 'setup-check-status kept' : opts.ok ? 'setup-check-status ok' : 'setup-check-status error';
   status.textContent = opts.statusText;
 
   row.appendChild(icon);
@@ -51,7 +53,8 @@ function renderCheckItem(parent: HTMLElement, opts: {
   if (onFix) {
     const btn = document.createElement('button');
     btn.className = 'setup-fix-btn';
-    btn.textContent = t('setup.fixButton');
+    const fixLabel = t('setup.fixButton');
+    btn.textContent = fixLabel;
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       btn.textContent = t('setup.fixingButton');
@@ -59,7 +62,7 @@ function renderCheckItem(parent: HTMLElement, opts: {
         await onFix();
       } catch {
         btn.disabled = false;
-        btn.textContent = t('setup.fixButton');
+        btn.textContent = fixLabel;
       }
     });
     row.appendChild(btn);
@@ -75,27 +78,46 @@ function renderProviderHeader(parent: HTMLElement, displayName: string) {
   parent.appendChild(header);
 }
 
-async function fetchProviderStatuses(): Promise<ProviderStatus[]> {
-  const providers = await window.vibeyard.provider.listProviders();
+async function fetchProviderStatuses(ctx: PreferencesContext): Promise<ProviderStatus[]> {
+  const providers = await window.finevibe.provider.listProviders();
+  const activeProject = ctx.getActiveProject();
   return Promise.all(
-    providers.map(meta =>
-      Promise.all([
-        window.vibeyard.settings.validate(meta.id),
-        window.vibeyard.provider.checkBinary(meta.id),
-      ]).then(([validation, binaryOk]) => ({ meta, validation, binaryOk })),
-    ),
+    providers.map(meta => {
+      // Project-scope provider (Copilot) with no project open: a user-scope
+      // validation is structurally always 'missing' (hooks live per-project),
+      // so skip the IPC and mark the row neutral.
+      const projectScoped = meta.capabilities.hookScope === 'project';
+      const hooksNeutral = projectScoped && !activeProject;
+      const validation: Promise<SettingsValidationResult> = hooksNeutral
+        ? Promise.resolve({ statusLine: 'finevibe', hooks: 'complete', hookDetails: {} })
+        : window.finevibe.settings.validate(
+            meta.id,
+            projectScoped ? activeProject?.path : undefined,
+          );
+      return Promise.all([validation, window.finevibe.provider.checkBinary(meta.id)]).then(
+        ([validation, binaryOk]) => ({ meta, validation, binaryOk, hooksNeutral }),
+      );
+    }),
   );
 }
 
 /** On-open badge check — independent of rendering the Setup section. */
 export async function updateSetupBadge(ctx: PreferencesContext): Promise<void> {
-  const results = await fetchProviderStatuses();
-  ctx.setSetupBadge(results.some(hasProviderIssue));
+  try {
+    const results = await fetchProviderStatuses(ctx);
+    ctx.setSetupBadge(results.some(hasProviderIssue));
+  } catch (err) {
+    console.warn('setup badge check failed:', err);
+  }
 }
 
 export function createSetupSection(ctx: PreferencesContext): SectionController {
-  async function fixAndRerender(providerId?: ProviderId) {
-    await window.vibeyard.settings.reinstall(providerId);
+  async function fixAndRerender(providerId?: ProviderId, projectPath?: string) {
+    try {
+      await window.finevibe.settings.reinstall(providerId, undefined, projectPath);
+    } catch (err) {
+      console.warn(`reinstall failed for ${providerId ?? 'all providers'}:`, err);
+    }
     ctx.rerenderSection('setup');
   }
 
@@ -110,7 +132,7 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
       section.appendChild(loading);
       container.appendChild(section);
 
-      const results = await fetchProviderStatuses();
+      const results = await fetchProviderStatuses(ctx);
 
       if (!ctx.isActiveSection('setup')) return;
 
@@ -118,7 +140,7 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
 
       section.innerHTML = '';
 
-      for (const { meta, validation, binaryOk } of results) {
+      for (const { meta, validation, binaryOk, hooksNeutral } of results) {
         renderProviderHeader(section, meta.displayName);
 
         renderCheckItem(section, {
@@ -134,33 +156,58 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
         const { capabilities } = meta;
 
         if (capabilities.costTracking || capabilities.contextWindow) {
-          const slOk = validation.statusLine === 'vibeyard';
+          // SA-P2-1: a Kept foreign statusLine renders the neutral amber tier
+          // with no Fix CTA — Fix would perform the Replace the user declined.
+          const kept = validation.statusLine === 'foreign' && validation.userKeptStatusLine === true;
+          const slOk = validation.statusLine === 'finevibe';
           let slStatus = t('setup.statusLineConfigured');
           if (validation.statusLine === 'missing') slStatus = t('setup.statusLineMissing');
+          else if (kept) slStatus = t('setup.statusLineKept');
           else if (validation.statusLine === 'foreign') slStatus = t('setup.statusLineForeign');
 
           renderCheckItem(section, {
             label: t('setup.statusLineLabel'),
             description: t('setup.statusLineDescription'),
             ok: slOk,
+            kept,
             statusText: slStatus,
-            onFix: slOk ? undefined : () => fixAndRerender(meta.id),
+            onFix: slOk || kept ? undefined : () => fixAndRerender(meta.id),
           });
         }
 
         if (capabilities.hookStatus) {
-          const hooksOk = validation.hooks === 'complete';
-          let hooksStatus = t('setup.hooksComplete');
-          if (validation.hooks === 'missing') hooksStatus = t('setup.hooksMissing');
-          else if (validation.hooks === 'partial') hooksStatus = t('setup.hooksPartial');
+          const projectScoped = meta.capabilities.hookScope === 'project';
+          const activeProject = ctx.getActiveProject();
+          const hooksOk = hooksNeutral || validation.hooks === 'complete';
+          if (hooksNeutral) {
+            // No project open for a project-scope provider: neutral tier, no
+            // Fix — there is no project to install into from here.
+            renderCheckItem(section, {
+              label: t('setup.hooksLabel'),
+              description: t('setup.hooksProjectScopedDesc'),
+              ok: true,
+              kept: true,
+              statusText: t('setup.hooksProjectScoped'),
+            });
+          } else {
+            let hooksStatus = t('setup.hooksComplete');
+            if (validation.hooks === 'missing')
+              hooksStatus =
+                projectScoped && activeProject
+                  ? t('setup.hooksMissingProject', { project: activeProject.name })
+                  : t('setup.hooksMissing');
+            else if (validation.hooks === 'partial') hooksStatus = t('setup.hooksPartial');
 
-          renderCheckItem(section, {
-            label: t('setup.hooksLabel'),
-            description: t('setup.hooksDescription'),
-            ok: hooksOk,
-            statusText: hooksStatus,
-            onFix: hooksOk ? undefined : () => fixAndRerender(meta.id),
-          });
+            renderCheckItem(section, {
+              label: t('setup.hooksLabel'),
+              description: t('setup.hooksDescription'),
+              ok: hooksOk,
+              statusText: hooksStatus,
+              onFix: hooksOk
+                ? undefined
+                : () => fixAndRerender(meta.id, projectScoped ? activeProject?.path : undefined),
+            });
+          }
 
           const hookList = document.createElement('div');
           hookList.className = 'setup-hook-details';
@@ -179,7 +226,7 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
           }
           section.appendChild(hookList);
 
-          if (capabilities.costTracking && validation.statusLine !== 'vibeyard' && !hooksOk) {
+          if (capabilities.costTracking && validation.statusLine !== 'finevibe' && !hooksOk) {
             const fixAllRow = document.createElement('div');
             fixAllRow.className = 'setup-fix-all-row';
 

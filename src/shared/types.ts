@@ -1,14 +1,15 @@
 // Shared type definitions used across main, preload, and renderer processes.
 
 import type { TeamDomain } from './team-config.js';
+import type { ShareMode } from './sharing-types.js';
 
 export const ZOOM_MIN = 0.75;
 export const ZOOM_MAX = 2.0;
 
 // --- Provider ---
 
-export type ProviderId = 'claude' | 'codex' | 'copilot' | 'gemini' | 'pi' | 'omp';
-export type PendingPromptTrigger = 'session-start' | 'first-output' | 'startup-arg';
+export type ProviderId = 'claude' | 'codex' | 'copilot' | 'gemini' | 'pi' | 'omp' | 'pi-bolt';
+type PendingPromptTrigger = 'session-start' | 'startup-arg';
 
 /**
  * UI language tag. Defined here (rather than imported from `renderer/i18n.ts`)
@@ -19,7 +20,9 @@ export type Locale = 'en' | 'zh-CN';
 
 /**
  * The session statuses a provider can report through the `.status` channel.
- * `idle` is renderer-only (PTY exited) and never crosses the channel.
+ * `idle` and `stopped` are renderer-only and never cross the channel. `idle` is
+ * not "PTY exited": PTY exit removes the session record, and no production path
+ * calls setIdle.
  */
 export type CliSessionStatus = 'working' | 'waiting' | 'completed' | 'input';
 
@@ -28,6 +31,14 @@ export interface CliProviderCapabilities {
   costTracking: boolean;
   contextWindow: boolean;
   hookStatus: boolean;
+  /**
+   * Where `hookStatus` hooks live: 'user' (default) installs into the user
+   * config dir; 'project' (Copilot) writes `<project>/.github/hooks/` per
+   * project at PTY spawn and deletes them at quit, so a user-scope check is
+   * structurally always 'missing' — Setup validates them against the active
+   * project instead.
+   */
+  hookScope?: 'user' | 'project';
   configReading: boolean;
   shiftEnterNewline: boolean;
   pendingPromptTrigger: PendingPromptTrigger;
@@ -104,7 +115,7 @@ export interface ContextWindowInfo {
 
 // --- Session / State ---
 
-export type SessionType =
+type SessionType =
   | 'mcp-inspector'
   | 'diff-viewer'
   | 'file-reader'
@@ -134,14 +145,26 @@ export interface SessionRecord {
   cost?: CostInfo;
   contextWindow?: ContextWindowInfo;
   remoteHostName?: string;
-  shareMode?: 'readonly' | 'readwrite';
+  shareMode?: ShareMode;
   browserTabUrl?: string;
   /** When true, the browser-tab webview uses an isolated partition that doesn't see imported cookies/passwords. */
   browserIsolated?: boolean;
   /** Persisted: identifies which TeamMember spawned this session, if any. */
   teamMemberId?: string;
+  /** Durable lead-review claim (I3, review 7c3238b9-2): set when the session's
+   * one lifetime on-complete review is claimed, so a restart/resume cannot
+   * re-bill it. Absent = never reviewed. */
+  leadReviewedAt?: number;
   /** Persisted, sticky: which Profile backs this session's CLI config dir. Resume must reuse it. */
   profileId?: string;
+  /**
+   * Set when this session RESUMES a history row: that row's own UI session id.
+   * A FineVibe launch writes its transcript only into that launch's exclusive
+   * dir, so main needs it to resolve the conversation being resumed and spawn
+   * `--session <abs path>`; without it the CLI silently opens a NEW
+   * conversation. Non-Pi-family providers ignore it (main gates on provider).
+   */
+  resumeSourceSessionId?: string;
   /** Transient: initial prompt to inject on first spawn. Not persisted. */
   pendingInitialPrompt?: string;
   /** Transient: system prompt to attach on first spawn. Not persisted (resume must not re-inject). */
@@ -192,7 +215,7 @@ export interface Profile {
   id: string;
   name: string;
   providerId: ProviderId;
-  /** Absolute, resolved config dir (managed under ~/.vibeyard/profiles/<id> or a custom path). */
+  /** Absolute, resolved config dir (managed under ~/.finevibe/profiles/<id> or a custom path). */
   configDir: string;
   /** True when configDir is the auto-managed path; false when the user supplied a custom path. */
   managed: boolean;
@@ -212,13 +235,22 @@ export interface ArchivedSession {
   /** Preserved so a resumed session reuses the same profile config dir (CLAUDE_CONFIG_DIR). */
   profileId?: string;
   /**
-   * 'active' while the owning Vibeyard session is live (history records the
+   * 'active' while the owning FineVibe session is live (history records the
    * session from creation, not only at close); 'closed' (or absent, for
    * entries written before the field existed) after finalization.
    */
   state?: 'active' | 'closed';
   /** Live session id the active entry mirrors; finalization matches on it. */
   liveSessionId?: string;
+  /**
+   * The UI session id whose launch dir holds THIS conversation's transcript.
+   * Needed for Pi/OMP rows launched before the move to the CLI default store
+   * (their transcript lives only in a launch dir): a resumed generation
+   * appends in place to the source transcript, so `liveSessionId` alone points
+   * at an empty dir for a second-generation resume; this chain keeps pointing
+   * at the real one. Absent = the row's own `liveSessionId`.
+   */
+  resumeSourceSessionId?: string;
   cost: {
     totalCostUsd: number;
     totalInputTokens: number;
@@ -250,13 +282,20 @@ export interface DeepSearchResult {
   projectCwd: string;
   snippet: string;
   score: number;
-  /** Title derived from the first user message — fallback when Vibeyard has no name for this session. */
+  /** Title derived from the first user message — fallback when FineVibe has no name for this session. */
   derivedName?: string;
   /** Profile whose config dir holds this transcript, so resume reopens under the right CLAUDE_CONFIG_DIR. */
   profileId?: string;
 }
 
-export interface ProjectInsightsData {
+/** Limits a deep search to one project's transcripts. */
+export interface DeepSearchScope {
+  projectPath: string;
+  /** CLI session ids FineVibe already ties to the project; in scope even if their transcript cwd differs. */
+  cliSessionIds?: string[];
+}
+
+interface ProjectInsightsData {
   initialContextSnapshots: InitialContextSnapshot[];
   dismissed: string[];
 }
@@ -292,6 +331,13 @@ export interface BoardTask {
   tags?: string[];
   createdAt: number;
   updatedAt: number;
+  /** Latest lead-review verdict for this card's session (team-lead-persona-plan M2/I2);
+   * absent = never reviewed. Kept on the card, not looked up by `sessionId`, because the
+   * load path clears `sessionId` (state/persistence.ts) — the consequence: a verdict
+   * routed after a restart must fall back to the card's `cliSessionId`
+   * (lead-review.ts setLeadReview), and re-running a card CLEARS this note
+   * (board-card.ts link sites) — a fresh run carries no inherited verdict. */
+  leadReview?: LeadReviewNote;
 }
 
 export interface TagDefinition {
@@ -299,10 +345,77 @@ export interface TagDefinition {
   color: string;
 }
 
+/** Named cluster of adjacent session tabs in the tab strip. */
+export interface TabGroupRecord {
+  id: string;
+  name: string;
+  /** Member session ids, kept in project.sessions order. */
+  sessionIds: string[];
+  /** Index into the tab-group color palette. */
+  colorIndex: number;
+}
+
 export interface BoardData {
   columns: BoardColumn[];
   tasks: BoardTask[];
   tags?: TagDefinition[];
+  /** Kanban Done-gate (team-lead-persona-plan M2b, increment I4), opt-in per board:
+   * a card whose session has run lands in a `behavior: 'terminal'` column only with a
+   * lead-approved `leadReview` (board-state.ts `isLeadGateBlocked`). Additive: the key
+   * is written ONLY when on (`setLeadGate` deletes it on off), so an old state file has
+   * no gate and a board that never opted in serializes identically to before. The gate
+   * is inert unless the project also has `lead.enabled` — see docs/FEATURES.md §3. */
+  leadGate?: boolean;
+}
+
+/** UTF-8 budget for a lead charter (team-lead-persona-plan M1). The charter
+ * rides a spawn argument in the later injection increment, so the cap is a
+ * byte budget (the argv limit is bytes), not a character count. */
+export const LEAD_CHARTER_MAX_BYTES = 4 * 1024;
+
+/**
+ * Per-project team-lead persona (team-lead-persona-plan M1). Additive: an
+ * absent `lead` is the absent feature — nothing reads it, no behavior change.
+ * `name`/`charter` are snapshots, so persona curation never rewrites a
+ * project behind the user's back.
+ */
+export interface ProjectLead {
+  /** Reference into `personas/<id>.md`; optional (a lead can be name+charter only). */
+  personaId?: string;
+  /** Display name snapshot. */
+  name: string;
+  /** Charter text, capped at LEAD_CHARTER_MAX_BYTES (UTF-8). */
+  charter: string;
+  enabled: boolean;
+  /** M2 review gate; absent means 'off'. */
+  reviewMode?: 'off' | 'on-complete';
+}
+
+/** Display cap for a lead-review summary (I2). Truncated at write time, so the
+ * persisted note is always renderable — the card surface has no paging. */
+export const LEAD_REVIEW_SUMMARY_MAX_CHARS = 400;
+
+/** Verdicts kept on a boardless project (the inspector surface). The write path
+ * keeps the newest N, matching the board growth-cap idiom (board-state.ts). */
+export const LEAD_REVIEW_HISTORY_MAX = 50;
+
+export type LeadReviewVerdict = 'approved' | 'flagged';
+
+/**
+ * Structured lead-review verdict (team-lead-persona-plan M2/I2). Versioned: a
+ * future verdict-shape change bumps `v` and the reader branches, so an old note
+ * in an old state file stays decodable. Producers land in I3 (main, on-complete
+ * review); I2 is the shape + the renderer surface.
+ */
+export interface LeadReviewNote {
+  v: 1;
+  /** The reviewed session, not the reviewing lead. */
+  sessionId: string;
+  verdict: LeadReviewVerdict;
+  /** Lead's summary text, capped at LEAD_REVIEW_SUMMARY_MAX_CHARS. */
+  summary: string;
+  /** When the verdict was produced (epoch ms). */
+  createdAt: number;
 }
 
 export interface ProjectRecord {
@@ -331,6 +444,27 @@ export interface ProjectRecord {
   readinessHistory?: ReadinessSnapshot[];
   overviewLayout?: OverviewLayout;
   githubLastSeen?: Record<string, string>;
+  /** Hover-to-group tab clusters; absent on projects that never grouped anything (no migration needed). */
+  tabGroups?: TabGroupRecord[];
+  /** Sidebar favorite: sorts above non-favorited projects. Absent = not
+   * favorited (old state.json files load unchanged); truthiness of the star, never a tri-state. */
+  favorite?: boolean;
+  /** Team-lead persona (team-lead-persona-plan M1); absent = feature off. */
+  lead?: ProjectLead;
+  /** Lead verdicts for sessions with no board card (team-lead-persona-plan M2/I2) —
+   * the session-inspector surface. Absent = nothing reviewed outside a card. */
+  leadReviews?: LeadReviewNote[];
+}
+
+/**
+ * One legacy `~/.vibeyard/state.json` project offered for one-time import
+ * into the live project list (see src/main/legacy-import.ts).
+ */
+export interface ImportableLegacyProject {
+  name: string;
+  path: string;
+  /** Session count of the legacy entry; shown so the import picker says what a project carries. */
+  sessions: number;
 }
 
 // --- Overview Widgets ---
@@ -403,6 +537,20 @@ export interface SidebarViews {
   activeSessions: boolean;
 }
 
+/**
+ * Which live session statuses count as "active" for the global Active Sessions
+ * sidebar section. One boolean per member of the `SessionStatus` union, so every
+ * status is listable. Absent key ⇒ DEFAULT_ACTIVE_SESSION_STATUSES.
+ */
+export interface ActiveSessionStatuses {
+  working: boolean;
+  waiting: boolean;
+  input: boolean;
+  completed: boolean;
+  idle: boolean;
+  stopped: boolean;
+}
+
 export interface Preferences {
   soundOnSessionWaiting: boolean;
   notificationsDesktop: boolean;
@@ -411,40 +559,70 @@ export interface Preferences {
   insightsEnabled: boolean;
   autoTitleEnabled: boolean;
   confirmCloseWorkingSession: boolean;
+  /**
+   * Kill switch for the on-complete lead review (team-lead-persona-plan M2/I3).
+   * Defaults ON — a project with `lead.enabled && reviewMode: 'on-complete'`
+   * gets its reviews; `false` stops main from spawning any review run at all
+   * (Preferences → General). Verdict SURFACES are unaffected: notes already on
+   * cards/state render, they just stop being produced.
+   */
+  leadReviewsEnabled?: boolean;
   zoomFactor?: number;
   defaultProvider?: ProviderId;
   /** UI language tag. See `Locale` for the supported set. */
   locale?: Locale;
-  /** Per-provider global fallback profile, applied when neither the session nor the project specifies one. */
-  defaultProfiles?: Partial<Record<ProviderId, string>>;
+  /**
+   * Per-provider fallback profile, applied when neither the session nor the
+   * project specifies one.
+   */
+  defaultProfiles?: Record<string, string>;
+  /**
+   * Per-provider default for "Plan mode" on the checkbox-less quick-send
+   * paths (Ask AI / Inspect / Draw / Flow "Send to AI", Kanban create) and
+   * the New Session modal's initial tick. Absent = `true` for plan-capable
+   * providers (the pre-setting behavior — no upgrade surprise); providers
+   * without a verified `planModeArg` are always off regardless
+   * (`isPlanModeSupported` short-circuits, `buildPlanSessionArgs` drops the
+   * flag). Per-provider rows: Preferences → General (`pref-plan-mode-<id>`).
+   */
+  planModeDefaults?: Partial<Record<ProviderId, boolean>>;
   statusLineConsent?: 'granted' | 'declined' | null;
   // The foreign statusLine command the user was asked about when they made
   // the consent decision. Used to detect new conflicts (different command)
   // vs the previously-acknowledged one.
   statusLineConsentCommand?: string | null;
+  // P1-14: per-profile-dir statusLine consent, keyed by settings-guard's
+  // consentDirKey. The default ~/.claude keeps the global fields above; a
+  // profile dir's Keep/Replace never governs another dir (and vice versa).
+  statusLineConsentByDir?: Record<string, { consent: 'granted' | 'declined'; command: string | null }>;
   copyOnSelect?: boolean;
+  /**
+   * Where an Ask AI / new-session send from a file pane or browser tab opens:
+   * 'switch' (absent = default) makes the new session the active tab; 'stay'
+   * runs it in the background and keeps focus on the current tab.
+   */
+  askAiFocus?: 'switch' | 'stay';
+  /**
+   * Root directory for new projects. The Add-project modal pre-fills the path
+   * as `<defaultProjectsFolder>/<name>` while the name is edited, and a git
+   * URL checkout lands at `<defaultProjectsFolder>/<repo>`. Absent/'' = unset:
+   * the free-path behavior (and the checkout browse-folder prompt) is kept.
+   */
+  defaultProjectsFolder?: string;
+  /** Render terminals so RTL runs (Hebrew/Arabic) read in the right direction; see terminal-utils.ts. */
+  bidiTextEnabled?: boolean;
+  /** Show the plan usage limits (5-hour / 7-day, or gateway spend) in the session status bar. */
+  showUsageLimits?: boolean;
   keybindings?: Record<string, string>;
   theme?: 'dark' | 'light';
   readinessExcludedProviders?: ProviderId[];
   sidebarViews?: SidebarViews;
+  activeSessionStatuses?: ActiveSessionStatuses;
   boardCardMetrics?: boolean;
-  /** Model A: start the shared agentmemory engine when Vibeyard launches (start-if-absent; never killed on quit). */
-  agentmemoryAutoStart?: boolean;
+  /** Row 69 (owner decision): true = plain-left forwards to mouse-tracking
+   * TUIs; local selection is Shift+drag (macOS: Option+drag too). */
+  tuiMouseMode?: boolean;
   chromeImport?: ChromeImportSummary;
-}
-
-/** Result of probing the shared agentmemory daemon (see main/agentmemory-manager.ts). */
-export interface AgentmemoryStatus {
-  /** True when the daemon answers its health endpoint (reachable on any HTTP response). */
-  running: boolean;
-  /** agentmemory service version, e.g. "0.9.30" (top-level health field). */
-  serviceVersion?: string;
-  /** Pinned engine version(s) advertised by the daemon's workers, e.g. ["0.11.2"]. */
-  engineVersions?: string[];
-  /** Console (Viewer) URL to open, e.g. "http://localhost:3113". */
-  consoleUrl: string;
-  /** Short health detail / failure reason for the UI (e.g. "healthy", "spawn-failed"). */
-  detail?: string;
 }
 
 // --- Chrome Import ---
@@ -454,7 +632,7 @@ export interface ChromeProfile {
   displayName: string;
 }
 
-export interface ChromeImportSummary {
+interface ChromeImportSummary {
   lastImportedAt: number;
   profileId: string;
   cookieCount: number;
@@ -479,6 +657,12 @@ export interface ChromeImportResult {
   cookieCount: number;
   skippedV11: number;
   errors: string[];
+  /**
+   * Non-fatal problems that did not block the imported cookies — e.g. the
+   * Linux keyring diagnosis (secret-tool missing, `peanuts` fallback)
+   * reported alongside a partial import. Shown next to the summary.
+   */
+  warnings?: string[];
 }
 
 /**
@@ -491,34 +675,69 @@ export interface StartupPrefs {
   zoomFactor: number | null;
 }
 
-export const BROWSER_DEFAULT_PARTITION = 'persist:vibeyard-browser';
+export const BROWSER_DEFAULT_PARTITION = 'persist:finevibe-browser';
 
 // --- Settings Validation ---
 
 export interface SettingsValidationResult {
-  statusLine: 'missing' | 'vibeyard' | 'foreign';
+  statusLine: 'missing' | 'finevibe' | 'foreign';
   hooks: 'missing' | 'complete' | 'partial';
   foreignStatusLineCommand?: string;
+  /** SA-P2-1: statusLine is foreign AND the user's declined consent covers
+   * this exact command — a deliberate Keep, not an issue to fix. */
+  userKeptStatusLine?: boolean;
   hookDetails: Record<string, boolean>;
 }
 
 export interface SettingsWarningData {
   sessionId: string;
+  /** SA-P1-2: the provider the validation was computed from — the Fix
+   * Settings CTA must reinstall THIS provider's settings, not Claude's. */
+  providerId: ProviderId;
   statusLine: SettingsValidationResult['statusLine'];
   hooks: SettingsValidationResult['hooks'];
+  /** P2-127: the profile config dir the validation was computed from;
+   * undefined = the default ~/.claude. The Fix Settings CTA repairs THIS dir. */
+  configDir?: string;
+  /** P2-55/P2-86: the project cwd the validation was computed from;
+   * Copilot's hooks are project-scoped, so the Fix Settings CTA repairs
+   * THIS project (and settings:validate re-checks it), not the user scope. */
+  projectPath?: string;
+  /** The foreign statusLine command, present when statusLine === 'foreign'
+   * (P1-14: the banner's dismissal records a Keep bound to this command). */
+  foreignStatusLineCommand?: string;
 }
 
 export interface StatusLineConflictData {
   foreignCommand: string;
 }
 
+/** Main-window geometry (audit row 79): the shape Electron's
+ * `BrowserWindow.getBounds()` reports and accepts. */
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface PersistedState {
   version: 1;
   projects: ProjectRecord[];
   activeProjectId: string | null;
-  preferences: Preferences;
+  /** Optional at the persistence boundary: a `version: 1` file predating
+   * this field (peer share, hand-edit, downgrade) parses verbatim, so every
+   * loader normalizes it once (`store.ts` on the main side,
+   * `hydrateLoadedState` on the renderer side) and consumers read the
+   * normalized object, never this optional field. */
+  preferences?: Preferences;
   sidebarWidth?: number;
   sidebarCollapsed?: boolean;
+  /** Last window position/size, written by MAIN on the confirmed window close
+   * (`main-window.ts saveWindowBounds`) and read back at window creation
+   * (`restoredWindowBounds`). Main-owned like the consent keys: the renderer
+   * round-trips it verbatim and never writes it. */
+  windowBounds?: WindowBounds;
   lastSeenVersion?: string;
   appLaunchCount?: number;
   starPromptDismissed?: boolean;
@@ -577,9 +796,33 @@ export interface ReadinessSnapshot {
 
 // --- Cost / Context ---
 
+/** One usage window from Claude's statusLine `rate_limits`. `resets_at` is Unix epoch seconds. */
+export interface RateLimitWindow {
+  used_percentage?: number;
+  resets_at?: number;
+}
+
+/**
+ * Claude's statusLine `rate_limits` object: present only for Pro/Max/Ultra
+ * subscribers (or behind a Claude apps gateway with a spend limit), only after
+ * the session's first API response, and each window may be independently absent.
+ */
+export interface RateLimitsData {
+  five_hour?: RateLimitWindow;
+  seven_day?: RateLimitWindow;
+  spend_limit?: RateLimitWindow & { used_usd?: number; limit_usd?: number; period?: string };
+}
+
+/** Work that outlives a Claude turn (a backgrounded shell, a monitor...), as reported by the Stop hook. */
+export interface BackgroundTask {
+  type: string;
+  description: string;
+}
+
 export interface CostData {
   cost: { total_cost_usd: number; total_duration_ms: number; total_api_duration_ms: number };
   model?: string;
+  rate_limits?: RateLimitsData;
   context_window: {
     total_input_tokens: number;
     total_output_tokens: number;
@@ -627,7 +870,7 @@ export type InspectorEventType =
   | 'pre_compact' | 'post_compact'
   | 'session_end'
   | 'task_created' | 'task_completed'
-  | 'worktree_create' | 'worktree_remove'
+  | 'worktree_remove'
   | 'cwd_changed' | 'file_changed' | 'config_change'
   | 'elicitation' | 'elicitation_result'
   | 'instructions_loaded'
@@ -645,9 +888,7 @@ export interface InspectorEvent {
   context_snapshot?: { total_tokens: number; context_window_size: number; used_percentage: number };
   // Copied verbatim from the hook payload by INSPECTOR_FIELDS in claude-cli.ts.
   // Keep the two lists in step — a name here with no counterpart there is dead.
-  tool_use_id?: string;
   duration_ms?: number;
-  is_interrupt?: boolean;
   agent_id?: string;
   agent_type?: string;
   agent_transcript_path?: string;
@@ -656,30 +897,27 @@ export interface InspectorEvent {
   message?: string;
   title?: string;
   notification_type?: string;
-  source?: string;
   model?: string;
   reason?: string;
   error_details?: string;
-  trigger?: string;
   task_id?: string;
   task_subject?: string;
-  task_description?: string;
-  team_name?: string;
   teammate_name?: string;
   worktree_path?: string;
   file_path?: string;
   event?: string;
   new_cwd?: string;
-  old_cwd?: string;
-  load_reason?: string;
-  memory_type?: string;
   mcp_server_name?: string;
   /** Elicitation discriminator: 'form' | 'url'. */
   mode?: string;
   action?: string;
-  elicitation_id?: string;
-  content?: string;
-  url?: string;
+  /**
+   * C2R-02: monotonic ingestion id, stamped by session-inspector-state's
+   * addEvents. The retention array rotates in place at the 2000-event cap,
+   * so an array index is not a stable identity; the timeline's expandable
+   * row keys and its rotation guard use this instead.
+   */
+  seq?: number;
 }
 
 export interface ToolUsageStats {
@@ -705,14 +943,14 @@ export interface McpResult {
 
 // --- Usage Stats ---
 
-export interface StatsDailyActivity {
+interface StatsDailyActivity {
   date: string;
   messageCount: number;
   sessionCount: number;
   toolCallCount: number;
 }
 
-export interface StatsModelUsage {
+interface StatsModelUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadInputTokens: number;
@@ -790,4 +1028,27 @@ export type ClipboardPastePayload = {
   imagePath: string | null;
   /** False only for a truly empty clipboard; any other untranslated flavor forwards Ctrl+V. */
   hasContent: boolean;
+  /** P4: true when main cut the text at the 8 Mi paste bound — a visible truncation the renderer must surface. */
+  textTruncated?: boolean;
 };
+
+/** One disk-space reading for the volume that hosts app userData. Emitted
+ * by the disk-health preflight (src/main/disk-health.ts) on state
+ * transitions only, and served on `disk-health:get` for the renderer. */
+export type DiskHealth = { state: 'ok' | 'low' | 'unknown'; availableBytes?: number; checkedAt: string };
+
+/**
+ * One runtime sample from main (`src/main/boot-timing.ts`), pushed to the
+ * renderer's debug ring every `PERF_SAMPLE_INTERVAL_MS`. Bytes are Node
+ * `process.memoryUsage()` values; `resources` is the live libuv handle count
+ * (`process.getActiveResourcesInfo().length`) — the watcher/timer/socket
+ * total the performance doc asked to have measured.
+ */
+export interface PerfStats {
+  ms: number;
+  rss: number;
+  heapUsed: number;
+  external: number;
+  resources: number;
+  windows: number;
+}

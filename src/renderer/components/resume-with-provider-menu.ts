@@ -1,5 +1,6 @@
 import type { ProviderId } from '../../shared/types.js';
 import { getProviderAvailabilitySnapshot } from '../provider-availability.js';
+import { t } from '../i18n.js';
 
 /**
  * Build context-menu items for "Resume with <other provider>".
@@ -22,7 +23,7 @@ export function buildResumeWithProviderItems(
   for (const p of others) {
     const item = document.createElement('div');
     item.className = 'tab-context-menu-item';
-    item.textContent = `Resume with ${p.displayName}`;
+    item.textContent = t('session.history.resumeWithProvider', { provider: p.displayName });
     item.addEventListener('click', (e) => {
       e.stopPropagation();
       onPick(p.id);

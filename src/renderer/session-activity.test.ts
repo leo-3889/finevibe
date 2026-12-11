@@ -5,7 +5,12 @@ import {
   setIdle,
   removeSession,
   getStatus,
+  noteInspectorEvents,
   onChange,
+  setBackgroundTasks,
+  getBackgroundTasks,
+  showsBackgroundWork,
+  onBackgroundChange,
   _resetForTesting,
 } from './session-activity';
 
@@ -34,9 +39,15 @@ describe('setHookStatus', () => {
     expect(getStatus('s1')).toBe('working');
   });
 
-  it('ignores hook events for unknown sessions', () => {
+  it('keeps the first status of a session that has not spawned yet', () => {
+    // Reversed 2026-12-06. The old contract dropped any event for an unregistered
+    // id ("ignore events for sessions not managed by FineVibe"), but the only caller
+    // gates on `appState.hasSession` (renderer/index.ts onHookStatus), so an
+    // unregistered id means "real session, PTY not started yet" - and that is exactly
+    // where the FIRST status of a restored tab or an in-flight spawn was lost. A
+    // genuinely unknown id cannot reach here.
     setHookStatus('s1', 'working');
-    expect(getStatus('s1')).toBe('idle');
+    expect(getStatus('s1')).toBe('working');
   });
 
   it('sets completed status', () => {
@@ -92,7 +103,16 @@ describe('notifyInterrupt', () => {
     expect(getStatus('s1')).toBe('waiting');
   });
 
-  it('does nothing when not in working state', () => {
+  // Esc on a permission prompt / AskUserQuestion / ExitPlanMode ends the turn
+  // with no Stop or PostToolUse, so the interrupt is the only way out of 'input'.
+  it('clears a pending input prompt', () => {
+    initSession('s1');
+    setHookStatus('s1', 'input', 'PreToolUse');
+    notifyInterrupt('s1');
+    expect(getStatus('s1')).toBe('waiting');
+  });
+
+  it('does nothing when not in working or input state', () => {
     initSession('s1');
     notifyInterrupt('s1');
     expect(getStatus('s1')).toBe('waiting');
@@ -104,7 +124,7 @@ describe('notifyInterrupt', () => {
 
   it('does nothing for unknown session', () => {
     notifyInterrupt('unknown'); // should not throw
-    expect(getStatus('unknown')).toBe('idle');
+    expect(getStatus('unknown')).toBe('stopped');
   });
 
   it('ignores stale working hooks after interrupt', () => {
@@ -127,6 +147,23 @@ describe('notifyInterrupt', () => {
     // User submits a new prompt — should clear interrupted and transition to working
     setHookStatus('s1', 'working', 'UserPromptSubmit');
     expect(getStatus('s1')).toBe('working');
+  });
+
+  it('lets polled (Transcript) working override interrupted state', () => {
+    // pi/pi-bolt/omp have no UserPromptSubmit hook: the polled tail re-emitting
+    // 'working' after an append IS the new-prompt signal and must refresh.
+    initSession('s1');
+    setHookStatus('s1', 'working');
+    notifyInterrupt('s1');
+    expect(getStatus('s1')).toBe('waiting');
+
+    setHookStatus('s1', 'working', 'Transcript');
+    expect(getStatus('s1')).toBe('working');
+
+    // A fresh interrupt still wins; stale non-polled 'working' hooks stay swallowed.
+    notifyInterrupt('s1');
+    setHookStatus('s1', 'working', 'PostToolUse');
+    expect(getStatus('s1')).toBe('waiting');
   });
 
   it('clears interrupted flag on non-working hook status', () => {
@@ -160,7 +197,7 @@ describe('setIdle', () => {
     setIdle('unknown'); // must not throw
     // No entry is created for the unknown id: it keeps resolving to the
     // default idle status.
-    expect(getStatus('unknown')).toBe('idle');
+    expect(getStatus('unknown')).toBe('stopped');
     // Surviving state untouched: a stray setIdle must not sweep live rows.
     expect(getStatus('s1')).toBe('working');
     // No spurious change event for a session that does not exist.
@@ -169,8 +206,10 @@ describe('setIdle', () => {
 });
 
 describe('getStatus', () => {
-  it('returns idle for unknown session', () => {
-    expect(getStatus('unknown')).toBe('idle');
+  it('returns stopped for a session with no state entry', () => {
+    // 'stopped' means "never started in this run"; `idle` is reserved for a PTY
+    // that exited (setIdle), so the two are no longer the same glyph.
+    expect(getStatus('unknown')).toBe('stopped');
   });
 });
 
@@ -179,7 +218,7 @@ describe('removeSession', () => {
     initSession('s1');
     setHookStatus('s1', 'working');
     removeSession('s1');
-    expect(getStatus('s1')).toBe('idle'); // defaults to idle when not found
+    expect(getStatus('s1')).toBe('stopped'); // no entry left: never started, not idle
   });
 
   it('does nothing for unknown session', () => {
@@ -280,5 +319,139 @@ describe('Stop-resolved-working fallback', () => {
     setIdle('s1');
     vi.advanceTimersByTime(10 * 60 * 1000);
     expect(getStatus('s1')).toBe('idle');
+  });
+});
+
+// The tick (✓) is a lie while the session is still waiting on children: the
+// glyph must stay '…' until the last subagent stops, on every surface, because
+// every surface reads this module's status.
+describe('in-flight subagents suppress completed', () => {
+  const ev = (type: string, agent_id?: string) =>
+    ({ type, timestamp: 0, hookEvent: '', agent_id } as never);
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('holds completed while a subagent runs and releases it on stop', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working', 'UserPromptSubmit');
+    noteInspectorEvents('s1', [ev('subagent_start', 'A')]);
+    setHookStatus('s1', 'completed', 'Transcript');
+    expect(getStatus('s1')).toBe('working');
+
+    noteInspectorEvents('s1', [ev('subagent_stop', 'A')]);
+    expect(getStatus('s1')).toBe('completed');
+  });
+
+  it('waits for every child in a parallel batch', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working');
+    noteInspectorEvents('s1', [ev('subagent_start', 'A'), ev('subagent_start', 'B')]);
+    setHookStatus('s1', 'completed');
+    noteInspectorEvents('s1', [ev('subagent_stop', 'A')]);
+    expect(getStatus('s1')).toBe('working');
+    noteInspectorEvents('s1', [ev('subagent_stop', 'B')]);
+    expect(getStatus('s1')).toBe('completed');
+  });
+
+  it('a lost SubagentStop cannot wedge the session: the backstop completes it', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working');
+    noteInspectorEvents('s1', [ev('subagent_start', 'A')]);
+    setHookStatus('s1', 'completed');
+    vi.advanceTimersByTime(10 * 60 * 1000);
+    expect(getStatus('s1')).toBe('completed');
+  });
+
+  it('a parent stop event clears a stale child set', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working');
+    noteInspectorEvents('s1', [ev('subagent_start', 'A')]);
+    noteInspectorEvents('s1', [ev('stop')]);
+    setHookStatus('s1', 'completed');
+    expect(getStatus('s1')).toBe('completed');
+  });
+
+  it('is scoped per session and cleared on init/idle/remove', () => {
+    initSession('s1');
+    initSession('s2');
+    setHookStatus('s1', 'working');
+    setHookStatus('s2', 'working');
+    noteInspectorEvents('s1', [ev('subagent_start', 'A')]);
+
+    setHookStatus('s2', 'completed');
+    expect(getStatus('s2')).toBe('completed');
+
+    setIdle('s1');
+    setHookStatus('s1', 'working');
+    setHookStatus('s1', 'completed');
+    expect(getStatus('s1')).toBe('completed');
+  });
+});
+
+describe('background tasks', () => {
+  const shell = { type: 'shell', description: 'npm run dev' };
+
+  it('marks background work only once the turn is over', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working');
+    setBackgroundTasks('s1', [shell]);
+    expect(showsBackgroundWork('s1')).toBe(false);
+    setHookStatus('s1', 'completed', 'Stop');
+    expect(showsBackgroundWork('s1')).toBe(true);
+    expect(getBackgroundTasks('s1')).toEqual([shell]);
+  });
+
+  it('hides the previous turn\'s list once a new turn asks for input or is interrupted', () => {
+    initSession('s1');
+    setHookStatus('s1', 'completed', 'Stop');
+    setBackgroundTasks('s1', [shell]);
+    setHookStatus('s1', 'working', 'UserPromptSubmit');
+    setHookStatus('s1', 'input', 'PermissionRequest');
+    expect(showsBackgroundWork('s1')).toBe(false);
+    notifyInterrupt('s1');
+    expect(showsBackgroundWork('s1')).toBe(false);
+  });
+
+  it('clears on an empty list, notifying only on change', () => {
+    initSession('s1');
+    setHookStatus('s1', 'completed', 'Stop');
+    const cb = vi.fn();
+    onBackgroundChange(cb);
+    setBackgroundTasks('s1', [shell]);
+    setBackgroundTasks('s1', [{ ...shell }]);
+    expect(cb).toHaveBeenCalledTimes(1);
+    setBackgroundTasks('s1', []);
+    expect(cb).toHaveBeenCalledTimes(2);
+    expect(getBackgroundTasks('s1')).toEqual([]);
+  });
+
+  it('stays quiet about changes nobody can see mid-turn', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working');
+    const cb = vi.fn();
+    onBackgroundChange(cb);
+    setBackgroundTasks('s1', [shell]);
+    expect(cb).not.toHaveBeenCalled();
+    expect(getBackgroundTasks('s1')).toEqual([shell]);
+  });
+
+  it('drops the work when the CLI exits, and ignores unknown sessions', () => {
+    initSession('s1');
+    setHookStatus('s1', 'completed', 'Stop');
+    setBackgroundTasks('s1', [shell]);
+    setIdle('s1');
+    expect(getBackgroundTasks('s1')).toEqual([]);
+    expect(showsBackgroundWork('s1')).toBe(false);
+
+    setBackgroundTasks('ghost', [shell]);
+    expect(getBackgroundTasks('ghost')).toEqual([]);
+  });
+
+  it('starts empty for a re-initialised session', () => {
+    initSession('s1');
+    setBackgroundTasks('s1', [shell]);
+    initSession('s1');
+    expect(getBackgroundTasks('s1')).toEqual([]);
   });
 });

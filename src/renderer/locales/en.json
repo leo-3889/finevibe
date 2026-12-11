@@ -6,6 +6,7 @@
   },
   "preferences": {
     "title": "Preferences",
+    "applyHint": "✓ Some settings apply immediately",
     "cancel": "Cancel",
     "done": "Done"
   },
@@ -16,21 +17,36 @@
     "desktopNotifications": "Desktop notifications when sessions need attention",
     "recordSessionHistory": "Record session history when sessions close",
     "showInsightAlerts": "Show insight alerts",
-    "autoNameSessions": "Auto-name sessions from the CLI's session title (Claude only)",
+    "autoNameSessions": "Auto-name sessions from the CLI's session title (Claude, OMP, Pi, Pi-Bolt)",
     "confirmClosingActiveSession": "Confirm closing an active session",
-    "copyOnSelect": "Copy on select"
+    "copyOnSelect": "Copy on select",
+    "tuiMouseMode": "TUI mouse mode (left-click goes to the app; Shift+drag selects)",
+    "leadReviews": "Lead reviews: on session completion, the project lead runs one hidden review of the session (projects with a lead and review mode on-complete)",
+    "askAiFocus": "Ask AI opens the new session in",
+    "askAiFocusSwitch": "a new focused tab",
+    "askAiFocusStay": "the background — keep my tab",
+    "planModeHeading": "Plan mode by default for quick AI sessions",
+    "defaultProjectsFolder": "Default projects folder",
+    "defaultProjectsFolderPlaceholder": "Folder new projects are created in",
+    "defaultProjectsFolderClear": "Clear"
   },
   "appearance": {
     "theme": "Theme",
     "themeDark": "Dark",
     "themeLight": "Light",
     "zoom": "Zoom",
+    "terminal": "Terminal",
+    "bidiText": "Bidirectional text (Hebrew/Arabic)",
+    "bidiTextDesc": "Renders terminals without GPU acceleration so right-to-left text reads in the correct direction. Slower on heavy output, and text selection may highlight the wrong characters inside RTL runs.",
+    "usageLimits": "Show plan usage limits in the status bar",
+    "usageLimitsDesc": "Shows how much of your 5-hour and 7-day Claude limits you have used (or a gateway spend limit). Appears for Pro, Max and Ultra plans once a session has had its first reply.",
     "sidebarViews": "Sidebar Views",
     "fileTree": "Project File Tree",
     "gitPanel": "Git Panel",
     "sessionHistory": "Session History",
     "discussions": "Discussions",
     "activeSessions": "Active Sessions",
+    "activeSessionStatuses": "Active Session Statuses",
     "board": "Board",
     "showMetricsOnCards": "Show metrics on cards"
   },
@@ -39,6 +55,8 @@
     "defaultProfileOption": "Default",
     "profileTooltip": "Coding tool and default profile",
     "removeProjectTooltip": "Remove project",
+    "addFavoriteTooltip": "Mark project as favorite",
+    "removeFavoriteTooltip": "Remove project from favorites",
     "overview": "Overview",
     "kanban": "Kanban",
     "sessions": "Sessions",
@@ -50,17 +68,37 @@
       "nameLabel": "Name",
       "namePlaceholder": "My Project",
       "pathLabel": "Path",
-      "pathPlaceholder": "/path/to/project",
+      "urlPlaceholder": "Existing directory — or paste a GitHub/Codeberg URL",
       "browseButton": "Browse",
       "defaultProfileLabel": "Default profile",
-      "directoryNotExist": "Directory does not exist"
+      "directoryNotCreated": "Could not create the directory",
+      "checkoutAndCreate": "Checkout and create",
+      "selectButton": "Select",
+      "cloning": "Cloning…",
+      "cloneFailed": "Clone failed"
+    },
+    "remoteBrowser": {
+      "title": "Browse {name}",
+      "up": "Up one level",
+      "loading": "Loading…",
+      "empty": "No subfolders",
+      "error": "Cannot list this folder"
     },
     "projectSettings": {
       "title": "Project Settings",
-      "defaultProfileLabel": "Default profile"
+      "defaultProfileLabel": "Default profile",
+      "leadEnabledLabel": "Team lead",
+      "leadPersonaLabel": "Lead persona",
+      "leadPersonaNone": "No persona",
+      "leadNameLabel": "Lead name",
+      "leadNamePlaceholder": "Tech Lead",
+      "leadNameDefault": "Team Lead",
+      "leadCharterLabel": "Charter",
+      "leadCharterPlaceholder": "What this lead is accountable for in this project (max 4 KiB)",
+      "leadCharterTooLong": "Charter is {size} bytes; the cap is {max} bytes."
     },
     "removeConfirm": {
-      "withDataMessage": "Remove project \"{name}\"? This will delete {parts} from Vibeyard. No files on disk will be affected.",
+      "withDataMessage": "Remove project \"{name}\"? This will delete {parts} from FineVibe. No files on disk will be affected.",
       "emptyMessage": "Remove project \"{name}\"? No files on disk will be affected.",
       "title": "Remove project",
       "confirmLabel": "Remove",
@@ -75,8 +113,8 @@
       "title": "Active Sessions"
     },
     "discussions": {
-      "tooltip": "Vibeyard Discussions",
-      "title": "Vibeyard Discussions",
+      "tooltip": "FineVibe Discussions",
+      "title": "FineVibe Discussions",
       "description": "Join the conversation about coding with AI"
     }
   },
@@ -84,6 +122,7 @@
     "tooltip": {
       "statusPrefix": "Status: {status}",
       "sessionPrefix": "Session: {cliSessionId}",
+      "background": "{count} background task(s) still running",
       "diff": "Diff: {name}",
       "mcpInspector": "MCP Inspector",
       "file": "File: {name}",
@@ -100,9 +139,18 @@
       "team": "{name} - Team"
     },
     "shareIndicatorTooltip": "Sharing",
+    "leadBadge": "LEAD",
+    "leadBadgeTooltip": "Team lead: {name}",
     "closeTooltip": "Close session",
+    "scrollLeftTooltip": "Scroll tabs left",
+    "scrollRightTooltip": "Scroll tabs right",
     "newSession": {
       "defaultName": "Session {num}"
+    },
+    "group": {
+      "defaultName": "Group {num}",
+      "tooltip": "{name} · {count} tabs",
+      "renameTooltip": "Rename group"
     },
     "moreMenu": {
       "swarmLayoutActive": "Swarm Layout ✓",
@@ -116,14 +164,23 @@
       "argumentsLabel": "Arguments",
       "argumentsPlaceholder": "e.g. --model sonnet",
       "keepArgsLabel": "Keep args for future sessions",
+      "planModeLabel": "Plan mode",
+      "planModeUnsupportedTooltip": "Provider does not support plan mode",
       "envLabel": "Environment Variables",
       "envPlaceholder": "KEY=VALUE (one per line)",
       "keepEnvLabel": "Keep env vars for future sessions",
       "providerLabel": "Provider",
       "providerNotInstalled": "{name} (not installed)",
       "profileLabel": "Profile",
+      "personaLabel": "Team Persona",
+      "personaNone": "None",
+      "personaNotCapable": "{name} can't run team personas",
+      "personaPinNote": "{name} is pinned to {provider}; the pinned backend wins at launch.",
+      "promptLabel": "Prompt",
+      "promptPlaceholder": "Add a custom prompt for this persona…",
       "title": "New Session",
-      "envError": "Use KEY=VALUE — invalid line: {line}"
+      "envError": "Use KEY=VALUE — invalid line: {line}",
+      "envOwnedError": "{keys} — owned by the pinned provider profile and ignored at launch. Remove the line(s); use the Profile field to choose a profile or config directory."
     },
     "newMcpInspector": {
       "defaultName": "Inspector {num}"
@@ -157,7 +214,9 @@
       "copyCliSessionId": "Copy CLI Session ID",
       "copyInternalId": "Copy Internal ID",
       "closeInspector": "Close Inspector",
-      "inspect": "Inspect"
+      "inspect": "Inspect",
+      "renameGroup": "Rename Group",
+      "ungroup": "Ungroup"
     },
     "board": {
       "deleteTag": "Delete Tag"
@@ -178,6 +237,16 @@
     "title": "Board",
     "helpTooltip": "About the board",
     "helpAriaLabel": "About the board",
+    "settingsTooltip": "Board settings",
+    "settingsAriaLabel": "Board settings",
+    "settings": {
+      "leadGate": "Require lead approval for Done",
+      "leadGateNeedsLead": "Require lead approval for Done (enable the project lead first)"
+    },
+    "leadGate": {
+      "refusalFlagged": "The lead flagged this run — the card stays out of Done.",
+      "refusalUnreviewed": "No lead review yet — the lead gate keeps this card out of Done."
+    },
     "searchPlaceholder": "Search tasks",
     "newTaskButton": "New task",
     "filterLabel": "Filter",
@@ -209,7 +278,8 @@
       "waiting": "Waiting",
       "idle": "Idle",
       "done": "Done",
-      "input": "Input"
+      "input": "Input",
+      "stopped": "Stopped"
     },
     "card": {
       "untitledFallback": "Untitled",
@@ -220,7 +290,10 @@
       "costTooltip": "Cache read: {read} · Cache create: {create} · Duration: {dur}s · API: {apiDur}s",
       "costTooltipArchived": "Archived · Duration: {dur}s",
       "tokenTooltip": "{input} in / {output} out",
-      "contextTooltip": "Context: {total} / {window} tokens"
+      "contextTooltip": "Context: {total} / {window} tokens",
+      "reviewApproved": "Lead approved",
+      "reviewFlagged": "Lead flagged",
+      "reviewTooltip": "Lead review · {when} · {summary}"
     },
     "deleteTaskTitle": "Delete Task",
     "deleteTaskMessage": "Are you sure you want to delete \"{label}\"? This cannot be undone.",
@@ -343,7 +416,8 @@
       "confirmEdit": "Save",
       "nameRequired": "Name is required",
       "roleRequired": "Role is required",
-      "systemPromptRequired": "System prompt is required"
+      "systemPromptRequired": "System prompt is required",
+      "systemPromptTooLong": "System prompt is too long (max {limit})"
     },
     "picker": {
       "title": "Browse team members",
@@ -384,6 +458,10 @@
     "editLayoutButton": "Edit layout",
     "editLayoutTooltip": "Toggle drag and resize",
     "doneEditingButton": "Done editing",
+    "github": {
+      "markAllRead": "Mark all GitHub items in this project read",
+      "markAllReadTooltip": "Marks every unread GitHub item in this project as read — pull requests and issues, including the other GitHub widget's list."
+    },
     "sessionsSettings": {
       "title": "Sessions Settings",
       "limitLabel": "Max recent sessions",
@@ -415,49 +493,121 @@
       "View": "View",
       "Browser": "Browser"
     },
-    "new-session": { "label": "New Session" },
-    "new-session-alt": { "label": "New Session (Alt)" },
-    "new-project": { "label": "New Project" },
-    "goto-session-1": { "label": "Go to Session 1" },
-    "goto-session-2": { "label": "Go to Session 2" },
-    "goto-session-3": { "label": "Go to Session 3" },
-    "goto-session-4": { "label": "Go to Session 4" },
-    "goto-session-5": { "label": "Go to Session 5" },
-    "goto-session-6": { "label": "Go to Session 6" },
-    "goto-session-7": { "label": "Go to Session 7" },
-    "goto-session-8": { "label": "Go to Session 8" },
-    "goto-session-9": { "label": "Go to Session 9" },
-    "next-session": { "label": "Next Session" },
-    "prev-session": { "label": "Previous Session" },
-    "tab-back": { "label": "Back (Tab History)" },
-    "tab-forward": { "label": "Forward (Tab History)" },
-    "toggle-sidebar": { "label": "Toggle Sidebar" },
-    "toggle-split": { "label": "Toggle Split Mode" },
-    "project-terminal": { "label": "Project Terminal" },
-    "project-terminal-alt": { "label": "Project Terminal (Alt)" },
-    "debug-panel": { "label": "Debug Panel" },
-    "git-panel": { "label": "Git Panel" },
-    "quick-open": { "label": "Quick Open File" },
-    "session-search": { "label": "Search All Sessions" },
-    "find-in-terminal": { "label": "Find" },
-    "goto-line": { "label": "Go to Line" },
-    "help": { "label": "Help" },
-    "close-session": { "label": "Close Session" },
-    "toggle-inspector": { "label": "Toggle Session Inspector" },
-    "zoom-in": { "label": "Zoom In" },
-    "zoom-out": { "label": "Zoom Out" },
-    "zoom-reset": { "label": "Reset Zoom" },
-    "browser-reload": { "label": "Reload Page" },
-    "browser-hard-reload": { "label": "Hard Reload (Bypass Cache)" }
+    "new-session": {
+      "label": "New Session"
+    },
+    "new-session-alt": {
+      "label": "New Session (Alt)"
+    },
+    "new-project": {
+      "label": "New Project"
+    },
+    "goto-session-1": {
+      "label": "Go to Session 1"
+    },
+    "goto-session-2": {
+      "label": "Go to Session 2"
+    },
+    "goto-session-3": {
+      "label": "Go to Session 3"
+    },
+    "goto-session-4": {
+      "label": "Go to Session 4"
+    },
+    "goto-session-5": {
+      "label": "Go to Session 5"
+    },
+    "goto-session-6": {
+      "label": "Go to Session 6"
+    },
+    "goto-session-7": {
+      "label": "Go to Session 7"
+    },
+    "goto-session-8": {
+      "label": "Go to Session 8"
+    },
+    "goto-session-9": {
+      "label": "Go to Session 9"
+    },
+    "next-session": {
+      "label": "Next Session"
+    },
+    "prev-session": {
+      "label": "Previous Session"
+    },
+    "tab-back": {
+      "label": "Back (Tab History)"
+    },
+    "tab-forward": {
+      "label": "Forward (Tab History)"
+    },
+    "toggle-sidebar": {
+      "label": "Toggle Sidebar"
+    },
+    "toggle-split": {
+      "label": "Toggle Split Mode"
+    },
+    "project-terminal": {
+      "label": "Project Terminal"
+    },
+    "project-terminal-alt": {
+      "label": "Project Terminal (Alt)"
+    },
+    "debug-panel": {
+      "label": "Debug Panel"
+    },
+    "git-panel": {
+      "label": "Git Panel"
+    },
+    "quick-open": {
+      "label": "Quick Open File"
+    },
+    "session-search": {
+      "label": "Search All Sessions"
+    },
+    "find-in-terminal": {
+      "label": "Find"
+    },
+    "goto-line": {
+      "label": "Go to Line"
+    },
+    "help": {
+      "label": "Help"
+    },
+    "close-session": {
+      "label": "Close Session"
+    },
+    "toggle-inspector": {
+      "label": "Toggle Session Inspector"
+    },
+    "zoom-in": {
+      "label": "Zoom In"
+    },
+    "zoom-out": {
+      "label": "Zoom Out"
+    },
+    "zoom-reset": {
+      "label": "Reset Zoom"
+    },
+    "reload-main-window": {
+      "label": "Reload Main Window"
+    },
+    "browser-reload": {
+      "label": "Reload Page"
+    },
+    "browser-hard-reload": {
+      "label": "Hard Reload (Bypass Cache)"
+    }
   },
   "profiles": {
     "heading": "CLI profiles",
     "description": "Each profile runs a CLI against its own config directory, isolating login, settings, and history — handy for separate work and personal licenses.",
     "descriptionClaude": "Claude Code: the profile's config dir is injected as CLAUDE_CONFIG_DIR. After creating a profile, start a session with it and run /login once to sign in.",
     "descriptionPi": "Pi: the profile's config dir is injected as PI_CODING_AGENT_DIR. Set up auth and models in that config directory after creating the profile.",
+    "descriptionPiBolt": "Pi-Bolt: a Pi fork compiled from Pi. The profile's config dir is injected as PI_CODING_AGENT_DIR (the same agent dir mechanism as Pi). Make sure the pi-bolt CLI is installed, then set up auth and models in that config directory after creating the profile.",
     "descriptionOmp": "Oh my Pi: the profile's config dir is injected as PI_CODING_AGENT_DIR (the same omp agent dir mechanism as Pi). Make sure the omp CLI is installed, then set up auth and models in that config directory after creating the profile.",
     "keychainUnsupported": "This version of Claude Code{version} stores every login under a single macOS keychain entry, so profiles can't keep accounts separate. Update Claude Code to create and use profiles.",
-    "keychainUnknown": "Vibeyard can't yet confirm this Claude Code build isolates profile logins in the macOS keychain. Sign in to a profile once and isolation will be verified automatically.",
+    "keychainUnknown": "FineVibe can't yet confirm this Claude Code build isolates profile logins in the macOS keychain. Sign in to a profile once and isolation will be verified automatically.",
     "empty": "No profiles yet.",
     "tagManaged": "managed",
     "tagCustom": "custom",
@@ -485,6 +635,15 @@
     "fixButton": "Fix",
     "fixingButton": "Fixing…",
     "checking": "Checking configuration…",
+    "remoteScopeDesc": "Checks run live on “{host}” over its SSH lane.",
+    "enrollFirstLabel": "Enroll this host first",
+    "enrollFirstDesc": "FineVibe can’t run checks on “{host}” (status: {status}). Enroll it from the sidebar Hosts tab.",
+    "remoteNotFoundHelp": "{binaryName} was not found on “{host}”. Install the CLI there, then re-check.",
+    "recheckButton": "Re-check",
+    "settingsSyncLabel": "Settings sync",
+    "settingsSyncRemoteDesc": "Status line and hooks live on the host; FineVibe pushes them via Settings sync (sidebar → Hosts).",
+    "settingsSyncOn": "Synced",
+    "settingsSyncOff": "Not synced",
     "binaryDescription": "The {binaryName} binary must be installed for sessions to work.",
     "installed": "Installed",
     "notFound": "Not found",
@@ -492,14 +651,34 @@
     "statusLineConfigured": "Configured",
     "statusLineMissing": "Not configured",
     "statusLineForeign": "Overwritten by another tool",
+    "statusLineKept": "Kept your choice",
     "statusLineLabel": "Status Line",
     "statusLineDescription": "Required for cost tracking and context window monitoring.",
     "hooksComplete": "All hooks installed",
     "hooksMissing": "No hooks installed",
+    "hooksMissingProject": "No hooks installed in {project}",
     "hooksPartial": "Some hooks missing",
+    "hooksProjectScoped": "Per-project",
+    "hooksProjectScopedDesc": "Installed per project when a session starts; open a project to check or install.",
     "hooksLabel": "Session Hooks",
     "hooksDescription": "Required for session activity tracking.",
     "fixAllButton": "Fix All"
+  },
+  "statuslineConflict": {
+    "title": "Settings Conflict",
+    "intro": "Claude Code already has a <strong>statusLine</strong> setting configured by another tool.",
+    "currentLabel": "Current statusLine",
+    "warning": "FineVibe needs its own statusLine for cost tracking and context window monitoring. If you keep the current statusLine, these features will be unavailable.",
+    "keepButton": "Keep current statusLine",
+    "replaceButton": "Use FineVibe statusLine"
+  },
+  "settingsGuard": {
+    "bothMissing": "FineVibe settings are missing from {provider}. Cost tracking and session activity may not work.",
+    "statusLineForeign": "Another tool has overwritten FineVibe's statusLine setting. Cost tracking is unavailable.",
+    "statusLineMissing": "Cost tracking is unavailable \u2014 FineVibe's statusLine setting is not configured in {provider}.",
+    "hooksMissing": "Some session tracking hooks are missing from {provider} settings. Activity tracking may not work.",
+    "fixButton": "Fix Settings",
+    "fixingButton": "Fixing\u2026"
   },
   "help": {
     "tabStatusDot": "Tab Status Dot",
@@ -513,7 +692,9 @@
       "input": "Input",
       "inputDesc": "Claude is waiting for user input",
       "idle": "Idle",
-      "idleDesc": "Session is inactive (CLI exited)"
+      "idleDesc": "Session is inactive (CLI exited)",
+      "stopped": "Stopped",
+      "stoppedDesc": "Restored from an earlier session but never opened in this run"
     },
     "tabBadges": "Tab Badges",
     "tabBadgeSample": "Session 1",
@@ -553,7 +734,7 @@
     "gitAheadDesc": "Commits ahead/behind remote"
   },
   "about": {
-    "appName": "Vibeyard",
+    "appName": "FineVibe",
     "versionLoading": "Version: loading...",
     "updateButton": "Check for Updates",
     "updateChecking": "Checking...",
@@ -563,19 +744,17 @@
     "githubLink": "GitHub",
     "bugLink": "Report a Bug",
     "contributeLink": "Contribute on GitHub",
-    "communityPrefix": "Vibeyard is open source. ",
+    "communityPrefix": "FineVibe is open source. ",
     "communitySuffix": " — and if you find it useful, give it a star!",
     "debugModeLabel": "Debug Mode",
     "versionLoaded": "Version: {ver}"
   },
-  "agentmemory": {
-    "autoStart": "Start agent memory engine on launch",
-    "probing": "Checking…",
-    "running": "Running",
-    "stopped": "Not running",
-    "startButton": "Start Engine",
-    "starting": "Starting…",
-    "openConsole": "Open Console"
+  "disk": {
+    "lowSpace": "Low disk space — {available} free. Free up space so FineVibe can keep saving your work.",
+    "lowSpaceUnknown": "Low disk space. Free up space so FineVibe can keep saving your work."
+  },
+  "update": {
+    "downloadFailed": "Update download failed"
   },
   "preferencesNav": {
     "browser": "Browser",
@@ -586,7 +765,31 @@
     "about": "About",
     "general": "General",
     "appearance": "Appearance",
-    "agentmemory": "Agent Memory"
+    "storage": "Storage"
+  },
+  "storage": {
+    "usageHeading": "Disk usage (app data)",
+    "scanning": "Scanning…",
+    "scanFailed": "Scan failed",
+    "truncated": "Partial result — scan limit reached",
+    "subPi": "Pi sessions",
+    "subOmp": "OMP sessions",
+    "subPiBolt": "Pi-Bolt sessions",
+    "subPartitions": "Browser profiles",
+    "subCache": "Caches",
+    "subMisc": "Other app data",
+    "clearButton": "Clear caches",
+    "clearConfirm": "Delete browser and app caches (Cache, GPUCache, Code Cache, Dawn caches) and Chrome-import temp files? Sessions, transcripts and browser profile logins are never touched.",
+    "clearing": "Clearing…",
+    "cleared": "Caches cleared",
+    "clearFailed": "Clear failed",
+    "retirementHeading": "Legacy data retirement",
+    "retirementNone": "No pending legacy data",
+    "retirementEntry": "{from}: {outcome}",
+    "outcomeRemoved": "removed",
+    "outcomeKept": "kept (grace)",
+    "outcomeUnverified": "unverified",
+    "outcomeError": "error"
   },
   "session": {
     "crashedTitle": "Session ended unexpectedly",
@@ -595,6 +798,9 @@
       "exportSaved": "Export saved: {path}",
       "exportFailed": "Export failed: {err}",
       "resume": "Resume",
+      "resumeWithProvider": "Resume with {provider}",
+      "transcriptMissing": "Transcript no longer on disk",
+      "transcriptMissingToast": "Can't resume \"{name}\": its transcript is no longer on disk.",
       "removeFromHistory": "Remove from history",
       "exportZip": "Export session (zip)…",
       "exportZipTooltip": "Save a zip with meta.json, the provider transcript file, and hook sidecars.",
@@ -621,11 +827,17 @@
     "closeTitleOne": "Close session",
     "closeTitleOther": "Close sessions",
     "closeMessageOne": "'{name}' is still active. Closing will interrupt it.",
+    "closeMessageOneBg": "'{name}' has background work that may still be running. Closing will stop it.",
+    "closeMessageOtherBg": "{count} sessions have background work that may still be running. Closing will stop it.",
+    "closeMessageOtherMixed": "{count} sessions are still active or running background work. Closing will stop them.",
     "closeMessageOther": "{count} sessions are still active. Closing will interrupt them.",
     "closeConfirmOne": "Close",
     "closeConfirmOther": "Close all",
-    "quitTitle": "Quit Vibeyard",
+    "quitTitle": "Quit FineVibe",
     "quitMessageOne": "A session is still active. Quitting will interrupt it.",
+    "quitMessageOneBg": "A session has background work that may still be running. Quitting will stop it.",
+    "quitMessageOtherBg": "{count} sessions have background work that may still be running. Quitting will stop it.",
+    "quitMessageOtherMixed": "{count} sessions are still active or running background work. Quitting will stop them.",
     "quitMessageOther": "{count} sessions are still active. Quitting will interrupt them.",
     "quitConfirm": "Quit"
   },
@@ -639,5 +851,26 @@
     "clear": "Clear",
     "eventCount": "{count} events",
     "filteredSuffix": " (filtered: {filters})"
+  },
+  "joinDialog": {
+    "join": "Join",
+    "close": "Close",
+    "authFailed": "The host rejected the response code",
+    "shareEnded": "The host ended the share."
+  },
+  "legacyImport": {
+    "buttonTitle": "Import projects from Vibeyard",
+    "title": "Import projects from Vibeyard",
+    "intro": "These projects were recorded by the previous version of this app, Vibeyard. Pick the ones to add to FineVibe — nothing on disk is moved or changed.",
+    "empty": "No Vibeyard projects left to import.",
+    "sessionsOne": "1 session",
+    "sessionsOther": "{count} sessions",
+    "import": "Import",
+    "cancel": "Cancel",
+    "close": "Close",
+    "resultOne": "Imported 1 project.",
+    "resultOther": "Imported {count} projects.",
+    "skippedOne": "1 was skipped — FineVibe already lists it.",
+    "skippedOther": "{count} were skipped — FineVibe already lists them."
   }
 }

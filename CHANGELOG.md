@@ -2,6 +2,85 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.0.1] - 2026-12-11
+
+### Features
+
+- Active Sessions can list all six statuses: idle and stopped now have their own Appearance checkboxes (off by default, so the default view is unchanged)
+
+### Fixes
+
+- Pi, Pi-Bolt and OMP sessions now live in the CLI's own per-project session store (or your `PI_CODING_AGENT_SESSION_DIR` / settings `sessionDir`), so `pi -r` in a project lists them; older Pi and Pi-Bolt transcripts are copied there once at startup, and the originals are kept
+- A restored or resumed Pi-family tab reopens its real conversation instead of starting a new one
+- Ctrl-click opens file links in the terminal on Windows and Linux (it was Cmd-only)
+- Insight alerts show and act only on the project that raised them
+- The "Resume with <provider>" menu item is translated
+- Resuming a conversation re-opens its history row instead of adding a new one, and deep search matches projects by path regardless of case or separators
+- A renderer crash reloads at most three times a minute, then asks, and stops every terminal before reloading
+- Tighter IPC checks: resume ids, opened URLs, project-scope MCP adds, the default projects folder, Open in Editor on Windows and trashing a project root
+- Git discard refuses an untracked folder holding ignored files and says why
+- CLI config writes stay out of user-owned settings, and atomic JSON writes keep file modes
+- Editing a team agent writes it to the member's profile; the share guest validates every host frame
+- Config-dir watchers re-arm when a folder appears or vanishes later; a failing status-watcher re-arm is retried instead of crashing
+- Small UI defects: a cached modal title, banner and draw-error timers, theme colours in help
+
+### Changes
+
+- Test coverage raised to 79/71/76/81 (statements/branches/functions/lines), with new tests for the largest previously untested widgets
+- The feature reference is split into topic files, with stale claims corrected
+
+## [4.0.0] - 2026-12-06
+
+### Features
+
+- Star projects, pinning them above the rest in the sidebar
+- A build-number segment for the Windows artifacts, and a changelog-base override for releases
+- Release opt-out gates (`artifacts_only`, `apple`, `publish_npm`) so a run cannot half-publish
+- The Active Sessions panel can filter which statuses it lists, from four new Appearance checkboxes
+- Session status is now six states with documented glyphs, and the aggregate order is owner-set: input > waiting > working > completed > idle > stopped
+
+### Fixes
+
+- A high-output command no longer silently kills a session's terminal output: the PTY is paused when xterm's write queue crosses 8 MiB and resumed as it drains
+- The session status icons: `input` has its own `??` glyph, `completed` no longer renders `DON`, and the sidebar and active-sessions panels now update when a status changes
+- The `/clear` status reset, which was dead code - the renderer sent a channel nothing listened to
+- Cached DOM nodes are guarded against reuse and modal focus returns to the opener
+- The publish jobs no longer skip when the macOS job is skipped, which on a default dispatch was every run
+- Stale Windows artifacts are removed before electron-builder runs, so a failed build cannot republish yesterday's binaries
+- Retired multi-host keys are no longer read on the main load path
+- The deb recommends `libasound2t64`, so a bare 24.04 image resolves audio instead of failing at exec
+- Timing-dependent hook-status sweep tests, and the Windows failures from the python3 Store stub and a locale-dependent assertion
+
+### Changes
+
+- **Breaking:** multi-host SSH is extracted out of the product. It is preserved on the `extract/hosts-standalone` branch, and pre-extraction `state.json` files stay loadable
+- Every build is gated on documentation health: `docs:check` resolves every doc reference, code pointer and line citation, and fails on an orphan
+- The file tree sorts 38-44x faster on large folders, with the ordering proven unchanged
+- The privacy gate runs one `git grep` for all nine patterns instead of nine spawns, at least 7.5x faster
+- Performance work is now gated on A/B validation: interleave, discard warmup, report median and spread, and a difference that does not exceed the spread does not count
+- Agent team rules: no lane may lose its work, a cut-off lane is resumed rather than discarded, and a maximum of four lanes run at once
+
+## [0.3.11] - 2026-11-21
+
+### Features
+
+- Current-project scope in global session search
+
+### Changes
+
+- Improve session state for current Claude Code hooks and show plan usage limits
+
+## [0.3.10] - 2026-11-13
+
+No user-facing changes; this release only fixes the release pipeline.
+
+## [0.3.9] - 2026-11-13
+
+### Features
+
+- Cmd+Left/Right line start/end navigation in terminals on macOS
+- Bidirectional text support for Hebrew and Arabic in terminals
+
 ## [0.3.8] - 2026-09-03
 
 ### Fixes

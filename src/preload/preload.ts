@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
-import type { CostData, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, InspectorEvent, ProviderConfig, ReadFileResult, FileStatResult, TopFilesResult, FsChange, DeepSearchResult, GithubFetchResult, GithubRepo, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, StartupPrefs, ArchivedSession, AgentmemoryStatus } from '../shared/types';
+import type { ImportableLegacyProject } from '../shared/types';
+import type { DiskHealth, PerfStats } from '../shared/types';
+import type { BackgroundTask, CostData, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, InspectorEvent, CliSessionStatus, GitWorktree, McpResult, ProviderConfig, ReadFileResult, FileStatResult, TopFilesResult, FsChange, DeepSearchResult, DeepSearchScope, GithubFetchResult, GithubRepo, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, StartupPrefs, ArchivedSession, LeadReviewNote } from '../shared/types';
 // Mirrors ZOOM_MIN/ZOOM_MAX from src/shared/types.ts. These two values are
 // duplicated rather than imported because the main window runs with
 // sandbox: true, and a sandboxed preload's polyfilled require cannot load
@@ -8,11 +10,14 @@ const ZOOM_MIN = 0.75;
 const ZOOM_MAX = 2.0;
 export type { CostData } from '../shared/types';
 
-export interface VibeyardApi {
+export interface FineVibeApi {
   pty: {
-    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string): Promise<void>;
+    /** `sourceSessionId`: the history row's OWN UI session id, for a resume of a FineVibe launch (a pre-move transcript lives only in that launch's dir). */
+    create(sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs?: string, providerId?: ProviderId, initialPrompt?: string, systemPrompt?: string, envVars?: string, configDir?: string, sourceSessionId?: string): Promise<void>;
     createShell(sessionId: string, cwd: string): Promise<void>;
     write(sessionId: string, data: string): void;
+    /** OPEN-24 producer gate: ask main to pause (true) / resume (false) the session's PTY output. */
+    setFlowControl(sessionId: string, paused: boolean): void;
     resize(sessionId: string, cols: number, rows: number): void;
     kill(sessionId: string): Promise<void>;
     getCwd(sessionId: string): Promise<string | null>;
@@ -22,15 +27,15 @@ export interface VibeyardApi {
   session: {
     buildResumeWithPrompt(sourceProviderId: ProviderId, sourceCliSessionId: string | null, projectPath: string, sessionName: string, configDir?: string, liveSessionId?: string): Promise<string>;
     transcriptExists(providerId: ProviderId, cliSessionId: string | null, projectPath: string, configDir?: string, liveSessionId?: string): Promise<boolean>;
-    transcriptExistsSync(providerId: ProviderId, cliSessionId: string | null, projectPath: string, configDir?: string, liveSessionId?: string): boolean;
     /** Save-dialog backup of one session. `zip`: meta.json + provider transcript + sidecars; `file`: the transcript verbatim. Returns the written path or null when canceled. */
     exportArchive(providerId: ProviderId, cliSessionId: string | null, projectPath: string, configDir: string | undefined, meta: ArchivedSession, format: 'zip' | 'file'): Promise<string | null>;
-    deepSearch(query: string): Promise<DeepSearchResult[]>;
+    deepSearch(query: string, scope?: DeepSearchScope): Promise<DeepSearchResult[]>;
     cancelDeepSearch(): void;
-    onHookStatus(callback: (sessionId: string, status: 'working' | 'waiting' | 'completed' | 'input', hookName: string) => void): () => void;
+    onHookStatus(callback: (sessionId: string, status: CliSessionStatus, hookName: string) => void): () => void;
     onCliSessionId(callback: (sessionId: string, cliSessionId: string) => void): () => void;
     onCostData(callback: (sessionId: string, costData: CostData) => void): () => void;
     onSessionName(callback: (sessionId: string, name: string, cliSessionId: string) => void): () => void;
+    onBackgroundTasks(callback: (sessionId: string, tasks: BackgroundTask[]) => void): () => void;
     resyncStatus(): void;
     syncRestored(sessions: { sessionId: string; providerId: ProviderId; cliSessionId: string | null; cwd: string; configDir?: string; createdAt: string }[]): Promise<void>;
     release(sessionId: string): void;
@@ -43,6 +48,8 @@ export interface VibeyardApi {
     listDirs(dirPath: string, prefix?: string): Promise<string[]>;
     listDir(dirPath: string): Promise<Array<{ name: string; path: string; isDirectory: boolean }>>;
     browseDirectory(): Promise<string | null>;
+    cloneRepo(url: string, destPath: string): Promise<{ ok: boolean; error?: string }>;
+    ensureDirectory(dirPath: string): Promise<{ ok: boolean; path?: string; error?: string }>;
     listFiles(cwd: string, query: string): Promise<string[]>;
     topFilesByTokens(cwd: string, limit: number): Promise<TopFilesResult>;
     exists(filePath: string): Promise<boolean>;
@@ -59,7 +66,17 @@ export interface VibeyardApi {
   store: {
     load(): Promise<unknown>;
     save(state: unknown): Promise<void>;
+    /** Quit-path synchronous flush (sendSync; true only when main wrote the state). */
+    saveSync(state: unknown): boolean;
     startupPrefs(): StartupPrefs;
+  };
+  vibeyard: {
+    /** Legacy `~/.vibeyard/state.json` projects that can be imported into the current list. */
+    listImportableProjects(): Promise<ImportableLegacyProject[]>;
+  };
+  log: {
+    /** Row 31: fire-and-forget ship of one renderer line into main's log tee. Mirrored in src/renderer/types.ts. */
+    write(level: 'log' | 'info' | 'warn' | 'error', message: string): void;
   };
   profiles: {
     provision(profileId: string, customPath?: string, providerId?: ProviderId): Promise<{ configDir: string; managed: boolean }>;
@@ -67,24 +84,24 @@ export interface VibeyardApi {
   };
   provider: {
     getConfig(providerId: ProviderId, projectPath: string, configDir?: string): Promise<ProviderConfig>;
-    getMeta(providerId: ProviderId): Promise<CliProviderMeta>;
     listProviders(): Promise<CliProviderMeta[]>;
     checkBinary(providerId?: ProviderId): Promise<boolean>;
     watchProject(providerId: ProviderId, projectPath: string): void;
     onConfigChanged(callback: () => void): () => void;
-    installAgent(slug: string, content: string): Promise<Array<{ providerId: ProviderId; ok: boolean; filePath?: string; error?: string }>>;
+    installAgent(slug: string, content: string, configDir?: string): Promise<Array<{ providerId: ProviderId; ok: boolean; filePath?: string; error?: string }>>;
     removeAgent(slug: string): Promise<void>;
   };
   git: {
     getStatus(path: string): Promise<unknown>;
     getFiles(path: string): Promise<unknown>;
     getDiff(path: string, file: string, area: string): Promise<string>;
-    getWorktrees(path: string): Promise<unknown>;
+    getWorktrees(path: string): Promise<GitWorktree[]>;
     getRemoteUrl(path: string): Promise<string | null>;
     stageFile(path: string, file: string): Promise<void>;
     unstageFile(path: string, file: string): Promise<void>;
     discardFile(path: string, file: string, area: string): Promise<void>;
-    openInEditor(path: string, file: string): Promise<void>;
+    /** Resolves to "" when opened, or the reason it was not (shell.openPath / OPEN-58e). */
+    openInEditor(path: string, file: string): Promise<string>;
     listBranches(path: string): Promise<{ name: string; current: boolean }[]>;
     checkoutBranch(path: string, branch: string): Promise<void>;
     createBranch(path: string, branch: string): Promise<void>;
@@ -99,6 +116,14 @@ export interface VibeyardApi {
     onDownloaded(cb: (info: { version: string }) => void): () => void;
     onError(cb: (info: { message: string }) => void): () => void;
   };
+  disk: {
+    get(): Promise<DiskHealth | null>;
+    onStatus(callback: (status: DiskHealth) => void): () => void;
+  };
+  perf: {
+    reportBoot(ms: number): void;
+    onStats(callback: (sample: PerfStats) => void): () => void;
+  };
   app: {
     focus(): void;
     getVersion(): Promise<string>;
@@ -107,14 +132,28 @@ export interface VibeyardApi {
     onQuitting(callback: () => void): () => void;
     onConfirmClose(callback: () => void): () => void;
     closeConfirmed(): void;
+    closeCancelled(): void;
   };
 
-  agentmemory: {
-    status(): Promise<AgentmemoryStatus>;
-    start(): Promise<AgentmemoryStatus>;
+  /** One row of the A3 legacy-retirement audit log (main/userdata-migration.ts). */
+  storage: {
+    /** userData subtree sizes, descending; `truncated` on scan caps. */
+    scan(): Promise<{ entries: Array<{ name: string; bytes: number }>; truncated: boolean }>;
+    /** Clear caches ONLY (see clearSafeCaches in main/ipc-handlers.ts). */
+    clear(): Promise<{ tempDirsSwept: number }>;
+    /** Read-only A3 retirement audit log. */
+    retirement(): Promise<Array<{
+      id: string;
+      from: string;
+      at: string;
+      outcome: 'removed' | 'kept' | 'unverified' | 'error';
+      bytesFreed?: number;
+      reason?: string;
+    }>>;
   };
   browser: {
     saveScreenshot(sessionId: string, dataUrl: string): Promise<string>;
+    clearIsolatedStorage(sessionId: string): void;
   };
   chromeImport: {
     listProfiles(): Promise<ChromeProfile[]>;
@@ -124,16 +163,16 @@ export interface VibeyardApi {
     clearCookies(): Promise<void>;
   };
   mcp: {
-    connect(id: string, url: string): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    disconnect(id: string): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    listTools(id: string): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    listResources(id: string): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    listPrompts(id: string): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    callTool(id: string, name: string, args: Record<string, unknown>): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    readResource(id: string, uri: string): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    getPrompt(id: string, name: string, args: Record<string, string>): Promise<{ success: boolean; data?: unknown; error?: string }>;
-    addServer(name: string, config: unknown, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<{ success: boolean; error?: string }>;
-    removeServer(name: string, filePath: string, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<{ success: boolean; error?: string }>;
+    connect(id: string, url: string): Promise<McpResult>;
+    disconnect(id: string): Promise<McpResult>;
+    listTools(id: string): Promise<McpResult>;
+    listResources(id: string): Promise<McpResult>;
+    listPrompts(id: string): Promise<McpResult>;
+    callTool(id: string, name: string, args: Record<string, unknown>): Promise<McpResult>;
+    readResource(id: string, uri: string): Promise<McpResult>;
+    getPrompt(id: string, name: string, args: Record<string, string>): Promise<McpResult>;
+    addServer(name: string, config: unknown, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<McpResult>;
+    removeServer(name: string, filePath: string, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<McpResult>;
   };
   readiness: {
     analyze(projectPath: string, excludedProviders?: string[]): Promise<ReadinessResult>;
@@ -151,11 +190,14 @@ export interface VibeyardApi {
     onWarning(callback: (data: SettingsWarningData) => void): () => void;
     onConflictDialog(callback: (data: StatusLineConflictData) => void): () => void;
     respondConflictDialog(choice: 'replace' | 'keep'): void;
-    reinstall(providerId?: ProviderId): Promise<{ success: boolean }>;
-    validate(providerId?: ProviderId): Promise<SettingsValidationResult>;
+    reinstall(providerId?: ProviderId, configDir?: string, projectPath?: string): Promise<{ success: boolean; error?: string }>;
+    validate(providerId?: ProviderId, projectPath?: string, configDir?: string): Promise<SettingsValidationResult>;
+    declineConflict(configDir?: string, foreignCommand?: string | null): void;
   };
   clipboard: {
-    write(text: string, source?: ClipboardSource): Promise<void>;
+    // P3: fire-and-forget — copies never need a reply; the invoke twin paid
+    // a promise round trip (and cloned the reply) per selection.
+    write(text: string, source?: ClipboardSource): void;
     readForPaste(): Promise<ClipboardPastePayload>;
     saveImage(dataUrl: string): Promise<string | null>;
   };
@@ -166,13 +208,15 @@ export interface VibeyardApi {
     onNewProject(callback: () => void): () => void;
     onNewSession(callback: () => void): () => void;
     onToggleSplit(callback: () => void): () => void;
-    onNextSession(callback: () => void): () => void;
-    onPrevSession(callback: () => void): () => void;
-    onGotoSession(callback: (index: number) => void): () => void;
     onToggleDebug(callback: () => void): () => void;
     onToggleInspector(callback: () => void): () => void;
     onCloseSession(callback: () => void): () => void;
+    onOpenPreferences(callback: () => void): () => void;
     rebuild(debugMode: boolean): Promise<void>;
+  };
+  lead: {
+    /** One lead-review verdict produced main-side (I3): the note + the project it belongs to. */
+    onReview(callback: (note: LeadReviewNote, projectId: string) => void): () => void;
   };
 }
 
@@ -182,14 +226,16 @@ function onChannel(channel: string, callback: (...args: unknown[]) => void): () 
   return () => ipcRenderer.removeListener(channel, listener);
 }
 
-const api: VibeyardApi = {
+const api: FineVibeApi = {
   pty: {
-    create: (sessionId, cwd, cliSessionId, isResume, extraArgs, providerId, initialPrompt, systemPrompt, envVars, configDir) =>
-      ipcRenderer.invoke('pty:create', sessionId, cwd, cliSessionId, isResume, extraArgs || '', providerId || 'claude', initialPrompt, systemPrompt, envVars || '', configDir),
+    create: (sessionId, cwd, cliSessionId, isResume, extraArgs, providerId, initialPrompt, systemPrompt, envVars, configDir, sourceSessionId) =>
+      ipcRenderer.invoke('pty:create', sessionId, cwd, cliSessionId, isResume, extraArgs || '', providerId || 'claude', initialPrompt, systemPrompt, envVars || '', configDir, sourceSessionId),
     createShell: (sessionId, cwd) =>
       ipcRenderer.invoke('pty:createShell', sessionId, cwd),
     write: (sessionId, data) =>
       ipcRenderer.send('pty:write', sessionId, data),
+    setFlowControl: (sessionId, paused) =>
+      ipcRenderer.send('pty:flow', sessionId, paused),
     resize: (sessionId, cols, rows) =>
       ipcRenderer.send('pty:resize', sessionId, cols, rows),
     kill: (sessionId) =>
@@ -207,16 +253,14 @@ const api: VibeyardApi = {
       ipcRenderer.invoke('session:buildResumeWithPrompt', sourceProviderId, sourceCliSessionId, projectPath, sessionName, configDir, liveSessionId),
     transcriptExists: (providerId, cliSessionId, projectPath, configDir, liveSessionId) =>
       ipcRenderer.invoke('session:transcriptExists', providerId, cliSessionId, projectPath, configDir, liveSessionId),
-    transcriptExistsSync: (providerId, cliSessionId, projectPath, configDir, liveSessionId) =>
-      ipcRenderer.sendSync('session:transcriptExistsSync', providerId, cliSessionId, projectPath, configDir, liveSessionId),
     exportArchive: (providerId, cliSessionId, projectPath, configDir, meta, format) =>
       ipcRenderer.invoke('session:exportArchive', providerId, cliSessionId, projectPath, configDir, meta, format),
     cancelDeepSearch: () => ipcRenderer.send('session:cancelDeepSearch'),
-    deepSearch: (query) =>
-      ipcRenderer.invoke('session:deepSearch', query),
+    deepSearch: (query, scope) =>
+      ipcRenderer.invoke('session:deepSearch', query, scope),
     onHookStatus: (callback) =>
       onChannel('session:hookStatus', (sessionId, status, hookName) =>
-        callback(sessionId as string, status as 'working' | 'waiting' | 'completed' | 'input', (hookName as string) || '')),
+        callback(sessionId as string, status as CliSessionStatus, (hookName as string) || '')),
     onCliSessionId: (callback) =>
       onChannel('session:cliSessionId', (sessionId, cliSessionId) =>
         callback(sessionId as string, cliSessionId as string)),
@@ -226,6 +270,9 @@ const api: VibeyardApi = {
     onSessionName: (callback) =>
       onChannel('session:sessionName', (sessionId, name, cliSessionId) =>
         callback(sessionId as string, name as string, (cliSessionId as string) || '')),
+    onBackgroundTasks: (callback) =>
+      onChannel('session:backgroundTasks', (sessionId, tasks) =>
+        callback(sessionId as string, tasks as BackgroundTask[])),
     resyncStatus: () => ipcRenderer.send('session:resyncStatus'),
     syncRestored: (sessions) => ipcRenderer.invoke('session:syncRestored', sessions),
     release: (sessionId) => ipcRenderer.send('session:release', sessionId),
@@ -237,11 +284,13 @@ const api: VibeyardApi = {
         callback(sessionId as string, events as InspectorEvent[])),
   },
   fs: {
-    isDirectory: (path) => ipcRenderer.invoke('fs:isDirectory', path),
+    isDirectory: (path: string) => ipcRenderer.invoke('fs:isDirectory', path),
     expandPath: (path: string) => ipcRenderer.invoke('fs:expandPath', path),
     listDirs: (dirPath: string, prefix?: string) => ipcRenderer.invoke('fs:listDirs', dirPath, prefix),
     listDir: (dirPath: string) => ipcRenderer.invoke('fs:listDir', dirPath),
     browseDirectory: () => ipcRenderer.invoke('fs:browseDirectory'),
+    cloneRepo: (url: string, destPath: string) => ipcRenderer.invoke('fs:cloneRepo', url, destPath),
+    ensureDirectory: (dirPath: string) => ipcRenderer.invoke('fs:ensureDirectory', dirPath),
     listFiles: (cwd: string, query: string) => ipcRenderer.invoke('fs:listFiles', cwd, query),
     topFilesByTokens: (cwd: string, limit: number) => ipcRenderer.invoke('fs:topFilesByTokens', cwd, limit),
     exists: (filePath: string) => ipcRenderer.invoke('fs:exists', filePath),
@@ -257,20 +306,32 @@ const api: VibeyardApi = {
   },
   provider: {
     getConfig: (providerId, projectPath, configDir?) => ipcRenderer.invoke('provider:getConfig', providerId, projectPath, configDir),
-    getMeta: (providerId) => ipcRenderer.invoke('provider:getMeta', providerId),
     listProviders: () => ipcRenderer.invoke('provider:listProviders'),
     checkBinary: (providerId) => ipcRenderer.invoke('provider:checkBinary', providerId || 'claude'),
     watchProject: (providerId, projectPath) => ipcRenderer.send('config:watchProject', providerId, projectPath),
     onConfigChanged: (callback) => onChannel('config:changed', callback),
-    installAgent: (slug, content) => ipcRenderer.invoke('provider:installAgent', slug, content),
+    installAgent: (slug, content, configDir) => ipcRenderer.invoke('provider:installAgent', slug, content, configDir),
     removeAgent: (slug) => ipcRenderer.invoke('provider:removeAgent', slug),
   },
   store: {
     load: () => ipcRenderer.invoke('store:load'),
     save: (state) => ipcRenderer.invoke('store:save', state),
+    // S1-03: beforeunload flush must reach disk before the window tears
+    // down — sendSync blocks the renderer until the write is on disk.
+    saveSync: (state) => ipcRenderer.sendSync('store:save-sync', state) === true,
     // Sync round-trip: the renderer needs theme/zoom before its first paint,
     // which is earlier than any invoke promise can resolve.
     startupPrefs: () => ipcRenderer.sendSync('store:startup-prefs'),
+  },
+  vibeyard: {
+    listImportableProjects: () => ipcRenderer.invoke('vibeyard:listImportableProjects'),
+  },
+  // Row 31: renderer diagnostics into main's log tee. `send` (fire-and-forget):
+  // a log line must never await the IPC round-trip, and main's console
+  // throttle + the renderer's per-minute budget (src/renderer/log.ts) bound
+  // the volume.
+  log: {
+    write: (level: 'log' | 'info' | 'warn' | 'error', message: string) => ipcRenderer.send('log:write', level, message),
   },
   profiles: {
     provision: (profileId, customPath, providerId) => ipcRenderer.invoke('profiles:provision', profileId, customPath, providerId),
@@ -300,6 +361,15 @@ const api: VibeyardApi = {
     onDownloaded: (cb) => onChannel('update:downloaded', (info) => cb(info as { version: string })),
     onError: (cb) => onChannel('update:error', (info) => cb(info as { message: string })),
   },
+  disk: {
+    get: () => ipcRenderer.invoke('disk-health:get'),
+    onStatus: (cb) => onChannel('disk-health:status', (status) => cb(status as DiskHealth)),
+  },
+  perf: {
+    /** Echo of the renderer's own parse+first-paint time into the boot log. */
+    reportBoot: (ms: number) => { ipcRenderer.send('perf:reportBoot', ms); },
+    onStats: (cb) => onChannel('perf:stats', (sample) => cb(sample as PerfStats)),
+  },
   app: {
     focus: () => { ipcRenderer.send('app:focus'); },
     getVersion: () => ipcRenderer.invoke('app:getVersion'),
@@ -308,14 +378,18 @@ const api: VibeyardApi = {
     onQuitting: (cb: () => void) => onChannel('app:quitting', cb),
     onConfirmClose: (cb: () => void) => onChannel('app:confirmClose', cb),
     closeConfirmed: () => { ipcRenderer.send('app:closeConfirmed'); },
+    closeCancelled: () => { ipcRenderer.send('app:closeCancelled'); },
   },
-  agentmemory: {
-    status: () => ipcRenderer.invoke('agentmemory:status'),
-    start: () => ipcRenderer.invoke('agentmemory:start'),
+  storage: {
+    scan: () => ipcRenderer.invoke('storage:scan'),
+    clear: () => ipcRenderer.invoke('storage:clear'),
+    retirement: () => ipcRenderer.invoke('storage:retirement'),
   },
   browser: {
     saveScreenshot: (sessionId: string, dataUrl: string) =>
       ipcRenderer.invoke('browser:saveScreenshot', sessionId, dataUrl),
+    clearIsolatedStorage: (sessionId: string) =>
+      ipcRenderer.send('browser:clearIsolatedStorage', sessionId),
   },
   chromeImport: {
     listProfiles: () => ipcRenderer.invoke('chromeImport:listProfiles'),
@@ -353,11 +427,12 @@ const api: VibeyardApi = {
     onWarning: (cb) => onChannel('settings:warning', (data) => cb(data as SettingsWarningData)),
     onConflictDialog: (cb) => onChannel('settings:showConflictDialog', (data) => cb(data as StatusLineConflictData)),
     respondConflictDialog: (choice) => ipcRenderer.send('settings:conflictDialogResponse', choice),
-    reinstall: (providerId) => ipcRenderer.invoke('settings:reinstall', providerId || 'claude'),
-    validate: (providerId) => ipcRenderer.invoke('settings:validate', providerId || 'claude'),
+    reinstall: (providerId, configDir, projectPath) => ipcRenderer.invoke('settings:reinstall', providerId || 'claude', configDir, projectPath),
+    validate: (providerId, projectPath, configDir) => ipcRenderer.invoke('settings:validate', providerId || 'claude', projectPath, configDir),
+    declineConflict: (configDir, foreignCommand) => ipcRenderer.send('settings:declineStatusLine', configDir, foreignCommand),
   },
   clipboard: {
-    write: (text: string, source?: ClipboardSource) => ipcRenderer.invoke('clipboard:write', text, source),
+    write: (text: string, source?: ClipboardSource) => ipcRenderer.send('clipboard:write', text, source),
     readForPaste: () => ipcRenderer.invoke('clipboard:readForPaste'),
     saveImage: (dataUrl: string) => ipcRenderer.invoke('clipboard:saveImage', dataUrl),
   },
@@ -370,14 +445,36 @@ const api: VibeyardApi = {
     onNewProject: (cb) => onChannel('menu:new-project', cb),
     onNewSession: (cb) => onChannel('menu:new-session', cb),
     onToggleSplit: (cb) => onChannel('menu:toggle-split', cb),
-    onNextSession: (cb) => onChannel('menu:next-session', cb),
-    onPrevSession: (cb) => onChannel('menu:prev-session', cb),
-    onGotoSession: (cb) => onChannel('menu:goto-session', (index) => cb(index as number)),
     onToggleDebug: (cb) => onChannel('menu:toggle-debug', cb),
     onToggleInspector: (cb) => onChannel('menu:toggle-inspector', cb),
     onCloseSession: (cb) => onChannel('menu:close-session', cb),
+    onOpenPreferences: (cb) => onChannel('menu:open-preferences', cb),
     rebuild: (debugMode) => ipcRenderer.invoke('menu:rebuild', debugMode),
+  },
+  lead: {
+    onReview: (cb) =>
+      onChannel('lead:review', (note, projectId) => cb(note as LeadReviewNote, projectId as string)),
   },
 };
 
-contextBridge.exposeInMainWorld('vibeyard', api);
+contextBridge.exposeInMainWorld('finevibe', api);
+
+// P0 clipboard-timing env forwarding. The renderer is a sandboxed Browser
+// World with no process.env, so `clipboardTimingOn()` in
+// renderer/components/terminal-utils.ts reads this global; the preload is a
+// sandboxed context whose polyfilled `process` does expose `env`. This makes
+// `FINEVIBE_CLIPBOARD_TIMING=1 electron .` light the [paste-timing] /
+// [copy-timing] probes end to end.
+contextBridge.exposeInMainWorld(
+  '__FINEVIBE_CLIPBOARD_TIMING__',
+  process.env.FINEVIBE_CLIPBOARD_TIMING === '1'
+);
+
+// Row 121 resize trace: same forwarding idiom — the renderer's `fit`/`data`
+// probes read this global (terminal-pane.ts); without the bridge the H2/H5
+// discriminating points stayed dark even with the env set (found in the
+// 2026-11-05 repro).
+contextBridge.exposeInMainWorld(
+  '__FINEVIBE_RESIZE_TRACE__',
+  process.env.FINEVIBE_RESIZE_TRACE === '1'
+);

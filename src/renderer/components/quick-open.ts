@@ -7,12 +7,8 @@ let resultsList: HTMLElement | null = null;
 let activeIndex = 0;
 let results: string[] = [];
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-
-function escapeHtml(s: string): string {
-  const d = document.createElement('div');
-  d.textContent = s;
-  return d.innerHTML;
-}
+// Request token: only the newest search may paint (see searchFiles).
+let latestSearchToken = 0;
 
 function parseQuery(raw: string): { fileQuery: string; lineNumber?: number } {
   const m = /^(.*):(\d+)$/.exec(raw);
@@ -23,7 +19,15 @@ function parseQuery(raw: string): { fileQuery: string; lineNumber?: number } {
 }
 
 function createOverlay(): void {
-  if (overlay) return;
+  // The cache must not outlive the node: anything that wipes `document.body`
+  // (a test teardown, a full re-render) detaches it while `overlay` still holds
+  // it, and returning a detached node here made `showQuickOpen()` set `display`
+  // on an element nobody can see - a silent no-op. Reset the trio so the
+  // rebuild below replaces all three.
+  if (overlay?.isConnected) return;
+  overlay = null;
+  input = null;
+  resultsList = null;
 
   overlay = document.createElement('div');
   overlay.className = 'quick-open-overlay';
@@ -59,24 +63,35 @@ async function searchFiles(): Promise<void> {
   const project = appState.activeProject;
   if (!project || !input) return;
 
+  // R2 Phase 4a: remote projects now list for real — main routes the query to
+  // the sftp walk sibling (`remote-fs.ts walkRemoteFiles`) when the project
+  // names a host. The old "not supported yet" notice is retired with the
+  // belt-only behavior it described.
   const { fileQuery } = parseQuery(input.value);
+  const token = ++latestSearchToken;
+  let files: string[];
   try {
-    results = await window.vibeyard.fs.listFiles(project.path, fileQuery);
+    files = await window.finevibe.fs.listFiles(project.path, fileQuery);
   } catch {
-    results = [];
+    files = [];
   }
+  // A stale listFiles response that lands last must not overwrite the newest
+  // query's results — the visible list would be the old files and Enter would
+  // open the wrong one.
+  if (token !== latestSearchToken) return;
+  results = files;
   activeIndex = 0;
   renderResults();
 }
 
-function renderResults(): void {
+function renderResults(emptyText?: string): void {
   if (!resultsList) return;
-  resultsList.innerHTML = '';
+  resultsList.replaceChildren();
 
   if (results.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'quick-open-empty';
-    empty.textContent = input?.value ? 'No files found' : 'Type to search files...';
+    empty.textContent = emptyText ?? (input?.value ? 'No files found' : 'Type to search files...');
     resultsList.appendChild(empty);
     return;
   }
@@ -91,8 +106,16 @@ function renderResults(): void {
     const fileName = parts.pop() || filePath;
     const dir = parts.join('/');
 
-    item.innerHTML = `<span class="quick-open-filename">${escapeHtml(fileName)}</span>` +
-      (dir ? `<span class="quick-open-dir">${escapeHtml(dir)}</span>` : '');
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'quick-open-filename';
+    nameSpan.textContent = fileName;
+    item.appendChild(nameSpan);
+    if (dir) {
+      const dirSpan = document.createElement('span');
+      dirSpan.className = 'quick-open-dir';
+      dirSpan.textContent = dir;
+      item.appendChild(dirSpan);
+    }
 
     item.addEventListener('mouseenter', () => {
       activeIndex = i;
@@ -163,6 +186,9 @@ export function showQuickOpen(): void {
   createOverlay();
   if (!overlay || !input) return;
 
+  // Drop any search still in flight from a previous session of the overlay, so
+  // its response cannot paint into the freshly opened one.
+  latestSearchToken++;
   overlay.style.display = 'flex';
   input.value = '';
   results = [];
@@ -178,6 +204,7 @@ function hideQuickOpen(): void {
   if (overlay) {
     overlay.style.display = 'none';
   }
+  latestSearchToken++;
   if (debounceTimer) {
     clearTimeout(debounceTimer);
     debounceTimer = null;

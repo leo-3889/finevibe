@@ -1,16 +1,16 @@
 import { filePreview, PREVIEW_LINES } from '../file-preview.js';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
 import { appState } from '../state.js';
 import { closeSessionIfFileMissing } from '../session-close.js';
 import { destroySearchBar } from './search-bar.js';
 import { escapeHtml } from './dom-search-backend.js';
 import { isAbsolutePath, dirname, samePath } from '../../shared/platform.js';
+import { openExternal } from '../open-external.js';
 import { estimateTokens, TOKEN_COUNT_MAX_CHARS } from '../../shared/token-estimate.js';
 import { pathToFileURL } from '../file-url.js';
 import { resolveMarkdownLink } from '../markdown-link.js';
 import { openFileReaderChecked } from '../open-file-reader.js';
 import { slugifyHeading } from '../../shared/slug.js';
+import { rlog } from '../log.js';
 
 interface FileReaderInstance {
   element: HTMLElement;
@@ -40,17 +40,15 @@ function isHtmlFile(filePath: string): boolean {
 
 const instances = new Map<string, FileReaderInstance>();
 let unwatchFileChanged: (() => void) | null = null;
-// Pending coalesced reloads: a burst of fs changes for the same file (atomic
-// saves, editor events) is drained as one reload per session after the
-// main-process 150ms coalescing window, instead of overlapping full re-reads.
-const pendingReloads = new Set<string>();
-let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
 function renderFileContent(content: string, firstLine = 1): HTMLElement {
   const wrapper = document.createElement('div');
   wrapper.className = 'file-reader-content';
 
-  const lines = content.split('\n');
+  // CRLF: the split is LF-only; a trailing '\r' under white-space:pre
+  // renders as a second, visibly empty row — CRLF files read double-height.
+  // Normalize CRLF/CR to LF first; pure-LF content is unchanged.
+  const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   for (let i = 0; i < lines.length; i++) {
     const row = document.createElement('div');
     row.className = 'file-reader-line';
@@ -75,7 +73,7 @@ function scrollToHeading(wrapper: HTMLElement, slug: string): void {
   const headings = [...wrapper.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')];
   const heading = headings.find((h) => slugifyHeading(h.textContent ?? '') === slug);
   if (!heading) {
-    console.warn(`[markdown-link] no heading matches anchor #${slug}`);
+    rlog('warn', `[markdown-link] no heading matches anchor #${slug}`);
     return;
   }
   heading.scrollIntoView({ block: 'start' });
@@ -101,9 +99,7 @@ function handleMarkdownClick(wrapper: HTMLElement, baseDir: string | undefined, 
       scrollToHeading(wrapper, target.slug);
       break;
     case 'external':
-      window.vibeyard.app
-        .openExternal(target.url)
-        .catch((err: unknown) => console.warn(`[markdown-link] could not open ${target.url}`, err));
+      void openExternal(target.url);
       break;
     case 'file': {
       // openFileReaderChecked validates the path before it spawns a tab — a
@@ -114,16 +110,43 @@ function handleMarkdownClick(wrapper: HTMLElement, baseDir: string | undefined, 
       break;
     }
     case 'ignore':
-      console.warn(`[markdown-link] not a routable link: ${href}`);
+      rlog('warn', `[markdown-link] not a routable link: ${href}`);
       break;
   }
 }
 
+// P3 lazy boundary: `marked` + `dompurify` are loaded on first markdown render
+// (see renderMarkdownContent) instead of at boot. One shared promise, so ten
+// open readers fetch the chunk once.
+const loadMarkdownLibs = (): Promise<{
+  marked: typeof import('marked').marked;
+  // dompurify ships `export =`, so the module type IS the value type; the
+  // runtime `.default` is esModuleInterop's synthesized interop property.
+  DOMPurify: typeof import('dompurify');
+}> =>
+  Promise.all([import('marked'), import('dompurify')]).then(([m, p]) => ({
+    marked: m.marked,
+    DOMPurify: p.default,
+  }));
+
 export function renderMarkdownContent(content: string, baseDir?: string): HTMLElement {
   const wrapper = document.createElement('div');
   wrapper.className = 'file-reader-markdown';
-  const rawHtml = marked.parse(content, { async: false }) as string;
-  wrapper.innerHTML = DOMPurify.sanitize(rawHtml);
+  // P3 lazy boundary: `marked` + `dompurify` (~55 KiB minified) are no longer in
+  // the boot entry — esbuild puts them in their own chunk and they are fetched
+  // the first time any markdown is rendered. The wrapper is returned
+  // synchronously with the raw text as its pre-state, so an app that never
+  // opens a `.md` file never pays for the libs and one that does shows text
+  // immediately, then the rendered version.
+  wrapper.textContent = content;
+  void loadMarkdownLibs()
+    .then(({ marked, DOMPurify }) => {
+      const rawHtml = marked.parse(content, { async: false }) as string;
+      // DOMPurify returns a sanitized fragment, so the DOM is written with
+      // replaceChildren — no innerHTML assignment on rendered content at all.
+      wrapper.replaceChildren(DOMPurify.sanitize(rawHtml, { RETURN_DOM_FRAGMENT: true }));
+    })
+    .catch((err: unknown) => rlog('warn', '[markdown] renderer libs unavailable; showing raw text', err));
   wrapper.addEventListener('click', (event) => handleMarkdownClick(wrapper, baseDir, event));
   return wrapper;
 }
@@ -158,7 +181,7 @@ function renderBody(instance: FileReaderInstance): void {
   if (preview.limited) {
     const notice = document.createElement('div');
     notice.className = 'file-reader-preview-notice';
-    notice.textContent = 'Partial preview from line ' + preview.firstLine + '. Search covers this preview only; long lines may be truncated. ';
+    notice.textContent = `Partial preview from line ${preview.firstLine}. Search covers this preview only; long lines may be truncated. `;
     for (const [label, first] of [['Previous', Math.max(1, preview.firstLine - PREVIEW_LINES)], ['Next', preview.nextLine]] as const) {
       const button = document.createElement('button');
       button.textContent = label;
@@ -188,7 +211,19 @@ function resolveFilePath(instance: FileReaderInstance): string {
 }
 
 function showFileReaderMessage(body: Element, message: string): void {
-  body.innerHTML = `<div class="file-reader-content"><div class="file-reader-line"><span class="file-reader-line-text">${message}</span></div></div>`;
+  // Row 31 review: built with DOM nodes, not an innerHTML string — `message`
+  // carries file-system text (paths, provider errors) and textContent makes
+  // the escaping question disappear entirely.
+  const content = document.createElement('div');
+  content.className = 'file-reader-content';
+  const line = document.createElement('div');
+  line.className = 'file-reader-line';
+  const text = document.createElement('span');
+  text.className = 'file-reader-line-text';
+  text.textContent = message;
+  line.append(text);
+  content.append(line);
+  body.replaceChildren(content);
 }
 
 async function loadFile(instance: FileReaderInstance, sessionId: string): Promise<void> {
@@ -206,7 +241,7 @@ async function loadFile(instance: FileReaderInstance, sessionId: string): Promis
     const fullPath = resolveFilePath(instance);
     if (await closeSessionIfFileMissing(sessionId, fullPath)) return;
     if (instance.kind === 'image') {
-      const result = await window.vibeyard.fs.readImage(fullPath);
+      const result = await window.finevibe.fs.readImage(fullPath);
       if (!result) {
         showFileReaderMessage(body, 'Failed to load file');
         return;
@@ -216,7 +251,7 @@ async function loadFile(instance: FileReaderInstance, sessionId: string): Promis
       instance.loaded = true;
       return;
     }
-    const result = await window.vibeyard.fs.readFile(fullPath);
+    const result = await window.finevibe.fs.readFile(fullPath);
     if (!result.ok) {
       showFileReaderMessage(
         body,
@@ -236,6 +271,11 @@ async function loadFile(instance: FileReaderInstance, sessionId: string): Promis
   } catch {
     showFileReaderMessage(body, 'Failed to load file');
     instance.unsupported = true;
+    // Same terminal state as the sibling failures above. `loaded` gates both
+    // the fs watcher's reload path and the re-entry guard at the top of this
+    // function, so leaving it false here means the pane never re-reads the
+    // file on change and re-runs the failing read on every activation.
+    instance.loaded = true;
   }
 }
 
@@ -263,7 +303,7 @@ function hideTokenBadge(instance: FileReaderInstance): void {
 
 function ensureFileChangedListener(): void {
   if (unwatchFileChanged) return;
-  unwatchFileChanged = window.vibeyard.fs.onFsChange((changes) => {
+  unwatchFileChanged = window.finevibe.fs.onFsChange((changes) => {
     for (const change of changes) {
       for (const [sessionId, instance] of instances) {
         if (instance.resolvedPath && samePath(instance.resolvedPath, change.path) && instance.loaded) {
@@ -275,7 +315,7 @@ function ensureFileChangedListener(): void {
   });
 }
 
-export function reloadFileReader(sessionId: string): void {
+function reloadFileReader(sessionId: string): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
   instance.loaded = false;
@@ -380,7 +420,7 @@ export function destroyFileReaderPane(sessionId: string): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
   if (instance.resolvedPath) {
-    window.vibeyard.fs.unwatchDir(dirname(instance.resolvedPath));
+    window.finevibe.fs.unwatchDir(dirname(instance.resolvedPath));
   }
   destroySearchBar(sessionId);
   destroyGoToLineBar(sessionId);
@@ -401,7 +441,7 @@ export function showFileReaderPane(sessionId: string, isSplit: boolean): void {
     const fullPath = resolveFilePath(instance);
     instance.resolvedPath = fullPath;
     ensureFileChangedListener();
-    window.vibeyard.fs.watchDir(dirname(fullPath));
+    window.finevibe.fs.watchDir(dirname(fullPath));
   }
 
   loadFile(instance, sessionId);
@@ -538,7 +578,7 @@ export function showGoToLineBar(sessionId: string): void {
   input.focus();
 }
 
-export function hideGoToLineBar(sessionId: string): void {
+function hideGoToLineBar(sessionId: string): void {
   const entry = goToLineBars.get(sessionId);
   if (!entry) return;
   entry.bar.classList.add('hidden');

@@ -1,15 +1,22 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
   sessionHeaderFromWindow,
   transcriptTitleFromWindow,
+  sessionInfoNameFromWindow,
+  readTranscriptTitleWithSessionInfoSync,
   transcriptStatusFromTail,
   readTranscriptStatusSync,
+  sessionDirOverride,
+  findTranscriptPathInFlatDir,
   sessionExitReasonFromTail,
   readSessionExitReasonSync,
+  findTranscriptPathSync,
+  readSessionHeaderSync,
   TAIL_READ_BYTES,
+  HEADER_READ_BYTES,
 } from './pi-compatible-transcripts';
 
 const header = (id: string, cwd: string, title?: string) =>
@@ -24,6 +31,24 @@ const header = (id: string, cwd: string, title?: string) =>
 
 const titleEntry = (title: string) =>
   JSON.stringify({ type: 'title', v: 1, title, source: 'auto', updatedAt: 't' });
+
+describe('findTranscriptPathSync configDir threading', () => {
+  it('scans the overridden tree for a configDir override', () => {
+    // A pinned profile's configDir relocates the whole agent tree: the scan
+    // must start under sessionsRootOf(configDir), not the provider default.
+    // (P2-113 gates the renderer-supplied configDir at the IPC boundary;
+    // this scan trusts what its main-process caller threads through.)
+    const sessionsRootOf = vi.fn(() => '/definitely/not/a/root');
+    expect(findTranscriptPathSync(sessionsRootOf, 'cli-1', '/proj', '/profiles/work')).toBeNull();
+    expect(sessionsRootOf).toHaveBeenCalledWith('/profiles/work');
+  });
+
+  it('scans the default tree for an undefined config dir', () => {
+    const sessionsRootOf = vi.fn(() => path.join(os.tmpdir(), 'finevibe-compat-missing-root'));
+    expect(findTranscriptPathSync(sessionsRootOf, 'cli-1', '/proj')).toBeNull();
+    expect(sessionsRootOf).toHaveBeenCalledWith(undefined);
+  });
+});
 
 describe('sessionHeaderFromWindow', () => {
   it('finds the header on line 1 (Pi layout, no title line)', () => {
@@ -78,6 +103,123 @@ describe('transcriptTitleFromWindow', () => {
   });
 });
 
+const sessionInfo = (name: string) =>
+  JSON.stringify({ type: 'session_info', id: 'si', parentId: null, timestamp: 't', name });
+/** Padding entry: fills window bytes so entries land out of the head/tail windows. */
+const pad = (bytes: number) => JSON.stringify({ type: 'model_change', id: 'p', provider: 'x'.repeat(bytes) });
+
+describe('sessionInfoNameFromWindow', () => {
+  it('returns the LAST session_info name (append-only file order)', () => {
+    const window = [header('pi-1', '/proj'), sessionInfo('First name'), sessionInfo('Latest name')].join('\n');
+    expect(sessionInfoNameFromWindow(window)).toBe('Latest name');
+  });
+
+  it('ignores blank names and non-session_info entries', () => {
+    const window = [header('pi-1', '/proj'), sessionInfo('   '), sessionInfo(''), pad(10)].join('\n');
+    expect(sessionInfoNameFromWindow(window)).toBeNull();
+  });
+
+  it('trims surrounding whitespace', () => {
+    expect(sessionInfoNameFromWindow(sessionInfo('  Padded name  '))).toBe('Padded name');
+  });
+
+  it('skips a partial leading line (tail windows start mid-line)', () => {
+    const full = sessionInfo('Real name');
+    const partial = full.slice(20); // tail window cut mid-entry
+    expect(sessionInfoNameFromWindow(`${partial}\n${full}`)).toBe('Real name');
+  });
+
+  it('returns null for a null window, non-JSON lines, and Pi transcripts without names', () => {
+    expect(sessionInfoNameFromWindow(null)).toBeNull();
+    expect(sessionInfoNameFromWindow('not json')).toBeNull();
+    expect(sessionInfoNameFromWindow(header('pi-1', '/proj'))).toBeNull();
+  });
+});
+
+describe('readTranscriptTitleWithSessionInfoSync', () => {
+  const write = (dir: string, lines: string[]) => {
+    const file = path.join(dir, 't.jsonl');
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    return file;
+  };
+
+  it('reads a name set at launch from a short transcript', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-title-'));
+    try {
+      const file = write(dir, [header('pi-1', '/proj'), sessionInfo('Refactor auth module')]);
+      expect(readTranscriptTitleWithSessionInfoSync(file)).toBe('Refactor auth module');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('finds a recent /name that has already left the head window', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-title-'));
+    try {
+      const file = write(dir, [
+        header('pi-1', '/proj'),
+        pad(HEADER_READ_BYTES), // pushes everything after it out of the 8 KiB head
+        sessionInfo('Renamed mid-session'),
+      ]);
+      expect(readTranscriptTitleWithSessionInfoSync(file)).toBe('Renamed mid-session');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers the newer tail name over the launch name in the head', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-title-'));
+    try {
+      const file = write(dir, [
+        header('pi-1', '/proj'),
+        sessionInfo('Launch name'),
+        pad(HEADER_READ_BYTES + TAIL_READ_BYTES), // pushes 'Launch name' out of the tail window
+        sessionInfo('Mid name'),
+        pad(HEADER_READ_BYTES), // keeps 'Mid name' out of the head; tail ends at 'Latest name'
+        sessionInfo('Latest name'),
+      ]);
+      expect(readTranscriptTitleWithSessionInfoSync(file)).toBe('Latest name');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null for a name buried beyond both windows (documented bounded-read limit)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-title-'));
+    try {
+      const file = write(dir, [
+        header('pi-1', '/proj'),
+        pad(HEADER_READ_BYTES),
+        sessionInfo('Buried name'),
+        pad(TAIL_READ_BYTES), // last window covers only padding — the name is out of reach
+      ]);
+      expect(readTranscriptTitleWithSessionInfoSync(file)).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers an OMP transcript (in-place title line, no session_info) from the head', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-title-'));
+    try {
+      const file = write(dir, [titleEntry('OMP title'), header('omp-1', '/proj', 'Header title'), pad(1024)]);
+      expect(readTranscriptTitleWithSessionInfoSync(file)).toBe('OMP title');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null for a plain Pi transcript with no name', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-title-'));
+    try {
+      const file = write(dir, [header('pi-1', '/proj'), pad(1024)]);
+      expect(readTranscriptTitleWithSessionInfoSync(file)).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 const assistant = (stopReason: string) =>
   JSON.stringify({ type: 'message', message: { role: 'assistant', stopReason } });
 const userMsg = () => JSON.stringify({ type: 'message', message: { role: 'user' } });
@@ -127,6 +269,14 @@ describe('transcriptStatusFromTail', () => {
   it('skips a mid-write tail line and keeps scanning backwards', () => {
     const tail = [assistant('toolUse'), '{"type":"message","message":{"role":"assistant","st'].join('\n');
     expect(transcriptStatusFromTail(tail)).toBe('working');
+  });
+
+  it('skips a bare null / scalar line and keeps scanning backwards', () => {
+    // JSON.parse('null') succeeds and yields null, so an unguarded `.type`
+    // read threw a TypeError out of the status poller on every poll of a
+    // transcript containing such a line.
+    expect(transcriptStatusFromTail(['null', assistant('stop')].join('\n'))).toBe('completed');
+    expect(transcriptStatusFromTail(['42', '"a string"', 'true'].join('\n'))).toBeNull();
   });
 
   it('returns null for a null or non-JSON tail', () => {
@@ -334,6 +484,83 @@ describe('readSessionExitReasonSync', () => {
       // complete line to parse); the bounded fallback read must still
       // surface the reason.
       expect(readSessionExitReasonSync(file)).toEqual({ reason: 'unhandled_rejection', kind: 'fatal' });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('sessionDirOverride', () => {
+  const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-override-'));
+
+  it('is undefined when nothing is set: the CLI default per-cwd store applies', () => {
+    const agent = tmp();
+    try {
+      expect(sessionDirOverride(agent, agent, true, {})).toBeUndefined();
+    } finally {
+      fs.rmSync(agent, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers PI_CODING_AGENT_SESSION_DIR over every settings file', () => {
+    const agent = tmp();
+    try {
+      fs.writeFileSync(path.join(agent, 'settings.json'), JSON.stringify({ sessionDir: path.join(agent, 'from-settings') }));
+      expect(sessionDirOverride(agent, agent, true, { PI_CODING_AGENT_SESSION_DIR: path.join(agent, 'from-env') }))
+        .toBe(path.join(agent, 'from-env'));
+    } finally {
+      fs.rmSync(agent, { recursive: true, force: true });
+    }
+  });
+
+  it('reads the project .pi/settings.json before the agent settings.json (Pi settings readers only)', () => {
+    const agent = tmp();
+    const project = tmp();
+    try {
+      fs.writeFileSync(path.join(agent, 'settings.json'), JSON.stringify({ sessionDir: 'global-sessions' }));
+      expect(sessionDirOverride(agent, project, true, {})).toBe(path.join(agent, 'global-sessions'));
+      fs.mkdirSync(path.join(project, '.pi'));
+      fs.writeFileSync(path.join(project, '.pi', 'settings.json'), JSON.stringify({ sessionDir: 'local-sessions' }));
+      expect(sessionDirOverride(agent, project, true, {})).toBe(path.join(project, 'local-sessions'));
+      // OMP reads no settings.json sessionDir: only the env var applies.
+      expect(sessionDirOverride(agent, project, false, {})).toBeUndefined();
+    } finally {
+      fs.rmSync(agent, { recursive: true, force: true });
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('expands a leading ~ to the home dir', () => {
+    expect(sessionDirOverride(os.tmpdir(), undefined, false, { PI_CODING_AGENT_SESSION_DIR: '~/pi-sessions' }))
+      .toBe(path.join(os.homedir(), 'pi-sessions'));
+  });
+
+  it('resolves a relative env value against the project cwd, as the CLI does (audit 2026-12-10)', () => {
+    const project = path.resolve('/proj');
+    expect(sessionDirOverride(os.tmpdir(), project, false, { PI_CODING_AGENT_SESSION_DIR: 'my-sessions' }))
+      .toBe(path.join(project, 'my-sessions'));
+    // Without a cwd (global search) a relative value names no single folder.
+    expect(sessionDirOverride(os.tmpdir(), undefined, false, { PI_CODING_AGENT_SESSION_DIR: 'my-sessions' })).toBeUndefined();
+  });
+
+  it('expands only ~ and ~/..., never ~user', () => {
+    const project = path.resolve('/proj');
+    expect(sessionDirOverride(os.tmpdir(), project, false, { PI_CODING_AGENT_SESSION_DIR: '~bob/x' }))
+      .toBe(path.join(project, '~bob', 'x'));
+  });
+});
+
+describe('findTranscriptPathInFlatDir requireCwd (shared override folder)', () => {
+  it('matches the header cwd only when asked to', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-flat-'));
+    try {
+      const id = 'a2ca84bd-a54d-45ff-a407-cf4f62c2c9c2';
+      const projA = path.join(dir, 'proj-a');
+      fs.writeFileSync(path.join(dir, `2026-12-10T00-00-00-000Z_${id}.jsonl`),
+        JSON.stringify({ type: 'session', version: 3, id, timestamp: 't', cwd: projA }) + '\n');
+      expect(findTranscriptPathInFlatDir(dir, id, path.join(dir, 'proj-b'))).not.toBeNull();
+      expect(findTranscriptPathInFlatDir(dir, id, path.join(dir, 'proj-b'), true)).toBeNull();
+      expect(findTranscriptPathInFlatDir(dir, id, projA, true)).not.toBeNull();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

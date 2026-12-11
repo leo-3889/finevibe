@@ -1,10 +1,13 @@
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ContextWindowInfo, CostInfo } from '../../shared/types.js';
+import type { ContextWindowInfo, CostInfo, ProjectLead, ProjectRecord, SessionRecord } from '../../shared/types.js';
+import { RESIZE_COALESCE_MS } from './terminal-utils.js';
 
 const providerCaps = new Map([
-  ['claude', { costTracking: true, contextWindow: true, pendingPromptTrigger: 'startup-arg' }],
-  ['gemini', { costTracking: false, contextWindow: false, pendingPromptTrigger: 'startup-arg' }],
-  ['codex', { costTracking: false, contextWindow: false, pendingPromptTrigger: 'startup-arg' }],
+  ['claude', { costTracking: true, contextWindow: true, pendingPromptTrigger: 'startup-arg', systemPromptInjection: true }],
+  ['gemini', { costTracking: false, contextWindow: false, pendingPromptTrigger: 'startup-arg', systemPromptInjection: false }],
+  ['codex', { costTracking: false, contextWindow: false, pendingPromptTrigger: 'startup-arg', systemPromptInjection: true }],
+  ['copilot', { costTracking: false, contextWindow: false, pendingPromptTrigger: 'startup-arg', systemPromptInjection: false }],
 ]);
 
 const mockPtyWrite = vi.fn();
@@ -28,6 +31,12 @@ class FakeTerminal {
   attachCustomKeyEventHandler(handler: (e: KeyboardEvent) => boolean): void {
     this.keyHandler = handler;
   }
+  // Alt-screen wheel forwarding (terminal-wheel-scroll) captures its handler
+  // here, mirroring how the win32 key adapter captures the key handler.
+  attachCustomWheelEventHandler(handler: (e: WheelEvent) => boolean): void {
+    this.wheelHandler = handler;
+  }
+  wheelHandler: ((e: WheelEvent) => boolean) | null = null;
   simulateKey(event: Partial<KeyboardEvent>): boolean {
     return this.keyHandler ? this.keyHandler(event as KeyboardEvent) : true;
   }
@@ -38,7 +47,26 @@ class FakeTerminal {
   onKey(cb: (e: { key: string; domEvent: KeyboardEvent }) => void): void { this.keyHandlers.push(cb); }
   onSelectionChange(): void {}
   open(): void {}
-  write(): void {}
+  // OPEN-24 backpressure probe shape: mirrors xterm's private WriteBuffer so
+  // pendingWriteChars() can measure it, and write() can be told to throw the
+  // real xterm discard error once pending data crosses a test-set limit.
+  _core = { _writeBuffer: { _pendingData: 0, _writeBuffer: [] as string[] } };
+  writeCount = 0;
+  overflowAfter = Number.POSITIVE_INFINITY;
+  private parsedCbs: Array<() => void> = [];
+  write(data: string): void {
+    this.writeCount++;
+    this._core._writeBuffer._pendingData += data.length;
+    if (this._core._writeBuffer._pendingData > this.overflowAfter) {
+      throw new Error('write data discarded, use flow control to avoid losing data');
+    }
+  }
+  onWriteParsed(cb: () => void): { dispose(): void } {
+    this.parsedCbs.push(cb);
+    return { dispose: () => { this.parsedCbs = this.parsedCbs.filter((f) => f !== cb); } };
+  }
+  /** Test helper: fire the drain event xterm raises after parsing. */
+  emitWriteParsed(): void { for (const cb of this.parsedCbs.slice()) cb(); }
   focus(): void { this.focusCount++; }
   dispose(): void {}
 }
@@ -53,7 +81,7 @@ vi.mock('@xterm/addon-fit', () => ({
 
 vi.mock('@xterm/addon-webgl', () => ({
   WebglAddon: class FakeWebglAddon {
-    onContextLoss = (_: () => void) => ({ dispose() {} });
+    onContextLoss = () => ({ dispose() {} });
     dispose() {}
   },
 }));
@@ -100,6 +128,10 @@ vi.mock('./terminal-link-provider.js', () => ({
 
 vi.mock('./terminal-context-menu.js', () => ({
   showTerminalContextMenu: vi.fn(),
+}));
+
+vi.mock('./hover-card.js', () => ({
+  attachHoverCard: vi.fn(),
 }));
 
 class FakeClassList {
@@ -240,11 +272,11 @@ class FakeDocument {
 
 const mockClipboardWrite = vi.fn().mockResolvedValue(undefined);
 // Terminal copies go through the main process, not navigator.clipboard (#160).
-const mockVibeyardClipboardWrite = vi.fn().mockResolvedValue(undefined);
+const mockFineVibeClipboardWrite = vi.fn().mockResolvedValue(undefined);
 
 function makeWindowStub() {
   return {
-    vibeyard: {
+    finevibe: {
       pty: {
         write: mockPtyWrite,
         kill: mockPtyKill,
@@ -252,7 +284,7 @@ function makeWindowStub() {
         create: vi.fn(),
       },
       git: { getRemoteUrl: vi.fn(async () => null) },
-      clipboard: { write: mockVibeyardClipboardWrite },
+      clipboard: { write: mockFineVibeClipboardWrite },
       app: { openExternal: vi.fn() },
     },
   };
@@ -271,36 +303,36 @@ describe('terminal pending prompt injection', () => {
 
   it('passes pending prompt as initialPrompt to pty.create for claude', async () => {
     const { createTerminalPane, setPendingPrompt, spawnTerminal } = await import('./terminal-pane.js');
-    const mockPtyCreate = (window as any).vibeyard.pty.create;
+    const mockPtyCreate = (window as any).finevibe.pty.create;
 
     createTerminalPane('claude-1', '/project', null, false, '', 'claude');
     setPendingPrompt('claude-1', 'fix the bug');
     await spawnTerminal('claude-1');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('claude-1', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('claude-1', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);
     expect(mockPtyWrite).not.toHaveBeenCalled();
   });
 
   it('passes pending prompt as initialPrompt to pty.create for codex', async () => {
     const { createTerminalPane, setPendingPrompt, spawnTerminal } = await import('./terminal-pane.js');
-    const mockPtyCreate = (window as any).vibeyard.pty.create;
+    const mockPtyCreate = (window as any).finevibe.pty.create;
 
     createTerminalPane('codex-1', '/project', null, false, '', 'codex');
     setPendingPrompt('codex-1', 'fix the bug');
     await spawnTerminal('codex-1');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('codex-1', '/project', null, false, '', 'codex', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('codex-1', '/project', null, false, '', 'codex', 'fix the bug', undefined, '', undefined, undefined);
     expect(mockPtyWrite).not.toHaveBeenCalled();
   });
 
   it('does not pass initialPrompt when no pending prompt is set', async () => {
     const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
-    const mockPtyCreate = (window as any).vibeyard.pty.create;
+    const mockPtyCreate = (window as any).finevibe.pty.create;
 
     createTerminalPane('claude-2', '/project', null, false, '', 'claude');
     await spawnTerminal('claude-2');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('claude-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('claude-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined, undefined);
   });
 
   it('does not inject pending prompt from PTY output', async () => {
@@ -313,6 +345,55 @@ describe('terminal pending prompt injection', () => {
     handlePtyData('codex-2', 'some output');
     await vi.runAllTimersAsync();
     expect(mockPtyWrite).not.toHaveBeenCalled();
+  });
+});
+
+describe('P2-22 GithubLinkProvider late-registration guard', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+
+    vi.stubGlobal('document', new FakeDocument());
+    vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText: mockClipboardWrite } });
+  });
+
+  /** Window stub whose getRemoteUrl resolves a repo URL on a controllable tick. */
+  function stubRemoteUrl() {
+    let resolveUrl!: (v: string) => void;
+    const promise = new Promise<string>((res) => { resolveUrl = res; });
+    vi.stubGlobal('window', {
+      finevibe: {
+        pty: { write: mockPtyWrite, kill: mockPtyKill, resize: vi.fn(), create: vi.fn() },
+        git: { getRemoteUrl: () => promise },
+        clipboard: { write: mockFineVibeClipboardWrite },
+        app: { openExternal: vi.fn() },
+      },
+    });
+    return resolveUrl;
+  }
+
+  it('registers on the terminal while the pane is alive', async () => {
+    const { createTerminalPane, getTerminalInstance } = await import('./terminal-pane.js');
+    const resolveUrl = stubRemoteUrl();
+    createTerminalPane('claude-g1', '/project', null, false, '', 'claude');
+    const instance = getTerminalInstance('claude-g1')!;
+    const spy = vi.spyOn(instance.terminal as object, 'registerLinkProvider');
+    resolveUrl('https://github.com/o/r');
+    await Promise.resolve();
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('P2-22: a destroy before the getRemoteUrl answer skips the registration (no provider on a disposed terminal)', async () => {
+    const { createTerminalPane, destroyTerminal, getTerminalInstance } = await import('./terminal-pane.js');
+    const resolveUrl = stubRemoteUrl();
+    createTerminalPane('claude-g2', '/project', null, false, '', 'claude');
+    const instance = getTerminalInstance('claude-g2')!;
+    const spy = vi.spyOn(instance.terminal as object, 'registerLinkProvider');
+    destroyTerminal('claude-g2');
+    resolveUrl('https://github.com/o/r');
+    await Promise.resolve();
+    expect(spy).not.toHaveBeenCalled();
   });
 });
 
@@ -466,7 +547,7 @@ describe('pane attach, focus and fit are idempotent', () => {
 
   it('resizes the PTY only when the geometry actually changed', async () => {
     const { createTerminalPane, fitTerminal, showPane, getTerminalInstance } = await import('./terminal-pane.js');
-    const mockResize = (window as any).vibeyard.pty.resize;
+    const mockResize = (window as any).finevibe.pty.resize;
 
     createTerminalPane('fit-1', '/project', null, false, '', 'claude');
     showPane('fit-1', false); // fitTerminal skips a hidden pane
@@ -490,9 +571,9 @@ describe('pane attach, focus and fit are idempotent', () => {
     // Without a re-fit the memo would make that drop permanent and the CLI would
     // wrap at the 120x30 spawn default forever.
     const { createTerminalPane, fitTerminal, showPane, spawnTerminal, getTerminalInstance } = await import('./terminal-pane.js');
-    const mockResize = (window as any).vibeyard.pty.resize;
+    const mockResize = (window as any).finevibe.pty.resize;
     let releaseCreate: () => void;
-    (window as any).vibeyard.pty.create = vi.fn(
+    (window as any).finevibe.pty.create = vi.fn(
       () => new Promise<void>((resolve) => { releaseCreate = resolve; }),
     );
 
@@ -509,6 +590,56 @@ describe('pane attach, focus and fit are idempotent', () => {
 
     expect(mockResize).toHaveBeenCalledTimes(2);
     expect(mockResize).toHaveBeenLastCalledWith('fit-2', 200, 30);
+  });
+
+  it('coalesces a resize storm into one trailing resize at the settled geometry (row 121)', async () => {
+    // The owner's garble repro is a window drag: every frame used to put a
+    // SIGWINCH into each visible PTY, landing mid-write, where the TUI redraws
+    // its chrome into the grid it computed before the resize (spaced-out glyphs
+    // + a blank band). One leading + one trailing resize per gesture instead.
+    const { createTerminalPane, scheduleFitAllVisible, showPane, getTerminalInstance } = await import('./terminal-pane.js');
+    const mockResize = (window as any).finevibe.pty.resize;
+
+    createTerminalPane('storm-1', '/project', null, false, '', 'claude');
+    createTerminalPane('storm-2', '/project', null, false, '', 'claude');
+    showPane('storm-1', false);
+    showPane('storm-2', false);
+    const term1 = getTerminalInstance('storm-1')!.terminal as unknown as FakeTerminal;
+    const term2 = getTerminalInstance('storm-2')!.terminal as unknown as FakeTerminal;
+
+    // 30 frames of a window drag: every visible pane's geometry changes each frame.
+    scheduleFitAllVisible();
+    expect(mockResize).toHaveBeenCalledTimes(2); // leading edge: both panes, at once
+
+    for (let rows = 29; rows >= 1; rows--) {
+      term1.rows = rows;
+      term2.rows = rows;
+      scheduleFitAllVisible();
+    }
+    expect(mockResize).toHaveBeenCalledTimes(2); // nothing added while the gesture is live
+
+    vi.advanceTimersByTime(RESIZE_COALESCE_MS);
+    expect(mockResize).toHaveBeenCalledTimes(4);
+    expect(mockResize.mock.calls[2]).toEqual(['storm-1', 120, 1]); // FINAL geometry
+    expect(mockResize.mock.calls[3]).toEqual(['storm-2', 120, 1]);
+  });
+
+  it('keeps the show-pane / first-attach fit immediate (row 121 guardrail)', async () => {
+    // The coalescer is for storms only. renderLayout's tail fit — a tab switch,
+    // a pane becoming visible — must reach main with no 300 ms lag, or the
+    // incoming pane shows the outgoing geometry for a third of a second.
+    const { createTerminalPane, fitTerminal, showPane, getTerminalInstance } = await import('./terminal-pane.js');
+    const mockResize = (window as any).finevibe.pty.resize;
+
+    createTerminalPane('now-1', '/project', null, false, '', 'claude');
+    (getTerminalInstance('now-1')!.terminal as unknown as FakeTerminal).rows = 40;
+
+    showPane('now-1', false);
+    fitTerminal('now-1');
+
+    expect(mockResize).toHaveBeenCalledTimes(1);
+    expect(mockResize).toHaveBeenCalledWith('now-1', 120, 40);
+    expect(vi.getTimerCount()).toBe(0); // nothing pending behind the immediate fit
   });
 });
 
@@ -575,6 +706,20 @@ describe('applyThemeToAllTerminals()', () => {
 
     expect((instance.terminal as unknown as FakeTerminal).options.theme).toBe(lightTerminalTheme);
   });
+
+  // Audit row 115: Option must reach the PTY as Meta (ESC-prefix), not a
+  // composed Unicode char, or every Alt/Meta binding in a fullscreen TUI is
+  // dead. macOptionClickForcesSelection stays unset (false): row 69 owns the
+  // Option+click decision, this pins keyboard Meta only.
+  it('constructs session panes with macOptionIsMeta enabled', async () => {
+    const { createTerminalPane, getTerminalInstance } = await import('./terminal-pane.js');
+
+    createTerminalPane('option-meta-1', '/project', null, false, '', 'claude');
+    const options = (getTerminalInstance('option-meta-1')!.terminal as unknown as FakeTerminal).options;
+
+    expect(options.macOptionIsMeta).toBe(true);
+    expect(options.macOptionClickForcesSelection).toBeUndefined();
+  });
 });
 
 describe('terminal Ctrl+Shift+C clipboard copy', () => {
@@ -596,7 +741,7 @@ describe('terminal Ctrl+Shift+C clipboard copy', () => {
     term.setSelection('hello world');
     term.simulateKey({ ctrlKey: true, shiftKey: true, key: 'C', type: 'keydown' });
 
-    expect(mockVibeyardClipboardWrite).toHaveBeenCalledWith('hello world', 'explicit');
+    expect(mockFineVibeClipboardWrite).toHaveBeenCalledWith('hello world', 'explicit');
   });
 
   it('does not copy on keyup', async () => {
@@ -607,7 +752,7 @@ describe('terminal Ctrl+Shift+C clipboard copy', () => {
     term.setSelection('hello world');
     term.simulateKey({ ctrlKey: true, shiftKey: true, key: 'C', type: 'keyup' });
 
-    expect(mockVibeyardClipboardWrite).not.toHaveBeenCalled();
+    expect(mockFineVibeClipboardWrite).not.toHaveBeenCalled();
   });
 
   it('does not copy when nothing is selected', async () => {
@@ -618,7 +763,7 @@ describe('terminal Ctrl+Shift+C clipboard copy', () => {
     term.setSelection('');
     term.simulateKey({ ctrlKey: true, shiftKey: true, key: 'C', type: 'keydown' });
 
-    expect(mockVibeyardClipboardWrite).not.toHaveBeenCalled();
+    expect(mockFineVibeClipboardWrite).not.toHaveBeenCalled();
   });
 
   it('returns false to prevent default on Ctrl+Shift+C', async () => {
@@ -807,6 +952,97 @@ describe('profile label in status-line cost string', () => {
     expect(io()).toBe('5000 in / 300 out');
   });
 
+  it('leads the cost cluster with plan usage limits, and drops them when the preference is off', async () => {
+    const { appState } = await import('../state.js');
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { createTerminalPane, refreshCostDisplays } = await import('./terminal-pane.js');
+    const instance = makePane(createTerminalPane, 'pb-lim', 'claude', undefined);
+    const cd = () => instance.element.querySelector('.cost-display')!;
+    const inAnHour = Math.floor(Date.now() / 1000) + 3600;
+
+    // No data (API-key login, or before the first reply): no segment.
+    expect(cd().querySelector('.ssl-limits')).toBeNull();
+
+    setRateLimits('claude:', {
+      five_hour: { used_percentage: 78, resets_at: inAnHour },
+      seven_day: { used_percentage: 18, resets_at: inAnHour + 86400 },
+    });
+    refreshCostDisplays('claude:');
+    const lims = cd().querySelector('.ssl-limits')!;
+    expect(lims).not.toBeNull();
+    expect(cd().children[0]).toBe(lims);
+    expect(cd().children[1].className).toBe('ssl-vrule');
+    const five = lims.children[0];
+    expect(five.dataset.sev).toBe('warn');
+    expect(five.children.map((c: any) => c.textContent)).toEqual(['5h', '', '78%']);
+    expect(lims.children[2].children[2].textContent).toBe('18%');
+
+    appState.preferences.showUsageLimits = false;
+    refreshCostDisplays();
+    expect(cd().querySelector('.ssl-limits')).toBeNull();
+    appState.preferences.showUsageLimits = true;
+  });
+
+  it('keeps the limits segment attached across cost ticks so its hover card can show', async () => {
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { attachHoverCard } = await import('./hover-card.js');
+    const { createTerminalPane, refreshCostDisplays, updateCostDisplay } = await import('./terminal-pane.js');
+    const instance = makePane(createTerminalPane, 'pb-lim-hover', 'claude', '/cfg/hover');
+    const cd = () => instance.element.querySelector('.cost-display')!;
+    setRateLimits('claude:/cfg/hover', { five_hour: { used_percentage: 59, resets_at: Math.floor(Date.now() / 1000) + 3600 } });
+    refreshCostDisplays('claude:/cfg/hover');
+
+    const lims = cd().querySelector('.ssl-limits')!;
+    // The hover card's text is built lazily, so the countdown is current when shown.
+    const call = vi.mocked(attachHoverCard).mock.calls.find(([target]) => target === lims)!;
+    expect(typeof call[1]).toBe('function');
+    expect((call[1] as () => string)()).toMatch(/^5-hour limit: 59% used · resets in [0-9hm ]+$/);
+    const removeSpy = vi.spyOn(lims, 'remove');
+    const replaceSpy = vi.spyOn(cd(), 'replaceChildren');
+    const appendSpy = vi.spyOn(cd(), 'appendChild');
+
+    const cost = {
+      totalCostUsd: 1, totalInputTokens: 10, totalOutputTokens: 5,
+      cacheReadTokens: 0, cacheCreationTokens: 0, totalDurationMs: 0, totalApiDurationMs: 0, model: 'Opus',
+    };
+    updateCostDisplay('pb-lim-hover', cost);
+    updateCostDisplay('pb-lim-hover', { ...cost, totalDurationMs: 1000 });
+
+    // Never detached or re-inserted (either would cancel a pending tooltip).
+    expect(removeSpy).not.toHaveBeenCalled();
+    expect(replaceSpy).not.toHaveBeenCalled();
+    expect(appendSpy).not.toHaveBeenCalledWith(lims);
+    expect(cd().children[0]).toBe(lims);
+    expect(cd().children[1].className).toBe('ssl-vrule');
+    expect(cd().querySelector('.ssl-cost')!.textContent).toBe('$1.0000');
+  });
+
+  it('repaints every tab on the account, and only that account', async () => {
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { createTerminalPane, refreshCostDisplays, rateLimitAccountKey } = await import('./terminal-pane.js');
+    const a = makePane(createTerminalPane, 'acct-a', 'claude', '/cfg/work');
+    const b = makePane(createTerminalPane, 'acct-b', 'claude', '/cfg/work');
+    const other = makePane(createTerminalPane, 'acct-c', 'claude', undefined);
+    expect(rateLimitAccountKey('acct-a')).toBe('claude:/cfg/work');
+    expect(rateLimitAccountKey('acct-c')).toBe('claude:');
+    expect(rateLimitAccountKey('nope')).toBeNull();
+
+    setRateLimits('claude:/cfg/work', { five_hour: { used_percentage: 40 } });
+    refreshCostDisplays('claude:/cfg/work');
+    const has = (p: any) => p.element.querySelector('.cost-display')!.querySelector('.ssl-limits') !== null;
+    expect([has(a), has(b), has(other)]).toEqual([true, true, false]);
+  });
+
+  it('shows gateway spend in dollars when Claude sends them', async () => {
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { createTerminalPane, refreshCostDisplays } = await import('./terminal-pane.js');
+    const instance = makePane(createTerminalPane, 'pb-spend', 'claude', '/cfg/gw');
+    setRateLimits('claude:/cfg/gw', { spend_limit: { used_percentage: 54, used_usd: 271.4, limit_usd: 500 } });
+    refreshCostDisplays('claude:/cfg/gw');
+    const lim = instance.element.querySelector('.ssl-lim')!;
+    expect(lim.children.map((c: any) => c.textContent)).toEqual(['spend', '', '$271 / $500']);
+  });
+
   it('ignores profiles belonging to a different provider', async () => {
     const { appState } = await import('../state.js');
     const { createTerminalPane } = await import('./terminal-pane.js');
@@ -818,16 +1054,16 @@ describe('profile label in status-line cost string', () => {
     expect(costParts(instance)).toEqual({ pill: null, cost: '$0.0000' });
   });
 
-  it('refreshProfileLabels re-renders the prefix after a second profile is added', async () => {
+  it('refreshCostDisplays re-renders the prefix after a second profile is added', async () => {
     const { appState } = await import('../state.js');
-    const { createTerminalPane, refreshProfileLabels } = await import('./terminal-pane.js');
+    const { createTerminalPane, refreshCostDisplays } = await import('./terminal-pane.js');
     appState.profiles.push(makeProfile('work', 'Work'));
 
     const instance = makePane(createTerminalPane, 'pb-5', 'claude', '/cfg/work');
     expect(costParts(instance)).toEqual({ pill: null, cost: '$0.0000' });
 
     appState.profiles.push(makeProfile('personal', 'Personal'));
-    refreshProfileLabels();
+    refreshCostDisplays();
 
     const cd = instance.element.querySelector('.cost-display')!;
     expect(cd.querySelector('.ssl-pill')!.textContent).toBe('Work');
@@ -989,7 +1225,7 @@ describe('spawn failure surface (a0ee463)', () => {
 
   it('shows a Failed-to-start overlay with Retry when pty.create rejects', async () => {
     const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
-    (window as any).vibeyard.pty.create = vi.fn().mockRejectedValue(new Error('ConPTY spawn failed'));
+    (window as any).finevibe.pty.create = vi.fn().mockRejectedValue(new Error('ConPTY spawn failed'));
 
     const instance = createTerminalPane('fail-1', '/project', null, false, '', 'claude');
     // Callers fire spawnTerminal un-awaited; the rejection must not escape.
@@ -1010,7 +1246,7 @@ describe('spawn failure surface (a0ee463)', () => {
   it('marks the pane unspawned and relaunches the PTY when Retry is clicked', async () => {
     const { createTerminalPane, spawnTerminal, getTerminalInstance } = await import('./terminal-pane.js');
     const mockPtyCreate = vi.fn().mockRejectedValueOnce(new Error('missing binary'));
-    (window as any).vibeyard.pty.create = mockPtyCreate;
+    (window as any).finevibe.pty.create = mockPtyCreate;
     const activity = await import('../session-activity.js');
 
     const instance = createTerminalPane('fail-2', '/project', null, false, '', 'claude');
@@ -1029,14 +1265,14 @@ describe('spawn failure surface (a0ee463)', () => {
 
     expect(mockPtyCreate).toHaveBeenCalledTimes(2);
     // Fresh start, not a resume: the failed spawn never reached isResume=true.
-    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined, undefined);
     expect(getTerminalInstance('fail-2')!.spawned).toBe(true);
   });
 
   it('retypes the pending prompt into the relaunched session after a failed spawn', async () => {
     const { createTerminalPane, spawnTerminal, setPendingPrompt } = await import('./terminal-pane.js');
     const mockPtyCreate = vi.fn().mockRejectedValueOnce(new Error('spawn denied'));
-    (window as any).vibeyard.pty.create = mockPtyCreate;
+    (window as any).finevibe.pty.create = mockPtyCreate;
 
     const instance = createTerminalPane('fail-3', '/project', null, false, '', 'claude');
     await spawnTerminal('fail-3');
@@ -1049,8 +1285,288 @@ describe('spawn failure surface (a0ee463)', () => {
     instance.element.querySelector('.respawn-btn')!.dispatchEvent('click');
     await vi.runAllTimersAsync();
 
-    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-3', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-3', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);
     // Recovery clears the failure overlay.
     expect(instance.element.querySelector('.terminal-exit-overlay')).toBeNull();
+  });
+});
+
+// Row 60 regression lock: the gate silently no-ops when attached before
+// terminal.open() (_selectionService does not exist yet), and the pre-fix call
+// site sat in createTerminal - so the whole session-pane lane shipped without
+// local drag selection under SGR-mouse TUIs while every unit test stayed green.
+// The FakeTerminal above cannot catch that (its open() is a no-op), so pin the
+// call ORDER in the source itself.
+describe('mouse gate attach order (row 60)', () => {
+  it('attaches attachMouseForwardingGate only after terminal.open()', () => {
+    const src = readFileSync(new URL('./terminal-pane.ts', import.meta.url), 'utf8');
+    const openAt = src.indexOf('.terminal.open(');
+    const gateAt = src.indexOf('attachMouseForwardingGate(instance.terminal)');
+    expect(openAt).toBeGreaterThan(-1);
+    expect(gateAt).toBeGreaterThan(-1);
+    expect(gateAt).toBeGreaterThan(openAt);
+    expect(src).not.toMatch(/attachMouseForwardingGate\(terminal\)/); // no pre-open call left
+  });
+});
+
+// --- P2 I1b: lead charter injection at spawn (team-lead-persona-plan M1) ---
+
+/** Register one session in appState's index with an optional project lead,
+ * bypassing the mutators (their persist() needs the state IPC the stub lacks).
+ * `state` is the module instance the test just imported: `vi.resetModules()`
+ * gives every dynamic import of state.js its own appState singleton. */
+function seedLeadSession(state: typeof import('../state.js'), sessionId: string, lead?: ProjectLead): void {
+  state._resetForTesting();
+  const session = { id: sessionId, name: 'S', providerId: 'claude', cliSessionId: null, createdAt: '2026-01-01T00:00:00.000Z' } as SessionRecord;
+  const project = {
+    id: 'p-lead', name: 'P', path: '/project', sessions: [session], activeSessionId: sessionId,
+    layout: { mode: 'tabs', splitPanes: [], splitDirection: 'horizontal' },
+    ...(lead ? { lead } : {}),
+  } as ProjectRecord;
+  state.appState.projects.push(project);
+  (state.appState as unknown as { sessionIndex: Map<string, { project: ProjectRecord; session: SessionRecord }> })
+    .sessionIndex.set(sessionId, { project, session });
+}
+
+describe('spawn lead charter injection', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.stubGlobal('document', new FakeDocument());
+    vi.stubGlobal('window', makeWindowStub());
+    vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText: mockClipboardWrite } });
+  });
+
+  it('system-prompt lane: the charter rides systemPrompt with no queued prompt', async () => {
+    const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
+    seedLeadSession(await import('../state.js'), 'lead-1', { name: 'Dana', charter: 'Own the release train.', enabled: true });
+    createTerminalPane('lead-1', '/project', null, false, '', 'claude');
+    await spawnTerminal('lead-1');
+
+    expect((window as any).finevibe.pty.create).toHaveBeenCalledWith(
+      'lead-1', '/project', null, false, '', 'claude', undefined, 'Own the release train.', '', undefined, undefined);
+  });
+
+  it('system-prompt lane: a queued team prompt stays first, the fenced charter follows', async () => {
+    const { createTerminalPane, setPendingSystemPrompt, spawnTerminal } = await import('./terminal-pane.js');
+    seedLeadSession(await import('../state.js'), 'lead-2', { name: 'Dana', charter: 'Own the release train.', enabled: true });
+    createTerminalPane('lead-2', '/project', null, false, '', 'codex');
+    setPendingSystemPrompt('lead-2', 'You are the CMO.');
+    await spawnTerminal('lead-2');
+
+    const systemPrompt = (window as any).finevibe.pty.create.mock.calls[0][7];
+    expect(systemPrompt).toBe('You are the CMO.\n\n[Project lead - Dana]\nOwn the release train.\n[/Project lead]');
+  });
+
+  it('no system-prompt lane: the charter is fenced in front of the queued prompt', async () => {
+    const { createTerminalPane, setPendingPrompt, spawnTerminal } = await import('./terminal-pane.js');
+    seedLeadSession(await import('../state.js'), 'lead-3', { name: 'Dana', charter: 'Own the release train.', enabled: true });
+    createTerminalPane('lead-3', '/project', null, false, '', 'copilot');
+    setPendingPrompt('lead-3', 'fix the bug');
+    await spawnTerminal('lead-3');
+
+    expect((window as any).finevibe.pty.create).toHaveBeenCalledWith(
+      'lead-3', '/project', null, false, '', 'copilot',
+      '[Project lead - Dana]\nOwn the release train.\n[/Project lead]\n\nfix the bug', undefined, '', undefined, undefined);
+  });
+
+  it('disabled lead: pty.create receives the parameters untouched', async () => {
+    const { createTerminalPane, setPendingPrompt, spawnTerminal } = await import('./terminal-pane.js');
+    seedLeadSession(await import('../state.js'), 'lead-4', { name: 'Dana', charter: 'Own the release train.', enabled: false });
+    createTerminalPane('lead-4', '/project', null, false, '', 'claude');
+    setPendingPrompt('lead-4', 'fix the bug');
+    await spawnTerminal('lead-4');
+
+    expect((window as any).finevibe.pty.create).toHaveBeenCalledWith(
+      'lead-4', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);
+  });
+
+  it('oversize charter: the spawn is refused (no truncated charter reaches argv)', async () => {
+    const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
+    seedLeadSession(await import('../state.js'), 'lead-5', { name: 'Dana', charter: 'x'.repeat(4097), enabled: true });
+    createTerminalPane('lead-5', '/project', null, false, '', 'claude');
+    await spawnTerminal('lead-5');
+
+    expect((window as any).finevibe.pty.create).not.toHaveBeenCalled();
+  });
+
+  it('no system-prompt lane: a restart carries no charter (the queued prompt was consumed at the first spawn)', async () => {
+    const { createTerminalPane, getTerminalInstance, setPendingPrompt, spawnTerminal } = await import('./terminal-pane.js');
+    const { composeLeadLaunch } = await import('../state/session-factory.js');
+    seedLeadSession(await import('../state.js'), 'lead-6', { name: 'Dana', charter: 'Own the release train.', enabled: true });
+    createTerminalPane('lead-6', '/project', null, false, '', 'copilot');
+    setPendingPrompt('lead-6', 'fix the bug');
+    await spawnTerminal('lead-6');
+    // First spawn: fenced charter in front of the queued prompt.
+    expect((window as any).finevibe.pty.create.mock.calls[0][6])
+      .toBe('[Project lead - Dana]\nOwn the release train.\n[/Project lead]\n\nfix the bug');
+    // The pane is now resume-marked and the queue is drained, so the next
+    // spawn has no lane to carry the charter: composing it yields nothing,
+    // and the argv is the pre-feature launch (M1 coverage limit).
+    const instance = getTerminalInstance('lead-6')!;
+    expect(instance.isResume).toBe(true);
+    expect(instance.pendingPrompt).toBeNull();
+    expect(composeLeadLaunch({
+      lead: { name: 'Dana', charter: 'Own the release train.', enabled: true },
+      systemPromptInjection: false,
+      initialPrompt: instance.pendingPrompt ?? undefined,
+    })).toEqual({ systemPrompt: undefined, initialPrompt: undefined });
+  });
+});
+
+// OPEN-24: the producer gate (pause the PTY when xterm's write buffer runs
+// deep) and the consumer guard (a discard throw must never escape as an
+// uncaught renderer error). The gate is only installed when the terminal
+// exposes onWriteParsed - that drain event is what guarantees the resume, so
+// a paused pane can never freeze (no ack that never arrives).
+describe('OPEN-24 write backpressure', () => {
+  const mockSetFlow = vi.fn();
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.stubGlobal('document', new FakeDocument());
+    vi.stubGlobal('window', {
+      finevibe: {
+        pty: { write: mockPtyWrite, kill: mockPtyKill, resize: vi.fn(), create: vi.fn(), setFlowControl: mockSetFlow },
+        git: { getRemoteUrl: vi.fn(async () => null) },
+        clipboard: { write: mockFineVibeClipboardWrite },
+        app: { openExternal: vi.fn() },
+      },
+    });
+    vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText: mockClipboardWrite } });
+  });
+
+  it('pauses the PTY once pending chars cross FLOW_PAUSE_CHARS', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-pause', '/project', null, false, '', 'claude');
+    expect(getTerminalInstance('flow-pause')).toBeDefined();
+
+    // One write of exactly the pause threshold: the coalescer ships <=64 KiB
+    // chunks, so reaching this in the renderer means the producer outpaced
+    // the pane - the gate must fire on the same chunk that crossed it.
+    handlePtyData('flow-pause', 'x'.repeat(FLOW_PAUSE_CHARS));
+
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-pause', true);
+    expect(mockSetFlow).not.toHaveBeenCalledWith('flow-pause', false);
+  });
+
+  it('resumes when the buffer drains below FLOW_RESUME_CHARS (no deadlock)', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS, FLOW_RESUME_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-resume', '/project', null, false, '', 'claude');
+    const terminal = getTerminalInstance('flow-resume')!.terminal as unknown as FakeTerminal;
+
+    handlePtyData('flow-resume', 'x'.repeat(FLOW_PAUSE_CHARS));
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-resume', true);
+
+    // The drain event xterm fires after parsing, with the buffer under the
+    // resume threshold: the resume MUST go out on this event alone.
+    terminal._core._writeBuffer._pendingData = Math.floor(FLOW_RESUME_CHARS / 2);
+    terminal.emitWriteParsed();
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-resume', false);
+  });
+
+  it('stays paused while the drain event fires above the resume threshold', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS, FLOW_RESUME_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-hold', '/project', null, false, '', 'claude');
+    const terminal = getTerminalInstance('flow-hold')!.terminal as unknown as FakeTerminal;
+
+    handlePtyData('flow-hold', 'x'.repeat(FLOW_PAUSE_CHARS));
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-hold', true);
+
+    // Drain fired but still deep (hysteresis band): no resume yet.
+    terminal._core._writeBuffer._pendingData = FLOW_RESUME_CHARS;
+    terminal.emitWriteParsed();
+    expect(mockSetFlow).not.toHaveBeenCalledWith('flow-hold', false);
+
+    // Now under the threshold: resume.
+    terminal._core._writeBuffer._pendingData = 0;
+    terminal.emitWriteParsed();
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-hold', false);
+  });
+
+  it('survives the xterm discard throw: logs it, never rethrows, forces the gate', async () => {
+    const { createTerminalPane, getTerminalInstance, handlePtyData } = await import('./terminal-pane.js');
+
+    createTerminalPane('flow-throw', '/project', null, false, '', 'claude');
+    const terminal = getTerminalInstance('flow-throw')!.terminal as unknown as FakeTerminal;
+    terminal.overflowAfter = 100;
+
+    // mockRestore() resets call history in vitest, so latch the observation.
+    let logged = false;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => { logged = true; });
+    try {
+      // The real xterm failure: WriteBuffer.write throws once pending data
+      // crosses 5e7 chars. handlePtyData must not let it escape.
+      expect(() => handlePtyData('flow-throw', 'x'.repeat(500))).not.toThrow();
+    } finally {
+      errorSpy.mockRestore();
+    }
+    // Not swallowed silently: the existing renderer error path logged it.
+    expect(logged).toBe(true);
+    // And the producer gate was forced on for this session.
+    expect(mockSetFlow).toHaveBeenCalledWith('flow-throw', true);
+  });
+
+  it('does not gate when the bridge lacks setFlowControl (old preload)', async () => {
+    vi.stubGlobal('window', {
+      finevibe: {
+        pty: { write: mockPtyWrite, kill: mockPtyKill, resize: vi.fn(), create: vi.fn() },
+        git: { getRemoteUrl: vi.fn(async () => null) },
+        clipboard: { write: mockFineVibeClipboardWrite },
+        app: { openExternal: vi.fn() },
+      },
+    });
+    const { createTerminalPane, handlePtyData } = await import('./terminal-pane.js');
+    const { FLOW_PAUSE_CHARS } = await import('./terminal-utils.js');
+
+    createTerminalPane('flow-nobridge', '/project', null, false, '', 'claude');
+    // The optional-call bridge must not throw on a payload-less stub.
+    expect(() => handlePtyData('flow-nobridge', 'x'.repeat(FLOW_PAUSE_CHARS))).not.toThrow();
+  });
+});
+
+describe('resume source session id plumbing', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+
+    vi.stubGlobal('document', new FakeDocument());
+    vi.stubGlobal('window', makeWindowStub());
+    vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText: mockClipboardWrite } });
+  });
+
+  // A FineVibe launch writes its transcript only into its own exclusive dir:
+  // a resume that does not name the source row's UI session id silently opens
+  // a NEW conversation. The trailing pty.create arg carries it.
+  it('passes the liveSessionId of the source row as the trailing pty.create arg', async () => {
+    const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
+    const mockPtyCreate = (window as any).finevibe.pty.create;
+
+    createTerminalPane('resume-1', '/project', 'cli-9', true, '', 'pi', undefined, '', undefined, 'ui-src-1');
+    await spawnTerminal('resume-1');
+
+    expect(mockPtyCreate).toHaveBeenCalledWith(
+      'resume-1', '/project', 'cli-9', true, '', 'pi', undefined, undefined, '', undefined, 'ui-src-1');
+  });
+
+  it('passes resumeSourceSessionId through for a non-Pi provider (main ignores it there)', async () => {
+    const { createTerminalPane, spawnTerminal } = await import('./terminal-pane.js');
+    const mockPtyCreate = (window as any).finevibe.pty.create;
+
+    createTerminalPane('resume-2', '/project', 'cli-8', true, '', 'claude', undefined, '', undefined, 'ui-src-2');
+    await spawnTerminal('resume-2');
+
+    expect(mockPtyCreate).toHaveBeenCalledWith(
+      'resume-2', '/project', 'cli-8', true, '', 'claude', undefined, undefined, '', undefined, 'ui-src-2');
   });
 });

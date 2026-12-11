@@ -4,6 +4,11 @@ import type { ProviderId, CliProviderCapabilities, InspectorEvent } from '../../
 import { getTerminalInstance } from './terminal-pane.js';
 import { inspectorState } from './session-inspector-state-ui.js';
 import { isCliSession } from '../session-utils.js';
+import { escapeHtml } from './escape-html.js';
+
+// Re-exported for the existing importers of this module (row 24 dedupe: the
+// body moved to escape-html.ts, the documented PA-34 home).
+export { escapeHtml };
 
 export function resetUIState(): void {
   inspectorState.expandedRows.clear();
@@ -31,7 +36,13 @@ export function renderUnsupportedGuard(
   const caps = getProviderCapabilities(providerId);
   if (caps?.[capability] === false) {
     const name = getProviderDisplayName(providerId);
-    container.innerHTML = `<div class="inspector-empty">${label} is not supported for ${name} sessions</div>`;
+    // Built with DOM nodes (row 25/31 review): an empty-state message is plain
+    // text, so textContent removes the HTML sink - and the escaping question -
+    // completely.
+    const empty = document.createElement('div');
+    empty.className = 'inspector-empty';
+    empty.textContent = `${label} is not supported for ${name} sessions`;
+    container.replaceChildren(empty);
     return true;
   }
   return false;
@@ -50,11 +61,19 @@ export function createToolInputEl(toolInput: unknown): HTMLPreElement {
   el.className = 'inspector-tool-input';
   el.addEventListener('click', (e) => e.stopPropagation());
   const text = JSON.stringify(toolInput, null, 2);
-  el.textContent = text.length > 2000 ? text.slice(0, 2000) + '\n...' : text;
+  if (text.length > 2000) {
+    // C5R-09: a slice mid astral-plane pair renders as U+FFFD; drop the
+    // dangling high surrogate, the intent chunkByUtf8Bytes documents.
+    const head = text.slice(0, 2000);
+    const cut = /[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head;
+    el.textContent = `${cut}\n...`;
+  } else {
+    el.textContent = text;
+  }
   return el;
 }
 
-export interface McpToolInfo {
+interface McpToolInfo {
   rawToolName: string;
   server: string;
   tool: string;
@@ -204,10 +223,6 @@ export function formatDuration(ms: number): string {
   return `${(ms / 60000).toFixed(1)}m`;
 }
 
-export function escapeHtml(str: string): string {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
 export function formatTokenCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K`;
@@ -225,7 +240,7 @@ export function badgeClass(type: string): string {
     case 'subagent_start': case 'subagent_stop': case 'teammate_idle': return 'agent';
     case 'session_end': case 'pre_compact': case 'post_compact': case 'instructions_loaded': return 'lifecycle';
     case 'task_created': case 'task_completed': return 'task';
-    case 'cwd_changed': case 'file_changed': case 'config_change': case 'worktree_create': case 'worktree_remove': case 'status_update': return 'system';
+    case 'cwd_changed': case 'file_changed': case 'config_change': case 'worktree_remove': case 'status_update': return 'system';
     case 'notification': return 'notify';
     default: return 'default';
   }
@@ -250,7 +265,6 @@ export function badgeLabel(type: string): string {
     case 'post_compact': return 'Compact';
     case 'task_created': return 'Task+';
     case 'task_completed': return 'Task OK';
-    case 'worktree_create': return 'Worktree+';
     case 'worktree_remove': return 'Worktree-';
     case 'cwd_changed': return 'CWD';
     case 'file_changed': return 'File';

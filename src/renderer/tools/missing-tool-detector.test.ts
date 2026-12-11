@@ -5,7 +5,7 @@ import type { ToolFailureData } from '../../shared/types.js';
 import type { ToolInfo } from './tool-catalog.js';
 
 vi.stubGlobal('window', {
-  vibeyard: {
+  finevibe: {
     store: { load: vi.fn().mockResolvedValue(null), save: vi.fn() },
     session: { onToolFailure: vi.fn() },
   },
@@ -63,6 +63,11 @@ describe('classifyError', () => {
 
   it('classifies exit code 126 as permission-denied', () => {
     expect(classifyError('Command exited with non-zero status code 126', baseTool)).toBe('permission-denied');
+  });
+
+  it('classifies the Windows "Access is denied." form as permission-denied', () => {
+    expect(classifyError("Program 'node.exe' failed: Access is denied.", baseTool)).toBe('permission-denied');
+    expect(classifyError('Access is denied.', baseTool)).toBe('permission-denied');
   });
 
   it('classifies auth error with matching pattern as auth-required', () => {

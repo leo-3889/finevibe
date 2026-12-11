@@ -2,10 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockLoad = vi.fn();
 const mockSave = vi.fn();
+const mockFsExists = vi.fn();
 
 vi.stubGlobal('window', {
-  vibeyard: {
+  finevibe: {
     store: { load: mockLoad, save: mockSave },
+    fs: { exists: mockFsExists },
   },
 });
 
@@ -23,9 +25,10 @@ vi.mock('./session-context.js', () => ({
   restoreContext: vi.fn(),
 }));
 
-const { mockShowConfirmDialog, mockGetStatus } = vi.hoisted(() => ({
+const { mockShowConfirmDialog, mockGetStatus, mockShowsBackgroundWork } = vi.hoisted(() => ({
   mockShowConfirmDialog: vi.fn(),
   mockGetStatus: vi.fn(),
+  mockShowsBackgroundWork: vi.fn(),
 }));
 
 vi.mock('./components/modal.js', () => ({
@@ -34,22 +37,27 @@ vi.mock('./components/modal.js', () => ({
 
 vi.mock('./session-activity.js', () => ({
   getStatus: mockGetStatus,
+  showsBackgroundWork: mockShowsBackgroundWork,
 }));
 
 import { appState, _resetForTesting } from './state';
 import {
   closeSessionWithConfirm,
   closeAllSessionsWithConfirm,
+  closeSessionById,
+  closeSessionIfFileMissing,
   closeOtherSessionsWithConfirm,
   closeSessionsFromRightWithConfirm,
   closeSessionsFromLeftWithConfirm,
   confirmAppClose,
+  needsCloseConfirmation,
 } from './session-close';
 
 beforeEach(() => {
   vi.clearAllMocks();
   uuidCounter = 0;
   mockGetStatus.mockReturnValue('idle');
+  mockShowsBackgroundWork.mockReturnValue(false);
   _resetForTesting();
 });
 
@@ -67,6 +75,49 @@ function confirmDialog() {
   const [, , options] = mockShowConfirmDialog.mock.calls[0];
   options.onConfirm();
 }
+
+describe('background work', () => {
+  // The predicate is the tab ring's (session-activity's showsBackgroundWork,
+  // true only on a completed turn), so the warning appears exactly when the
+  // user can see the marker.
+  it('warns before closing a tab showing background work', () => {
+    const { project, sessions } = seedProject(1);
+    mockGetStatus.mockReturnValue('completed');
+    mockShowsBackgroundWork.mockReturnValue(true);
+
+    closeSessionWithConfirm(project.id, sessions[0].id);
+
+    const [title, message] = mockShowConfirmDialog.mock.calls[0];
+    expect(title).toBe('Close session');
+    expect(message).toBe("'S1' has background work that may still be running. Closing will stop it.");
+    expect(project.sessions).toHaveLength(1);
+    confirmDialog();
+    expect(project.sessions).toHaveLength(0);
+  });
+
+  it('words multi-session dialogs by what is running', () => {
+    const { project, sessions } = seedProject(2);
+    mockGetStatus.mockImplementation((id: string) => (id === sessions[0].id ? 'working' : 'completed'));
+    mockShowsBackgroundWork.mockImplementation((id: string) => id === sessions[1].id);
+
+    expect(needsCloseConfirmation(sessions[1].id)).toBe(true);
+    closeAllSessionsWithConfirm(project.id);
+    expect(mockShowConfirmDialog.mock.calls[0][1]).toBe(
+      '2 sessions are still active or running background work. Closing will stop them.');
+
+    mockGetStatus.mockReturnValue('completed');
+    const onQuit = vi.fn();
+    confirmAppClose(onQuit);
+    expect(mockShowConfirmDialog.mock.calls[1][1]).toBe(
+      'A session has background work that may still be running. Quitting will stop it.');
+    expect(onQuit).not.toHaveBeenCalled();
+
+    mockShowsBackgroundWork.mockReturnValue(true);
+    closeAllSessionsWithConfirm(project.id);
+    expect(mockShowConfirmDialog.mock.calls[2][1]).toBe(
+      '2 sessions have background work that may still be running. Closing will stop it.');
+  });
+});
 
 describe('closeSessionWithConfirm', () => {
   it.each(['waiting', 'idle', 'completed'] as const)(
@@ -356,7 +407,7 @@ describe('confirmAppClose', () => {
 
     expect(mockShowConfirmDialog).toHaveBeenCalledTimes(1);
     const [title, message, options] = mockShowConfirmDialog.mock.calls[0];
-    expect(title).toBe('Quit Vibeyard');
+    expect(title).toBe('Quit FineVibe');
     expect(message).toBe('A session is still active. Quitting will interrupt it.');
     expect(options.confirmLabel).toBe('Quit');
     expect(onConfirm).not.toHaveBeenCalled();
@@ -398,7 +449,7 @@ describe('confirmAppClose', () => {
 
     expect(mockShowConfirmDialog).toHaveBeenCalledTimes(1);
     const [title, message, options] = mockShowConfirmDialog.mock.calls[0];
-    expect(title).toBe('Quit Vibeyard');
+    expect(title).toBe('Quit FineVibe');
     expect(message).toBe('3 sessions are still active. Quitting will interrupt them.');
     expect(options.confirmLabel).toBe('Quit');
   });
@@ -409,10 +460,16 @@ describe('confirmAppClose', () => {
       id === sessions[0].id ? 'working' : 'idle',
     );
     const onConfirm = vi.fn();
+    const onCancel = vi.fn();
 
-    confirmAppClose(onConfirm);
+    confirmAppClose(onConfirm, onCancel);
 
     expect(mockShowConfirmDialog).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+    // Audit row 89: the dialog must be able to report an explicit Cancel —
+    // main's close watchdog cannot tell Cancel from a hung renderer otherwise.
+    mockShowConfirmDialog.mock.calls[0][2].onCancel();
+    expect(onCancel).toHaveBeenCalledTimes(1);
     expect(onConfirm).not.toHaveBeenCalled();
   });
 });
@@ -454,5 +511,95 @@ describe('closeSessionsFromLeftWithConfirm', () => {
     expect(mockShowConfirmDialog).toHaveBeenCalledTimes(1);
     confirmDialog();
     expect(project.sessions.map((s) => s.id)).toEqual([sessions[1].id, sessions[2].id]);
+  });
+});
+
+describe('needsCloseConfirmation', () => {
+  it('is true for working and input sessions when the preference is on', () => {
+    const { sessions } = seedProject(2);
+    appState.setPreference('confirmCloseWorkingSession', true);
+    mockGetStatus.mockImplementation((id: string) => (id === sessions[0].id ? 'working' : 'input'));
+    expect(needsCloseConfirmation(sessions[0].id)).toBe(true);
+    expect(needsCloseConfirmation(sessions[1].id)).toBe(true);
+  });
+
+  it('is true for a session only running background work, and false when the preference is off', () => {
+    const { sessions } = seedProject(1);
+    appState.setPreference('confirmCloseWorkingSession', true);
+    mockGetStatus.mockReturnValue('completed');
+    mockShowsBackgroundWork.mockReturnValue(true);
+    expect(needsCloseConfirmation(sessions[0].id)).toBe(true);
+    appState.setPreference('confirmCloseWorkingSession', false);
+    expect(needsCloseConfirmation(sessions[0].id)).toBe(false);
+  });
+
+  it('is false for waiting and never-started sessions', () => {
+    const { sessions } = seedProject(1);
+    appState.setPreference('confirmCloseWorkingSession', true);
+    mockGetStatus.mockReturnValue('waiting');
+    expect(needsCloseConfirmation(sessions[0].id)).toBe(false);
+    mockGetStatus.mockReturnValue('idle');
+    expect(needsCloseConfirmation('never-started')).toBe(false);
+  });
+});
+
+describe('closeSessionById', () => {
+  it('removes the session from its owning project with no confirm gate', () => {
+    const { project, sessions } = seedProject(2);
+    mockGetStatus.mockReturnValue('working'); // by-id close is the unattended path: never prompts
+
+    closeSessionById(sessions[0].id);
+
+    expect(project.sessions.map((s) => s.id)).toEqual([sessions[1].id]);
+    expect(mockShowConfirmDialog).not.toHaveBeenCalled();
+  });
+
+  it('finds the owning project among several', () => {
+    const a = seedProject(1);
+    const b = seedProject(1);
+
+    closeSessionById(b.sessions[0].id);
+
+    expect(a.project.sessions).toHaveLength(1);
+    expect(b.project.sessions).toHaveLength(0);
+  });
+
+  it('is a no-op for an unknown session id', () => {
+    const { project } = seedProject(1);
+
+    closeSessionById('no-such-session');
+
+    expect(project.sessions).toHaveLength(1);
+    expect(mockShowConfirmDialog).not.toHaveBeenCalled();
+  });
+});
+
+describe('closeSessionIfFileMissing', () => {
+  it('probes the exact path and keeps the session when the file exists', async () => {
+    const { project, sessions } = seedProject(1);
+    mockFsExists.mockResolvedValue(true);
+
+    await expect(closeSessionIfFileMissing(sessions[0].id, '/p/S1.md')).resolves.toBe(false);
+
+    expect(mockFsExists).toHaveBeenCalledWith('/p/S1.md');
+    expect(project.sessions).toHaveLength(1);
+  });
+
+  it('closes the session and returns true when the file is gone', async () => {
+    const { project, sessions } = seedProject(1);
+    mockFsExists.mockResolvedValue(false);
+
+    await expect(closeSessionIfFileMissing(sessions[0].id, '/p/gone.md')).resolves.toBe(true);
+
+    expect(project.sessions).toHaveLength(0);
+  });
+
+  it('propagates a failed exists() probe without closing (the module has no catch)', async () => {
+    const { project, sessions } = seedProject(1);
+    mockFsExists.mockRejectedValue(new Error('IPC channel unavailable'));
+
+    await expect(closeSessionIfFileMissing(sessions[0].id, '/p/S1.md')).rejects.toThrow('IPC channel unavailable');
+
+    expect(project.sessions).toHaveLength(1);
   });
 });

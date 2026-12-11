@@ -1,4 +1,6 @@
-import type { BoardTask, CostInfo, ContextWindowInfo, ArchivedSession, ProviderId } from '../../../shared/types.js';
+import type {
+  BoardTask, CostInfo, ContextWindowInfo, ArchivedSession, ProviderId, LeadReviewNote,
+} from '../../../shared/types.js';
 import { appState } from '../../state.js';
 import { getColumnByBehavior, updateTask, moveTask, deleteTask, getTagColor } from '../../board-state.js';
 import { getStatus, STATUS_GLYPH, type SessionStatus } from '../../session-activity.js';
@@ -18,12 +20,19 @@ export function statusLabel(status: SessionStatus): string {
     case 'idle': return t('board.status.idle');
     case 'completed': return t('board.status.done');
     case 'input': return t('board.status.input');
+    case 'stopped': return t('board.status.stopped');
   }
 }
 
 export function createCardElement(task: BoardTask): HTMLElement {
   const el = document.createElement('div');
   el.className = 'board-card';
+  // Announces the card and its title (audit a11y pass), and claims keyboard
+  // activation (audit row 15): focusable, Enter/Space open the same edit
+  // modal as a body click; the focus ring lives in kanban.css.
+  el.setAttribute('role', 'button');
+  el.setAttribute('aria-label', task.title);
+  el.setAttribute('tabindex', '0');
   el.dataset.taskId = task.id;
   el.draggable = true;
 
@@ -115,9 +124,22 @@ export function createCardElement(task: BoardTask): HTMLElement {
   const metricsRow = buildMetricsRow(task);
   if (metricsRow) el.appendChild(metricsRow);
 
+  // Lead-review verdict (team-lead-persona-plan M2/I2). Compact one-liner; the
+  // full summary rides the tooltip. Absent note = nothing rendered.
+  if (task.leadReview) el.appendChild(buildLeadReviewRow(task.leadReview));
+
   // Click card body -> edit modal
   el.addEventListener('click', (e) => {
     if ((e.target as HTMLElement).closest('button')) return;
+    showTaskModal('edit', task);
+  });
+
+  // Enter/Space on the focused card -> same action as a body click
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    // The run button is focusable itself and handles its own keys.
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.preventDefault(); // Space would scroll the board
     showTaskModal('edit', task);
   });
 
@@ -161,14 +183,14 @@ export async function runTask(task: BoardTask): Promise<void> {
     const existingSession = project.sessions.find(s => s.cliSessionId === task.cliSessionId);
     if (existingSession) {
       appState.setActiveSession(project.id, existingSession.id);
-      updateTask(task.id, { sessionId: existingSession.id });
+      updateTask(task.id, { sessionId: existingSession.id, leadReview: undefined });
       resumed = true;
     } else {
       const archived = project.sessionHistory?.find(a => a.cliSessionId === task.cliSessionId);
       if (archived) {
         const session = await appState.resumeFromHistorySafe(project.id, archived.id);
         if (session) {
-          updateTask(task.id, { sessionId: session.id });
+          updateTask(task.id, { sessionId: session.id, leadReview: undefined });
           resumed = true;
         }
       }
@@ -195,7 +217,9 @@ export async function runTask(task: BoardTask): Promise<void> {
         ? appState.addPlanSession(project.id, sessionName, true, task.providerId, task.profileId)
         : appState.addSession(project.id, sessionName, undefined, task.providerId, task.profileId));
     if (session) {
-      updateTask(task.id, { sessionId: session.id });
+      // A fresh run is a fresh verdict: drop the previous run's note (the key
+      // serializes away — zero-delta holds for the unreviewed card).
+      updateTask(task.id, { sessionId: session.id, leadReview: undefined });
       const activeCol = getColumnByBehavior('active');
       if (activeCol && task.columnId !== activeCol.id) {
         moveTask(task.id, activeCol.id, 0);
@@ -209,7 +233,7 @@ export async function runTask(task: BoardTask): Promise<void> {
   }
 }
 
-export function focusTaskSession(task: BoardTask): void {
+function focusTaskSession(task: BoardTask): void {
   const project = appState.activeProject;
   if (!project || !task.sessionId) return;
   appState.setActiveSession(project.id, task.sessionId);
@@ -235,6 +259,28 @@ function getArchivedCost(task: BoardTask): ArchivedSession['cost'] | null {
   return appState.activeProject?.sessionHistory?.find(
     (a) => a.cliSessionId === task.cliSessionId,
   )?.cost ?? null;
+}
+
+function buildLeadReviewRow(note: LeadReviewNote): HTMLElement {
+  const row = document.createElement('div');
+  row.className = `board-card-review ${note.verdict}`;
+  const glyph = document.createElement('span');
+  glyph.className = 'board-card-review-glyph';
+  glyph.textContent = note.verdict === 'approved' ? '\u2713' : '!';
+  row.appendChild(glyph);
+  const label = document.createElement('span');
+  label.className = 'board-card-review-label';
+  label.textContent = note.verdict === 'approved'
+    ? t('board.card.reviewApproved')
+    : t('board.card.reviewFlagged');
+  row.appendChild(label);
+  if (note.summary) {
+    row.title = t('board.card.reviewTooltip', {
+      when: new Date(note.createdAt).toLocaleString(),
+      summary: note.summary,
+    });
+  }
+  return row;
 }
 
 function buildMetricsRow(task: BoardTask): HTMLElement | null {

@@ -18,9 +18,27 @@ vi.mock('./hook-commands', () => ({
   installEventScript: vi.fn(),
 }));
 
+// The -X utf8 test needs copilot-hooks' Windows branch on any host. `isWin`
+// is a module-load const in platform.ts, so the mock re-exports it as a getter
+// over a mutable stub (fs-utils.test.ts idiom) and `buildHookEntry`
+// (copilot-hooks.ts:164) reads the live binding per call.
+//
+// The previous shape flipped that branch by mutating the module registry:
+// vi.resetModules() + vi.doMock('./platform') + Promise.all([import('fs'),
+// import('./copilot-hooks')]). That races vitest's manual-mock factory cache:
+// `vi.resetModules()` deliberately skips `mock:` nodes, so a re-imported graph
+// re-resolves the fs/hook-commands factories through
+// NativeModuleMocker.getFactoryModule, and a mocked module re-requested while
+// its factory promise is still pending resolves to the circular placeholder
+// (`{ __factoryPromise }`, checkCircularManualMock) instead of the exports the
+// suite-level `mockWriteFileSync`/`mockInstallEventScript` bindings captured.
+// Which side wins depends on transform/evaluate interleaving, so the file is
+// green solo and red under parallel load. Nothing in this file touches the
+// registry now.
+const platformStub = vi.hoisted(() => ({ isWin: false, pythonBin: '/usr/bin/python3' }));
 vi.mock('./platform', () => ({
-  isWin: false,
-  pythonBin: '/usr/bin/python3',
+  get isWin() { return platformStub.isWin; },
+  get pythonBin() { return platformStub.pythonBin; },
 }));
 
 import * as fs from 'fs';
@@ -42,7 +60,7 @@ const mockInstallEventScript = vi.mocked(installEventScript);
 const n = (p: string) => p.replace(/\\/g, '/');
 
 const PROJECT = '/mock/project';
-const HOOK_FILE = path.join(PROJECT, '.github', 'hooks', 'vibeyard-copilot-hooks.json');
+const HOOK_FILE = path.join(PROJECT, '.github', 'hooks', 'finevibe-copilot-hooks.json');
 
 function mockFiles(rawFiles: Record<string, string>): void {
   const files: Record<string, string> = {};
@@ -60,6 +78,8 @@ function findWrite(target: string): [any, any] | undefined {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  platformStub.isWin = false;
+  platformStub.pythonBin = '/usr/bin/python3';
   _resetForTesting();
 });
 
@@ -121,7 +141,7 @@ describe('installCopilotHooks', () => {
     }
   });
 
-  it('every entry contains the vibeyard hook marker', () => {
+  it('every entry contains the finevibe hook marker', () => {
     mockFiles({});
     installCopilotHooks(PROJECT);
     const { hooks } = JSON.parse(String(findWrite(HOOK_FILE)![1]));
@@ -129,6 +149,44 @@ describe('installCopilotHooks', () => {
       for (const h of entries) {
         expect(h.bash).toContain(COPILOT_HOOK_MARKER);
         expect(h.powershell).toContain(COPILOT_HOOK_MARKER);
+      }
+    }
+  });
+
+  // P2-23: the bash branch always read the live pythonBin binding; the
+  // PowerShell branch hardcoded bare `python`, so hooks died silently on
+  // installs where the interpreter was re-pointed (py -3, probed POSIX
+  // candidate). Both fields must carry the resolved interpreter.
+  it('every powershell command carries the resolved pythonBin, not literal python', () => {
+    mockFiles({});
+    installCopilotHooks(PROJECT);
+    const { hooks } = JSON.parse(String(findWrite(HOOK_FILE)![1]));
+    for (const [, entries] of Object.entries(hooks) as [string, any[]][]) {
+      for (const h of entries) {
+        expect(h.powershell.startsWith('/usr/bin/python3 ')).toBe(true);
+        expect(h.powershell.startsWith('python ')).toBe(false);
+      }
+    }
+  });
+
+  it('passes -X utf8 on Windows on both shell fields (UTF-8 stdin fix)', () => {
+    // Python <3.15 decodes sys.stdin with the ANSI code page on Windows: a
+    // non-ASCII payload raises UnicodeDecodeError and the dispatcher dies,
+    // silently killing status/events/session-id capture. Both shell fields must
+    // carry the -X utf8 switch when isWin is set (see the platformStub note at
+    // the top of the file for why this is a stub flip, not a re-import).
+    platformStub.isWin = true;
+    platformStub.pythonBin = 'py -3';
+    mockFiles({});
+    installCopilotHooks(PROJECT);
+
+    const call = findWrite(HOOK_FILE);
+    expect(call, 'hook file not written').toBeDefined();
+    const { hooks } = JSON.parse(String(call![1]));
+    for (const entries of Object.values(hooks) as any[][]) {
+      for (const h of entries) {
+        expect(h.bash.startsWith('py -3 -X utf8 "')).toBe(true);
+        expect(h.powershell.startsWith('py -3 -X utf8 "')).toBe(true);
       }
     }
   });
@@ -142,7 +200,7 @@ describe('installCopilotHooks', () => {
     expect(start).toContain('"sessionStart"');
     expect(start).toContain('"session_start"');
     expect(start).toContain('"waiting"');
-    expect(start).toContain('"VIBEYARD_SESSION_ID"');
+    expect(start).toContain('"FINEVIBE_SESSION_ID"');
 
     const submit = hooks.userPromptSubmitted[0].bash as string;
     expect(submit).toContain('"userPromptSubmitted"');
@@ -162,6 +220,20 @@ describe('installCopilotHooks', () => {
     expect(end).toContain('"sessionEnd"');
     expect(end).toContain('"session_end"');
     expect(end).toContain('"completed"');
+  });
+
+  it('the dispatcher reconfigures stdin to UTF-8 before its first json.load(sys.stdin)', () => {
+    // Windows UTF-8 stdin fix, script-body layer (see STDIN_UTF8_GUARD).
+    mockFiles({});
+    installCopilotHooks(PROJECT);
+    const call = mockInstallEventScript.mock.calls.find(([name]) => name === 'copilot_event_capture.py');
+    expect(call).toBeDefined();
+    const body = String(call![1]);
+    const guard = body.indexOf('sys.stdin.reconfigure(encoding="utf-8")');
+    const read = body.indexOf('json.load(sys.stdin)');
+    expect(guard, 'no UTF-8 guard in the dispatcher body').not.toBe(-1);
+    expect(guard).toBeLessThan(read);
+    expect(body.startsWith('import sys'), 'guard precedes the sys import').toBe(true);
   });
 
   it('installs an event capture script that writes the Copilot session ID to .sessionid when present', () => {
@@ -261,8 +333,17 @@ describe('validateCopilotHooks', () => {
 });
 
 describe('cleanupCopilotHooks', () => {
+  // The unlink guard reads the file: only a payload still carrying our
+  // marker is ours to delete, so fixtures that expect an unlink serve the
+  // managed content.
+  const managed = JSON.stringify({
+    version: 1,
+    hooks: { sessionStart: [{ bash: `python3 capture.py ${COPILOT_HOOK_MARKER}` }] },
+  });
+  const hookFileFor = (p: string) => path.join(p, '.github', 'hooks', 'finevibe-copilot-hooks.json');
+
   it('deletes the hook file', () => {
-    mockFiles({});
+    mockFiles({ [HOOK_FILE]: managed });
     installCopilotHooks(PROJECT);
     cleanupCopilotHooks(PROJECT);
     expect(mockUnlinkSync).toHaveBeenCalledWith(HOOK_FILE);
@@ -276,8 +357,43 @@ describe('cleanupCopilotHooks', () => {
 
   it('swallows ENOENT when file is already gone', () => {
     mockUnlinkSync.mockImplementation(() => { throw new Error('ENOENT'); });
-    mockFiles({});
+    mockFiles({ [HOOK_FILE]: managed });
     installCopilotHooks(PROJECT);
     expect(() => cleanupCopilotHooks(PROJECT)).not.toThrow();
+  });
+
+  // P2-98: hooks install per project; quit cleanup must unlink EVERY
+  // project written this session, not just the most recent.
+  it('quit cleanup unlinks every project written this session', () => {
+    const PROJECT_B = '/mock/project-b';
+    const PROJECT_C = '/mock/project-c';
+    mockFiles({
+      [HOOK_FILE]: managed,
+      [hookFileFor(PROJECT_B)]: managed,
+      [hookFileFor(PROJECT_C)]: managed,
+    });
+    installCopilotHooks(PROJECT);
+    installCopilotHooks(PROJECT_B);
+    installCopilotHooks(PROJECT_C);
+    cleanupCopilotHooks();
+    expect(mockUnlinkSync).toHaveBeenCalledWith(HOOK_FILE);
+    expect(mockUnlinkSync).toHaveBeenCalledWith(hookFileFor(PROJECT_B));
+    expect(mockUnlinkSync).toHaveBeenCalledWith(hookFileFor(PROJECT_C));
+  });
+
+  it('quit cleanup leaves a file this session never wrote', () => {
+    const PROJECT_B = '/mock/project-b';
+    mockFiles({ [HOOK_FILE]: managed, [hookFileFor(PROJECT_B)]: managed });
+    installCopilotHooks(PROJECT);
+    cleanupCopilotHooks();
+    expect(mockUnlinkSync).toHaveBeenCalledWith(HOOK_FILE);
+    expect(mockUnlinkSync).not.toHaveBeenCalledWith(hookFileFor(PROJECT_B));
+  });
+
+  it('leaves a tracked file the user replaced with their own hooks', () => {
+    mockFiles({ [HOOK_FILE]: JSON.stringify({ version: 1, hooks: { sessionStart: [{ bash: 'echo user-own-hook' }] } }) });
+    installCopilotHooks(PROJECT);
+    cleanupCopilotHooks();
+    expect(mockUnlinkSync).not.toHaveBeenCalled();
   });
 });

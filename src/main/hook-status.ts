@@ -1,15 +1,38 @@
 import { BoundedEventReader } from './bounded-event-reader';
+import { FSWatcher } from 'chokidar';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { BrowserWindow } from 'electron';
 import { isWin, pythonBin } from './platform';
+import { STDIN_UTF8_GUARD } from '../shared/python';
+import type { CliSessionStatus } from '../shared/types';
 
-export const STATUS_DIR = path.join(os.tmpdir(), 'vibeyard');
-export const SCRIPT_DIR = path.join(os.homedir(), '.vibeyard', 'run');
+/**
+ * The status-data directory (the watcher's root; every `.status`/`.cost`/
+ * `.name`/… file lives here).
+ *
+ * POSIX suffixes the uid: `os.tmpdir()` is `/tmp` — world-writable and
+ * shared by every user. A fixed `finevibe` name under mode 0700 means the
+ * first user to launch FineVibe owns the directory and every other user's
+ * hooks then fail to create/write their status files — cost, status, and
+ * titles die silently, with no diagnostic beyond missing data. The uid
+ * suffix gives each user a private, still-0700 directory. Windows keeps the
+ * bare name: per-user %TEMP% already isolates users.
+ *
+ * Every producer/consumer (watcher, mkdirs, cleanup, and the Python
+ * generators that embed the path at generation time) routes through this
+ * helper via `STATUS_DIR` — one definition, no drift.
+ */
+export function getStatusDir(): string {
+  const uid = !isWin && typeof process.getuid === 'function' ? process.getuid() : undefined;
+  return path.join(os.tmpdir(), uid === undefined ? 'finevibe' : `finevibe-${uid}`);
+}
+export const STATUS_DIR = getStatusDir();
+export const SCRIPT_DIR = path.join(os.homedir(), '.finevibe', 'run');
 const STATUSLINE_SCRIPT = path.join(SCRIPT_DIR, isWin ? 'statusline.cmd' : 'statusline.sh');
 
-// Status files any provider may write into STATUS_DIR, keyed by Vibeyard's
+// Status files any provider may write into STATUS_DIR, keyed by FineVibe's
 // session id. This array drives cleanup, polling and resync generically.
 //
 // `.name` is a provider-facing channel, not Claude-private: write
@@ -17,11 +40,28 @@ const STATUSLINE_SCRIPT = path.join(SCRIPT_DIR, isWin ? 'statusline.cmd' : 'stat
 // fills it from its statusLine payload (see buildStatusLinePython); another
 // provider can populate it from any source, the way codex-session-watcher.ts
 // already writes `.sessionid` without hooks.
-const KNOWN_EXTENSIONS = ['.status', '.sessionid', '.cost', '.name', '.toolfailure', '.events', '.subagents'];
-
-let watcher: fs.FSWatcher | null = null;
+const KNOWN_EXTENSIONS = ['.status', '.sessionid', '.cost', '.name', '.toolfailure', '.events', '.subagents', '.background'];
+let watcher: FSWatcher | null = null;
 let pollInterval: ReturnType<typeof setInterval> | null = null;
 const lastMtimes = new Map<string, number>();
+
+/**
+ * Push lane (row 18). STATUS_DIR changes arrive on the chokidar watcher, are
+ * coalesced per filename over `PUSH_DEBOUNCE_MS`, then run through the SAME
+ * `handleFileChange` the old sweep drove.
+ *
+ * The window exists because ONE logical write is several raw fs events: the
+ * POSIX hooks echo to `<sid>.status.tmp` and `mv` it in (an event for the temp
+ * name and one for the final name), and an in-place `open(w)` + write + close
+ * reports modify *and* close. Before the window every write reached the
+ * renderer twice. Within one window a filename is processed once, on its final
+ * content; an append-only `.events` burst is read in a single pass (the reader
+ * is offset-based, so coalescing loses no records).
+ */
+const pendingPushes = new Set<string>();
+let pushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let rearmTimer: ReturnType<typeof setTimeout> | null = null;
+let pushWindowWin: BrowserWindow | null = null;
 const eventReaders = new Map<string, BoundedEventReader>();
 const eventContinuations = new Map<string, ReturnType<typeof setTimeout>>();
 const knownSessionIds = new Set<string>();
@@ -94,14 +134,18 @@ export function writeCliSessionName(uiSessionId: string, name: string, cliSessio
  * Provider-facing status channel (the same `.status` file Claude's hooks
  * write): the STATUS_DIR watcher forwards it as `session:hookStatus`. Used
  * by providers without hooks (omp, pi) that derive status from their
- * transcript. Callers write only when the status actually changed.
+ * transcript. Callers write only the `CliSessionStatus` values the renderer
+ * understands; the poller re-emits on every transcript append (a repeated
+ * identical status is a no-op in the renderer, and the re-emit is what
+ * refreshes a post-interrupt 'waiting' when the user submits a new prompt).
  */
-export function writeStatus(uiSessionId: string, status: string): void {
+export function writeStatus(uiSessionId: string, status: CliSessionStatus): void {
   const filePath = statusFilePath(uiSessionId, 'status');
   if (filePath === null) return;
   ensureStatusDir();
   fs.writeFileSync(filePath, `Transcript:${status}`);
 }
+
 
 export function unregisterSession(sessionId: string): void {
   knownSessionIds.delete(sessionId);
@@ -119,7 +163,8 @@ export function getStatusLineScriptPath(): string {
  * Body of the statusLine helper, shared by the POSIX and Windows branches.
  *
  * Claude invokes the statusLine command on every render, piping it the session
- * JSON on stdin. We extract `cost`, `context_window`, `session_id` and
+ * JSON on stdin. We extract `cost`, `context_window`, `model`, `rate_limits`,
+ * `session_id` and
  * `session_name` and drop them into STATUS_DIR for the watcher to pick up.
  * The `.name` payload carries the CLI session id alongside the title so a
  * stale title can be told apart from the current conversation's.
@@ -144,7 +189,7 @@ export function getStatusLineScriptPath(): string {
  */
 export function buildStatusLinePython(statusDir: string): string {
   return `import sys,json,os
-try:
+${STDIN_UTF8_GUARD}try:
     d=json.load(sys.stdin)
 except:
     sys.exit(0)
@@ -155,10 +200,13 @@ status_dir=${JSON.stringify(statusDir)}
 cost=d.get('cost',{})
 ctx=d.get('context_window',{})
 model=d.get('model',{}).get('display_name','')
+rl=d.get('rate_limits')
 if cost or ctx or model:
     payload={'cost':cost,'context_window':ctx}
     if model:
         payload['model']=model
+    if isinstance(rl,dict) and rl:
+        payload['rate_limits']=rl
     with open(os.path.join(status_dir,sid+'.cost'),'w') as f:
         json.dump(payload,f)
 def write_if_changed(path,blob):
@@ -197,7 +245,7 @@ export function installStatusLineScript(): void {
   // interfere with cmd.exe's >> redirection parsing on some Windows versions.
   const logPath = `${STATUS_DIR.replace(/\\/g, '/')}/statusline.log`;
   const script = isWin
-    ? `@echo off\r\n${pythonBin} "${pyPath}" 2>>"${logPath}"\r\n`
+    ? `@echo off\r\n${pythonBin} -X utf8 "${pyPath}" 2>>"${logPath}"\r\n`
     : `#!/bin/sh\n${pythonBin} "${pyPath}" 2>>"${logPath}"\n`;
 
   fs.writeFileSync(STATUSLINE_SCRIPT, script, { mode: 0o755 });
@@ -207,7 +255,8 @@ function extractSessionId(filename: string): string {
   if (filename.endsWith('.toolfailure')) {
     const base = filename.replace('.toolfailure', '');
     const lastDash = base.lastIndexOf('-');
-    return lastDash !== -1 ? base.slice(0, lastDash) : base;
+    if (lastDash === -1) return base;
+    return base.slice(0, lastDash);
   }
   for (const ext of KNOWN_EXTENSIONS) {
     if (filename.endsWith(ext)) return filename.slice(0, -ext.length);
@@ -231,12 +280,17 @@ function handleFileChange(win: BrowserWindow, filename: string): void {
       const raw = fs.readFileSync(filePath, 'utf-8').trim();
       // Format: "HookEvent:status" (e.g. "PostToolUse:working") or legacy plain status
       const colonIdx = raw.indexOf(':');
-      const hookName = colonIdx !== -1 ? raw.slice(0, colonIdx) : '';
-      const content = colonIdx !== -1 ? raw.slice(colonIdx + 1) : raw;
+      const hookName = colonIdx === -1 ? '' : raw.slice(0, colonIdx);
+      const content = colonIdx === -1 ? raw : raw.slice(colonIdx + 1);
       if (content === 'working' || content === 'waiting' || content === 'completed' || content === 'input') {
         if (!win.isDestroyed()) {
           win.webContents.send('session:hookStatus', sessionId, content, hookName);
         }
+      } else if (content) {
+        // Out-of-set status (a future CliSessionStatus member the renderer
+        // has not learned yet): dropping it silently made the tab sit on a
+        // stale status with no trace. Log the drop.
+        console.warn(`[hook-status] Dropped unknown session status "${content}" for session ${sessionId}`);
       }
     } catch {
       // File may have been deleted between watch event and read
@@ -265,6 +319,18 @@ function handleFileChange(win: BrowserWindow, filename: string): void {
       }
     } catch {
       // File may have been deleted or contain invalid JSON
+    }
+  } else if (filename.endsWith('.background')) {
+    // `{"tasks":[{type,description}]}` from stop_status_writer.py: work that
+    // outlives the turn (a backgrounded shell, a monitor...). Rewritten on
+    // every Stop whose list changed, so an empty list clears the marker.
+    try {
+      const { tasks } = JSON.parse(fs.readFileSync(path.join(STATUS_DIR, filename), 'utf-8'));
+      if (Array.isArray(tasks) && !win.isDestroyed()) {
+        win.webContents.send('session:backgroundTasks', extractedId, tasks);
+      }
+    } catch {
+      // File may have been deleted or contain invalid JSON (partial write)
     }
   } else if (filename.endsWith('.name')) {
     const sessionId = extractedId;
@@ -303,6 +369,9 @@ function handleFileChange(win: BrowserWindow, filename: string): void {
     }
     // Always attempt cleanup — each failure is a one-shot event
     try { fs.unlinkSync(filePath); } catch { /* already gone */ }
+    // PA-23: the file is gone, so its tracked mtime is dead weight — the poll
+    // re-adds it only if the name comes back.
+    lastMtimes.delete(filename);
   } else if (filename.endsWith('.events')) {
     const sessionId = filename.replace('.events', '');
     const filePath = path.join(STATUS_DIR, filename);
@@ -324,33 +393,67 @@ function handleFileChange(win: BrowserWindow, filename: string): void {
 
 let pollInFlight = false;
 
+/**
+ * Lane cadences (row 18: the STATUS_DIR lane is push-first).
+ *
+ * `PUSH_DEBOUNCE_MS` — coalescing window of the push lane (see pendingPushes).
+ * Normal-case delivery latency is fs-notification latency (ms) + this window.
+ *
+ * `SAFETY_NET_POLL_MS` — the SLOW sweep that catches what a push lane
+ * structurally cannot see: dropped inotify handles (EMFILE exhaustion, and the
+ * up-to-5 s gap while a dead watcher is rebuilt), a STATUS_DIR on a network
+ * mount where native notifications stop reporting, and a write whose mtime
+ * lands in the same tick as the previous write on a coarse-mtime filesystem
+ * (1 s tmpfs, HFS+) — the case `statAndDeliver`'s `!==` gate documents.
+ * 30 s is the DOCUMENTED worst-case staleness on those paths, never the normal
+ * path. It costs 15x less than the 2 s sweep it replaces and sits far inside
+ * the only latency number the status contract pins: the renderer's 10 min
+ * `STOP_FALLBACK_MS` completion backstop (HOOKS.md), keyed on renderer silence
+ * rather than on file freshness.
+ *
+ * `WATCHER_DOWN_POLL_MS` — PA-09 fallback: with NO watcher there is no push
+ * lane, so the sweep goes back to the fast 2 s cadence until the restart lands.
+ *
+ * The sweep is skipped outright while no session is registered, and the
+ * per-file stats run in bounded batches.
+ */
+export const PUSH_DEBOUNCE_MS = 150;
+export const SAFETY_NET_POLL_MS = 30_000;
+export const WATCHER_DOWN_POLL_MS = 2_000;
+const STAT_CONCURRENCY = 16;
+let pollMs = SAFETY_NET_POLL_MS;
+
 async function pollForChanges(win: BrowserWindow): Promise<void> {
   if (win.isDestroyed()) return;
   if (pollInFlight) return;
+  // PA-09: with an empty registry `handleFileChange` drops every file, so the
+  // readdir is pure waste. An idle app now touches STATUS_DIR zero times —
+  // docs/performance.md already claimed every poller "is a no-op while its
+  // registry is empty"; for this one the claim was false.
+  if (knownSessionIds.size === 0) return;
+  // (Row 18 review a922ffa0: the sidecar kick moved OUT of this tick — it
+  // rides REMOTE_SIDECAR_POLL_MS on its own timer so the 30 s safety net does
+  // not halve the remote cadence. It never shared work with this sweep beyond
+  // the tick, and still runs on its own in-flight flag (audit T2 #2).)
   pollInFlight = true;
 
   try {
     const files = await fs.promises.readdir(STATUS_DIR);
-    for (const filename of files) {
-      if (!isKnownExtension(filename)) continue;
-      const filePath = path.join(STATUS_DIR, filename);
-      try {
-        const stat = await fs.promises.stat(filePath);
-        const mtime = stat.mtimeMs;
-        const prev = lastMtimes.get(filename);
-        // `!==`, not `>`: `.name` is deleted and rewritten on /clear, and a
-        // recreated file can carry a coarser, non-increasing timestamp.
-        // `prev === undefined` means the file appeared between polls (or the
-        // poll loop just started) — process it like any other change; a file
-        // created and last-written inside one interval would otherwise be
-        // recorded and never delivered. The 2s poll cadence is the debounce.
-        if (prev !== mtime) {
-          lastMtimes.set(filename, mtime);
-          handleFileChange(win, filename);
-        }
-      } catch {
-        // File may have been deleted between readdir and stat
-      }
+    // PA-23 sweep: drop tracked mtimes for files that disappeared. `.name` is
+    // retracted on /clear and every extension is unlinked on release; without
+    // this the map only ever shrank through the two targeted deletes.
+    const present = new Set(files);
+    for (const filename of lastMtimes.keys()) {
+      if (!present.has(filename)) lastMtimes.delete(filename);
+    }
+    const names = files.filter(isKnownExtension);
+    // The loop used to `await stat` one file at a time: 50 tabs × 7
+    // extensions ≈ 350 sequential round trips per tick. Stats are independent,
+    // so they run in batches (bounded, so a huge dir can't open 10k fds).
+    for (let i = 0; i < names.length; i += STAT_CONCURRENCY) {
+      await Promise.all(
+        names.slice(i, i + STAT_CONCURRENCY).map((filename) => statAndDeliver(win, filename))
+      );
     }
   } catch {
     // Directory may not exist yet
@@ -359,9 +462,48 @@ async function pollForChanges(win: BrowserWindow): Promise<void> {
   }
 }
 
+/** One file's share of a poll: stat it, and deliver only on an mtime change. */
+async function statAndDeliver(win: BrowserWindow, filename: string): Promise<void> {
+  const filePath = path.join(STATUS_DIR, filename);
+  try {
+    const stat = await fs.promises.stat(filePath);
+    const mtime = stat.mtimeMs;
+    const prev = lastMtimes.get(filename);
+    // `!==`, not `>`: `.name` is deleted and rewritten on /clear, and a
+    // recreated file can carry a coarser, non-increasing timestamp.
+    // `prev === undefined` means the file appeared between polls (or the
+    // poll loop just started) — process it like any other change; a file
+    // created and last-written inside one interval would otherwise be
+    // recorded and never delivered. The poll cadence is the debounce.
+    if (prev !== mtime) {
+      lastMtimes.set(filename, mtime);
+      handleFileChange(win, filename);
+    }
+  } catch {
+    // File may have been deleted between readdir and stat
+  }
+}
+
+/** One remote sweep: sequential per session (one shared connection), with
+ * the per-host cooldown deciding participation. Never awaited by the local
+ * sweep — see pollForChanges. */
 function startPolling(win: BrowserWindow): void {
   stopPolling();
-  pollInterval = setInterval(() => { void pollForChanges(win); }, 2000);
+  pollMs = watcher ? SAFETY_NET_POLL_MS : WATCHER_DOWN_POLL_MS;
+  pollInterval = setInterval(() => { void pollForChanges(win); }, pollMs);
+}
+
+/**
+ * Re-arm the interval at the cadence the watcher's state implies (PA-09).
+ * Deliberately does NOT go through stopPolling: the mtime bookkeeping must
+ * survive a cadence switch, or every file would be re-delivered at once.
+ */
+function applyPollCadence(win: BrowserWindow): void {
+  const want = watcher ? SAFETY_NET_POLL_MS : WATCHER_DOWN_POLL_MS;
+  if (!pollInterval || want === pollMs) return;
+  pollMs = want;
+  clearInterval(pollInterval);
+  pollInterval = setInterval(() => { void pollForChanges(win); }, pollMs);
 }
 
 function stopPolling(): void {
@@ -372,34 +514,134 @@ function stopPolling(): void {
   lastMtimes.clear();
 }
 
-function restartWatcher(win: BrowserWindow): void {
-  if (watcher) {
-    watcher.close();
-    watcher = null;
+/** Remote sidecar bookkeeping lives entirely in unregisterSession (the status
+ * file itself is the host's own state; unenroll cleans the sidecar dir). */
+
+/**
+ * Push-lane entry point: one watch event for one STATUS_DIR filename.
+ *
+ * Trailing coalescing (the `file-watcher.ts` idiom): the event's filename is
+ * queued and `PUSH_DEBOUNCE_MS` after the LAST event in a burst, each queued
+ * filename runs through `handleFileChange` once, on its final content. The
+ * flush is per filename, not per renderer frame, so a burst across 30 files
+ * costs 30 deliveries — the coalescing is what kills the tmp+mv double event,
+ * not a way to skip files.
+ */
+function queuePush(win: BrowserWindow, changedPath: string): void {
+  const filename = path.basename(changedPath);
+  // Cheap gate before the queue: `.status.tmp` (the POSIX atomic-write temp
+  // name) and any other stray file matches no KNOWN_EXTENSIONS, so it must not
+  // cost a timer at all. `.subagents` DOES match and is queued on purpose —
+  // handleFileChange suppresses it before reading, which is the contract the
+  // status-mapping suite pins.
+  if (!isKnownExtension(filename)) return;
+  pushWindowWin = win;
+  pendingPushes.add(filename);
+  if (pushDebounceTimer) clearTimeout(pushDebounceTimer);
+  pushDebounceTimer = setTimeout(flushPush, PUSH_DEBOUNCE_MS);
+}
+
+function flushPush(): void {
+  pushDebounceTimer = null;
+  const win = pushWindowWin;
+  // Destroyed window: KEEP the queue (bounded by filename count) — the next
+  // push from the new window flushes it and the safety-net sweep covers the
+  // gap. Consuming it here would silently drop the delivery (a922ffa0).
+  if (!win || win.isDestroyed()) return;
+  const names = [...pendingPushes];
+  pendingPushes.clear();
+  for (const filename of names) {
+    handleFileChange(win, filename);
+    // Record what the push delivered (a922ffa0): without this the sweep's
+    // mtime gate sees a stale prev and re-delivers the same content. A write
+    // landing between delivery and this stat is push-delivered by its own
+    // event, so recording the post-delivery stat cannot strand a change.
+    void fs.promises
+      .stat(path.join(STATUS_DIR, filename))
+      .then((st) => { lastMtimes.set(filename, st.mtimeMs); })
+      .catch(() => { /* vanished between delivery and stat: PA-23 sweep drops it */ });
   }
+}
+
+/** Teardown: a flush armed inside the debounce window must not fire after quit
+ * and re-deliver into a destroyed window (or recreate STATUS_DIR). */
+function clearPushLane(): void {
+  if (rearmTimer) {
+    clearTimeout(rearmTimer);
+    rearmTimer = null;
+  }
+  if (pushDebounceTimer) clearTimeout(pushDebounceTimer);
+  pushDebounceTimer = null;
+  pendingPushes.clear();
+  pushWindowWin = null;
+}
+
+function closeWatcher(): void {
+  if (!watcher) return;
+  const w = watcher;
+  watcher = null;
+  void w.close().catch(() => { /* already closed */ });
+}
+
+/** Re-arm delay after the push watcher dies (and after a failed re-arm). */
+export const WATCHER_REARM_MS = 5000;
+
+/**
+ * Restart the dead push watcher WATCHER_REARM_MS from now. Tracked (a922ffa0):
+ * an untracked re-arm survived cleanupAll and rebuilt the watcher — and
+ * STATUS_DIR — after quit. OPEN-53: the restart runs in a bare timer and main
+ * has no last-resort handler, so a throw there (STATUS_DIR's parent gone,
+ * EACCES on mkdir, EMFILE on the new watch) was an uncaught exception that
+ * took down every live PTY. It now logs and tries again; the 2 s sweep keeps
+ * status flowing meanwhile.
+ */
+function scheduleRearm(win: BrowserWindow): void {
+  if (rearmTimer) clearTimeout(rearmTimer);
+  rearmTimer = setTimeout(() => {
+    rearmTimer = null;
+    if (watcher || win.isDestroyed()) return;
+    try {
+      restartWatcher(win);
+    } catch (err) {
+      console.warn(`hook-status: status watcher restart failed, retrying in ${WATCHER_REARM_MS} ms:`, err);
+      scheduleRearm(win);
+    }
+  }, WATCHER_REARM_MS);
+  rearmTimer.unref?.();
+}
+
+function restartWatcher(win: BrowserWindow): void {
+  closeWatcher();
+  clearPushLane();
 
   fs.mkdirSync(STATUS_DIR, { recursive: true, mode: 0o700 });
 
-  const w = fs.watch(STATUS_DIR, (_eventType, filename) => {
-    if (!filename) {
-      resyncAllSessions(win);
-      return;
-    }
-    handleFileChange(win, filename);
+  // Directory-granular watch, the `file-watcher.ts` idiom: watching the DIR
+  // (depth 0, non-recursive) rather than file inodes survives the atomic
+  // tmp+mv the POSIX status hooks use — an inode watch dies on the rename.
+  const w = new FSWatcher({
+    ignoreInitial: true, // existing files are replayed by resyncAllSessions
+    depth: 0,            // STATUS_DIR is flat: one file per session per channel
+    atomic: true,        // collapse write-temp + rename into a single change
+    ignorePermissionErrors: true,
+    persistent: true,
   });
-  watcher = w;
-  // Every other watcher in main attaches 'error'; without it an emitted
+  w.on('all', (_eventType, changedPath) => queuePush(win, changedPath));
+  // Every watcher in main attaches 'error'; without it an emitted
   // FSWatcher error (EMFILE, unmounted volume) is an uncaught exception
   // that takes down the process — and with it every live PTY.
   w.on('error', () => {
-    try { w.close(); } catch { /* already closed */ }
+    void w.close().catch(() => { /* already closed */ });
     // Only drop the slot when this watcher is still the incumbent.
     if (watcher === w) watcher = null;
-    // The 2s poll keeps the pipeline alive; restart the watch for next time.
-    setTimeout(() => {
-      if (!watcher && !win.isDestroyed()) restartWatcher(win);
-    }, 5000);
+    // The safety-net sweep keeps the pipeline alive; restart the watch for
+    // next time. PA-09: with no push lane to lean on, the sweep goes back to
+    // its fast 2 s cadence until the restart below lands.
+    applyPollCadence(win);
+    scheduleRearm(win);
   });
+  watcher = w;
+  w.add(STATUS_DIR);
 
   startPolling(win);
 }
@@ -444,6 +686,25 @@ export function cleanupSessionStatus(sessionId: string): void {
       // Already gone
     }
   }
+  // P2-20: the toolfailure writer emits `${sessionId}-${6 random}.toolfailure`,
+  // never the plain name the loop above covers - a record pending at session
+  // close used to survive until the quit-time sweep (or forever after a crash,
+  // where resyncAllSessions replays it into a restored tab). Enumerate and
+  // unlink the suffixed variants too.
+  try {
+    for (const name of fs.readdirSync(STATUS_DIR)) {
+      if (name.startsWith(`${sessionId}-`) && name.endsWith('.toolfailure')) {
+        lastMtimes.delete(name);
+        try {
+          fs.unlinkSync(path.join(STATUS_DIR, name));
+        } catch {
+          // Raced with another unlink
+        }
+      }
+    }
+  } catch {
+    // Directory gone - the plain-name unlinks above already ENOENTed.
+  }
   eventReaders.delete(sessionId);
   clearTimeout(eventContinuations.get(sessionId));
   eventContinuations.delete(sessionId);
@@ -455,11 +716,9 @@ export function cleanupAll(): void {
   eventContinuations.clear();
   eventReaders.clear();
   stopPolling();
+  clearPushLane();
   knownSessionIds.clear();
-  if (watcher) {
-    watcher.close();
-    watcher = null;
-  }
+  closeWatcher();
   cleanupDir(STATUS_DIR, isKnownExtension);
   // SCRIPT_DIR is intentionally kept — scripts are idempotent and reinstalled
   // on launch. Deleting them races with CLI processes that outlive the app.

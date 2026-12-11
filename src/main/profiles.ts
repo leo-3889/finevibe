@@ -4,15 +4,22 @@ import * as os from 'os';
 import { isWin } from './platform';
 
 /** Root directory holding all auto-managed profile config dirs. */
-export const PROFILES_ROOT = path.join(os.homedir(), '.vibeyard', 'profiles');
+export const PROFILES_ROOT = path.join(os.homedir(), '.finevibe', 'profiles');
 
 /** App-generated profile ids are slug/uuid shaped; anything else is a
  * renderer-supplied value that must not steer writes outside the managed
  * root (`../../.claude` would provision a config dir the CLI reads). */
 const PROFILE_ID_RE = /^[A-Za-z0-9._-]+$/;
 
+/** True when `id` is safe to use as a managed profile dir name (and, with
+ * that charset guaranteed, safe to interpolate unquoted into a remote
+ * `mkdir -p ~/.finevibe/profiles/<id>`). */
+export function isValidProfileId(id: string): boolean {
+  return PROFILE_ID_RE.test(id) && id !== '..' && id !== '.';
+}
+
 /** Default managed config dir for a profile id. */
-export function managedProfileDir(profileId: string): string {
+function managedProfileDir(profileId: string): string {
   if (!PROFILE_ID_RE.test(profileId) || profileId === '..' || profileId === '.') {
     throw new Error(`Invalid profile id: ${JSON.stringify(profileId)}`);
   }
@@ -36,8 +43,8 @@ function foldsCase(dir: string): boolean {
     if (parent === anchor) return true;
     anchor = parent;
   }
-  const probe = path.join(anchor, `VibeyardCaseProbe-${process.pid}`);
-  const flipped = path.join(anchor, `vibeyardCASEprobe-${process.pid}`);
+  const probe = path.join(anchor, `FineVibeCaseProbe-${process.pid}`);
+  const flipped = path.join(anchor, `finevibeCASEprobe-${process.pid}`);
   try {
     fs.writeFileSync(probe, '');
     return fs.existsSync(flipped);
@@ -96,6 +103,27 @@ export function provisionProfileDir(
     : managedProfileDir(profileId);
 
   const target = canonicalDir(dir);
+  // P2-39 containment, mirroring the MCP config-dir gate (isManagedMcpConfigDir
+  // in claude-cli.ts): customPath is renderer-supplied, this function mkdir -p's
+  // it, and the CLI then reads config from there - an ungated value is a
+  // directory-creation sink anywhere the CLI can login/read. Allowed root: the
+  // user's home tree, under which every legitimate CLI config dir and
+  // PROFILES_ROOT live. Canonical compare, symlink-safe: canonicalDir resolves
+  // links in the nearest existing ancestor and folds case, so `~`-expanded
+  // traversals and link spellings cannot escape it.
+  const homeRoot = canonicalDir(os.homedir());
+  const homeRel = path.relative(homeRoot, target);
+  // P2-39 + scout-2: target === the home ROOT is rejected too — the CLI
+  // then writes settings.json/.credentials.json/projects directly into
+  // the home root, and store.ts:245 deliberately refuses to gate the app's
+  // own fs:* IPC on the home root, so that polluted tree is the one place
+  // the containment guards do not cover.
+  if (homeRel === '' || homeRel === '..' || homeRel.startsWith(`..${path.sep}`) || path.isAbsolute(homeRel)) {
+    throw new Error(
+      `Profile path ${dir} ${homeRel === '' ? 'is your home directory itself' : 'is outside your home directory'}. ` +
+      `Choose a dedicated directory under ${os.homedir()} — each profile's config dir must live in your user tree.`
+    );
+  }
   const collision = existingProfiles.find(
     (p) => p.id !== profileId && canonicalDir(p.configDir) === target
   );

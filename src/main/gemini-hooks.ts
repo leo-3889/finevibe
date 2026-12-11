@@ -4,54 +4,22 @@ import { homedir } from 'os';
 import { STATUS_DIR } from './hook-status';
 import { statusCmd as mkStatusCmd, captureSessionIdCmd as mkCaptureSessionIdCmd, installEventScript, wrapPythonHookCmd, installHookScripts } from './hook-commands';
 import { readJsonSafe } from './fs-utils';
+import { cleanHooks, isIdeHook, type HookHandler, type HooksConfig } from './hooks-utils';
 import type { InspectorEventType, SettingsValidationResult } from '../shared/types';
-import { pyLiteral } from '../shared/python';
+import { pyLiteral, STDIN_UTF8_GUARD } from '../shared/python';
 
-export const GEMINI_HOOK_MARKER = '# vibeyard-hook';
+export const GEMINI_HOOK_MARKER = '# finevibe-hook';
 
 const GEMINI_DIR = path.join(homedir(), '.gemini');
 const SETTINGS_PATH = path.join(GEMINI_DIR, 'settings.json');
 
-export const SESSION_ID_VAR = 'VIBEYARD_SESSION_ID';
+export const SESSION_ID_VAR = 'FINEVIBE_SESSION_ID';
 
 const EXPECTED_HOOK_EVENTS = ['SessionStart', 'BeforeAgent', 'AfterTool', 'AfterAgent', 'SessionEnd'];
-
-interface HookHandler {
-  type: string;
-  command: string;
-  name?: string;
-}
-
-interface HookMatcherEntry {
-  matcher?: string;
-  hooks: HookHandler[];
-}
-
-type HooksConfig = Record<string, HookMatcherEntry[]>;
-
-function isIdeHook(h: HookHandler): boolean {
-  return h.command?.includes(GEMINI_HOOK_MARKER) ?? false;
-}
 
 // ---------------------------------------------------------------------------
 // Hook installation
 // ---------------------------------------------------------------------------
-
-function cleanHooks(existing: HooksConfig): HooksConfig {
-  const cleaned: HooksConfig = {};
-  for (const [event, matchers] of Object.entries(existing)) {
-    const filteredMatchers = matchers
-      .map((m) => ({
-        ...m,
-        hooks: (m.hooks ?? []).filter((h) => !isIdeHook(h)),
-      }))
-      .filter((m) => m.hooks.length > 0);
-    if (filteredMatchers.length > 0) {
-      cleaned[event] = filteredMatchers;
-    }
-  }
-  return cleaned;
-}
 
 export function installGeminiHooks(): void {
   fs.mkdirSync(GEMINI_DIR, { recursive: true });
@@ -62,7 +30,14 @@ export function installGeminiHooks(): void {
   // installed, which is the honest state.
   let settings: Record<string, unknown>;
   try {
-    settings = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8')) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8'));
+    // OPEN-54: `null`, `[]`, `"x"` parse fine but are not a settings object;
+    // `settings.hooks` on `null` threw a TypeError out of the install. Treat a
+    // non-object as corrupt, the guard codex-hooks.ts already carries.
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('not a JSON object');
+    }
+    settings = parsed as Record<string, unknown>;
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       settings = {};
@@ -72,7 +47,7 @@ export function installGeminiHooks(): void {
     }
   }
   const existingHooks: HooksConfig = (settings.hooks ?? {}) as HooksConfig;
-  const cleaned = cleanHooks(existingHooks);
+  const cleaned = cleanHooks(existingHooks, GEMINI_HOOK_MARKER);
 
   installHookScripts();
 
@@ -81,7 +56,7 @@ export function installGeminiHooks(): void {
 
   const captureEventCmd = (hookEvent: string, eventType: string) => {
     const pyCode = `import sys,json,os,time
-try:
+${STDIN_UTF8_GUARD}try:
  d=json.load(sys.stdin)
 except:
  sys.exit(0)
@@ -130,12 +105,12 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
   for (const [event, status] of Object.entries(ideEvents)) {
     const existing = cleaned[event] ?? [];
     const hooks: HookHandler[] = [
-      { type: 'command', command: statusCmd(event, status), name: 'vibeyard-status' },
+      { type: 'command', command: statusCmd(event, status), name: 'finevibe-status' },
     ];
     if (event === 'SessionStart' || event === 'BeforeAgent') {
-      hooks.push({ type: 'command', command: captureSessionIdCmd, name: 'vibeyard-sessionid' });
+      hooks.push({ type: 'command', command: captureSessionIdCmd, name: 'finevibe-sessionid' });
     }
-    hooks.push({ type: 'command', command: captureEventCmd(event, eventTypeMap[event]), name: 'vibeyard-events' });
+    hooks.push({ type: 'command', command: captureEventCmd(event, eventTypeMap[event]), name: 'finevibe-events' });
     existing.push({ matcher: '', hooks });
     cleaned[event] = existing;
   }
@@ -156,7 +131,7 @@ export function validateGeminiHooks(): SettingsValidationResult {
 
   for (const event of EXPECTED_HOOK_EVENTS) {
     const matchers = existingHooks[event];
-    const installed = matchers?.some(m => m.hooks?.some(h => isIdeHook(h))) ?? false;
+    const installed = matchers?.some(m => m.hooks?.some(h => isIdeHook(h, GEMINI_HOOK_MARKER))) ?? false;
     hookDetails[event] = installed;
     if (installed) found++;
   }
@@ -168,7 +143,7 @@ export function validateGeminiHooks(): SettingsValidationResult {
     hooks = 'partial';
   }
 
-  return { statusLine: 'vibeyard', hooks, hookDetails };
+  return { statusLine: 'finevibe', hooks, hookDetails };
 }
 
 // ---------------------------------------------------------------------------
@@ -177,10 +152,13 @@ export function validateGeminiHooks(): SettingsValidationResult {
 
 export function cleanupGeminiHooks(): void {
   const settings = readJsonSafe(SETTINGS_PATH);
-  if (!settings) return;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
 
   const existingHooks: HooksConfig = (settings.hooks ?? {}) as HooksConfig;
-  const cleaned = cleanHooks(existingHooks);
+  const cleaned = cleanHooks(existingHooks, GEMINI_HOOK_MARKER);
+  // OPEN-54: nothing of FineVibe's to strip -> leave the user's file exactly
+  // as they wrote it (a rewrite re-indents it and reorders nothing useful).
+  if (JSON.stringify(cleaned) === JSON.stringify(existingHooks)) return;
 
   if (Object.keys(cleaned).length === 0) {
     delete (settings as Record<string, unknown>).hooks;

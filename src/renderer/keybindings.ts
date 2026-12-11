@@ -38,15 +38,16 @@ export function initKeybindings(): void {
   // Menu IPC listeners — handle clicks on Electron menu items.
   // Accelerators are display-only (registerAccelerator: false), so these
   // only fire on actual menu clicks, not keyboard shortcuts.
-  window.vibeyard.menu.onNewProject(promptNewProject);
-  window.vibeyard.menu.onNewSession(quickNewSession);
-  window.vibeyard.menu.onToggleSplit(() => appState.toggleSwarm());
-  window.vibeyard.menu.onNextSession(() => appState.cycleSession(1));
-  window.vibeyard.menu.onPrevSession(() => appState.cycleSession(-1));
-  window.vibeyard.menu.onGotoSession((index) => appState.gotoSession(index));
-  window.vibeyard.menu.onToggleDebug(toggleDebugPanel);
-  window.vibeyard.menu.onToggleInspector(toggleInspector);
-  window.vibeyard.menu.onCloseSession(handleCloseSession);
+  window.finevibe.menu.onNewProject(promptNewProject);
+  window.finevibe.menu.onNewSession(quickNewSession);
+  window.finevibe.menu.onToggleSplit(() => appState.toggleSwarm());
+  window.finevibe.menu.onToggleDebug(toggleDebugPanel);
+  window.finevibe.menu.onToggleInspector(toggleInspector);
+  window.finevibe.menu.onCloseSession(handleCloseSession);
+  // Row 77: the macOS app menu's Preferences… item (Cmd+,) — the same modal the
+  // sidebar gear opens. The accelerator is registered on the native menu, so
+  // this listener is the only thing that can act on the click.
+  window.finevibe.menu.onOpenPreferences(() => showPreferencesModal());
 
   // Register shortcut handlers — the single authority for keyboard shortcuts.
   shortcutManager.registerHandler('new-session', acts(quickNewSession));
@@ -132,6 +133,11 @@ export function initKeybindings(): void {
     instance.webview.reloadIgnoringCache();
     return true;
   });
+  // Row 99: the chord View → Reload Main Window displays (the same shared
+  // constant, `RELOAD_MAIN_WINDOW_ACCELERATOR`). The menu item's own click
+  // calls `webContents.reload()` on the main side; from here the identical
+  // action is the page reloading itself.
+  shortcutManager.registerHandler('reload-main-window', acts(() => window.location.reload()));
 
   document.addEventListener('keydown', (e) => {
     // A terminal's custom key handler runs the dispatcher at the xterm gate

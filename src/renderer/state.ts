@@ -1,7 +1,11 @@
-import type { VibeyardApi } from './types.js';
-import type { SessionRecord, ProjectRecord, Preferences, PersistedState, ArchivedSession, ProviderId, CostInfo, ContextWindowInfo, InitialContextSnapshot, ReadinessResult, TeamMember, TeamData, Profile, OverviewLayout, SidebarViews } from '../shared/types.js';
+import type { FinevibeApi } from './types.js';
+import type { SessionRecord, ProjectRecord, ProjectLead, Preferences, PersistedState, ArchivedSession, ProviderId, CostInfo, ContextWindowInfo, InitialContextSnapshot, ReadinessResult, TeamMember, TeamData, Profile, OverviewLayout, SidebarViews } from '../shared/types.js';
+import type { ShareMode } from '../shared/sharing-types.js';
 import { getProviderCapabilities, getProviderAvailabilitySnapshot } from './provider-availability.js';
+import { pruneGithubLastSeen } from '../shared/github-last-seen.js';
 import { basename } from '../shared/platform.js';
+import { DEFAULT_PREFERENCES as defaultPreferences } from '../shared/default-preferences.js';
+import { keyMatchesProvider } from '../shared/profile-keys.js';
 import { isCliSession } from './session-utils.js';
 import {
   archiveSession as archiveSessionPure,
@@ -33,16 +37,20 @@ import {
 } from './state/session-factory.js';
 import { NavHistory } from './state/nav-history.js';
 import { defaultSessionName } from './state/session-naming.js';
-import { createDefaultBoard, ensureProjectDefaults, hydrateLoadedState, serializeForSave } from './state/persistence.js';
+import { createDefaultBoard, ensureProjectDefaults, hydrateLoadedState } from './state/persistence.js';
+import { PersistEngine } from './state/persist-engine.js';
 import {
   applyMemberPatch,
   buildNewMember,
   buildTeamChatSession,
+  isSystemPromptOversize,
+  type TeamChatOpts,
   fireAndForgetRemoveAgent,
   reconcileAgent as reconcileAgentPure,
   removeMember,
   resolveTeamChatBackend,
   syncAgentInstall as syncAgentInstallPure,
+  uniqueMemberId,
 } from './state/team-state.js';
 import {
   browserTabNameFromUrl,
@@ -69,6 +77,12 @@ import {
   sessionIdAtIndex,
   toggleSwarmMode,
 } from './state/layout-state.js';
+import {
+  groupTabsInProject,
+  pruneSessionFromTabGroups,
+  renameTabGroupInProject,
+  ungroupInProject,
+} from './state/tab-group-state.js';
 
 export type { SessionRecord, ProjectRecord, Preferences, PersistedState, ArchivedSession } from '../shared/types.js';
 
@@ -77,7 +91,7 @@ export const MAX_PROJECT_NAME_LENGTH = 80;
 
 declare global {
   interface Window {
-    vibeyard: VibeyardApi;
+    finevibe: FinevibeApi;
   }
 }
 
@@ -92,6 +106,7 @@ type EventType =
   | 'preferences-changed'
   | 'terminal-panel-changed'
   | 'history-changed'
+  | 'transcript-missing'
   | 'insights-changed'
   | 'readiness-changed'
   | 'sidebar-toggled'
@@ -99,31 +114,58 @@ type EventType =
   | 'board-changed'
   | 'team-changed'
   | 'profiles-changed'
-  | 'overview-layout-changed'
   | 'github-unread-changed'
   | 'state-loaded';
 
 type EventCallback = (data?: unknown) => void;
 
-const defaultPreferences: Preferences = {
-  soundOnSessionWaiting: true,
-  notificationsDesktop: true,
-  debugMode: false,
-  sessionHistoryEnabled: true,
-  insightsEnabled: true,
-  autoTitleEnabled: true,
-  confirmCloseWorkingSession: true,
-  copyOnSelect: false,
-  zoomFactor: 1.0,
-  readinessExcludedProviders: [],
-  sidebarViews: { gitPanel: true, sessionHistory: true, discussions: true, fileTree: true, activeSessions: true },
-  boardCardMetrics: true,
-  locale: 'en',
-};
+/**
+ * Providers whose transcripts live only in the per-launch session dir, so a
+ * resumed generation's own dir can be empty while the conversation continues in
+ * the source dir (see `resumeFromHistorySafe`). Mirrors main's
+ * `resolveLaunchSessionDir` gate; other providers ignore the dir entirely.
+ */
+const CHAINED_RESUME_PROVIDERS = new Set<ProviderId>(['pi', 'omp', 'pi-bolt']);
+
+/** What a `session-changed` fan-out was caused by; see {@link SessionChangedPayload}. */
+type SessionChangeKind = 'activate' | 'add' | 'remove' | 'reorder' | 'metadata';
+
+/**
+ * `session-changed` payload. The event used to be emitted payload-less, so
+ * every subscriber (tab strip, split layout, sidebar badge, git status, board
+ * sync) had to assume the whole session set had changed and rebuild
+ * everything. The payload names the mutation class and, when one session owns
+ * it, which session — a tab click no longer has to look like a tab-set
+ * rewrite. Subscribers MUST keep working when the argument is absent
+ * (defensive full path): the payload is an optimization, not a requirement.
+ * Cli-id and title adoption are `metadata`.
+ * `deferRender: true` marks an event inside a batch close: full-strip/layout
+ * consumers MUST skip their render — the batch's trailing payload-less-kick
+ * `session-changed` (no deferRender) renders once for the whole batch.
+ */
+export interface SessionChangedPayload {
+  sessionId?: string;
+  kind: SessionChangeKind;
+  deferRender?: boolean;
+}
+
+/**
+ * `transcript-missing` payload: a history row's resume probe found no
+ * transcript in any candidate dir. The row survives, marked
+ * `transcriptAvailable: false` (instead of the old silent delete), so the
+ * panel can drop the Resume affordance and explain why. Crash rows and rows
+ * with a live tab are never marked and never emit this.
+ */
+export interface TranscriptMissingPayload {
+  projectId: string;
+  archivedId: string;
+}
+
+// SA-P2-6: the defaults come from the shared reconciled object (import above);
+// the old local copy drifted from main's DEFAULT_PREFERENCES (SA-P2-3 removed
+// the dead `locale: 'en'` from both).
 
 class AppState {
-  /** Leading-edge persist throttle window; see persist(). */
-  static readonly PERSIST_THROTTLE_MS = 200;
   private state: PersistedState = { version: 1, projects: [], activeProjectId: null, preferences: { ...defaultPreferences } };
   private listeners = new Map<EventType, Set<EventCallback>>();
   private nav = new NavHistory();
@@ -131,12 +173,26 @@ class AppState {
   private sessionIndex = new Map<string, { project: ProjectRecord; session: SessionRecord }>();
   /** False until load() completes; see the `loaded` getter. */
   private loadedFlag = false;
-  private warnedPrematurePersist = false;
-  /** Coalesced persist for high-frequency cost/context ticks (see scheduleCostFlush). */
-  private costFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Leading-edge persist throttle (see persist). */
-  private persistTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastPersistAt = 0;
+  /**
+   * The write path (frame-coalesced, throttled, quit-flush) lives in
+   * `state/persist-engine.ts` (2026-10-28 architecture audit extraction).
+   * Payload and load gate are read lazily, so the engine sees every mutation.
+   */
+  private persistEngine = new PersistEngine(() => this.state, () => this.loadedFlag);
+  /**
+   * PA-25: transcript availability prefetched asynchronously, keyed
+   * sessionId → `providerId|cliSessionId` → exists. The archive gate used to
+   * call `session:transcriptExistsSync` — a synchronous IPC that blocked the
+   * whole renderer for a main-side stat/decompress on EVERY archivable close.
+   * The flag is filled when a cli id is bound; a missing entry (restored tab,
+   * probe still in flight) means "present", i.e. the gate degrades to
+   * best-effort archiving. That false positive is cheap and self-healing:
+   * `resumeFromHistorySafe` re-checks asynchronously and, when the transcript
+   * is really gone, marks the row `transcriptAvailable: false` (it is never
+   * deleted). One entry per session: a new cli id
+   * replaces the map, so a tab that `/clear`s often cannot grow it.
+   */
+  private transcriptFlags = new Map<string, Map<string, boolean>>();
 
   private pushNav(sessionId: string | null | undefined): void {
     this.nav.push(sessionId);
@@ -185,7 +241,7 @@ class AppState {
       project.activeSessionId = id;
       this.persist();
       if (projectChanged) this.emit('project-changed');
-      this.emit('session-changed');
+      this.emitSessionChanged({ sessionId: id, kind: 'activate' });
     });
   }
 
@@ -198,13 +254,18 @@ class AppState {
   }
 
   private emit(event: EventType, data?: unknown): void {
-    this.listeners.get(event)?.forEach((cb) => cb(data));
+    for (const cb of this.listeners.get(event) ?? []) cb(data);
+  }
+
+  /** Every `session-changed` fan-out goes through here — see {@link SessionChangedPayload}. */
+  private emitSessionChanged(payload: SessionChangedPayload): void {
+    this.emit('session-changed', payload);
   }
 
   async load(): Promise<void> {
     let loaded: PersistedState | null = null;
     try {
-      loaded = (await window.vibeyard.store.load()) as PersistedState | null;
+      loaded = (await window.finevibe.store.load()) as PersistedState | null;
     } catch (err) {
       // A failed load must not leave loadedFlag false forever: every later
       // persist() would be dropped by the premature-persist guard and the
@@ -226,72 +287,37 @@ class AppState {
     }
     this.rebuildSessionIndex();
     this.emit('state-loaded');
+    // PA-25: seed the archive gate's transcript flags for the tabs restored
+    // from disk. Deliberately sequential and off the load path: the flag is
+    // only read when a tab closes, so a parallel fan-out of main-side
+    // stat/decompress probes during startup would buy nothing on the boot
+    // critical path (see PA-01).
+    void this.prefetchRestoredTranscriptFlags();
   }
 
   private persist(): void {
-    // Persisting before load() would write the default in-memory state over the
-    // real state.json, which is how saved preferences silently vanish. Reads
-    // before load are fine — components initialize pre-load and re-apply on
-    // `state-loaded` (see docs/ui-conventions.md) — writes are not, so the
-    // write itself is dropped, not just warned about.
-    if (!this.loadedFlag) {
-      if (!this.warnedPrematurePersist) {
-        this.warnedPrematurePersist = true;
-        console.warn('[state] persist before appState.load() dropped; defaults would overwrite saved state');
-      }
-      return;
-    }
-    // Leading-edge throttle: the first mutation saves immediately, mutations
-    // inside the following 200 ms coalesce into one trailing save. Each
-    // persist serializes the whole state and structured-clones it over IPC;
-    // mutation bursts (kanban sync, session moves, title adoption) used to
-    // pay that cost per mutation. Leading edge means a lone mutation is
-    // never exposed to the crash window a pure trailing debounce adds.
-    // Clamped at zero: a backwards wall-clock jump (resume-from-suspend NTP
-    // correction, restored VM snapshot) makes `elapsed` negative, arming the
-    // trailing save for `PERSIST_THROTTLE_MS - elapsed` — minutes/hours —
-    // while the armed-timer guard below drops every persist, so mutations
-    // stay memory-only for that whole window. Clamping bounds the worst
-    // case to one throttle window.
-    const elapsed = Math.max(0, Date.now() - this.lastPersistAt);
-    if (elapsed >= AppState.PERSIST_THROTTLE_MS && this.persistTimer === null) {
-      this.writeStateNow();
-      return;
-    }
-    if (this.persistTimer !== null) return; // trailing save already armed
-    this.persistTimer = setTimeout(() => {
-      this.persistTimer = null;
-      this.writeStateNow();
-    }, AppState.PERSIST_THROTTLE_MS - elapsed);
-  }
-
-  /** Serialize + ship right now; the only writer of the store. */
-  private writeStateNow(): void {
-    this.lastPersistAt = Date.now();
-    window.vibeyard.store.save(serializeForSave(this.state));
-  }
-
-  /** Drop the armed trailing save and write immediately (quit paths, tests). */
-  flushPersist(): void {
-    if (this.persistTimer !== null) {
-      clearTimeout(this.persistTimer);
-      this.persistTimer = null;
-    }
-    this.writeStateNow();
+    this.persistEngine.persist();
   }
 
   /**
-   * Coalesce high-frequency cost/context ticks into a single persist ~1s later.
-   * Each tick costs a full serialize + structured clone over IPC; the 1s window
-   * is short enough that a quit at any point loses at most ~1s of cost data
-   * (the main-side store flushes on quit).
+   * Drop the pending frame and the armed trailing save, write immediately
+   * (quit paths, tests). Semantics: state/persist-engine.ts.
    */
+  flushPersist(): void {
+    this.persistEngine.flush();
+  }
+
+  /**
+   * S1-03: the beforeunload flush — blocks until main has written state.json
+   * synchronously. Semantics: state/persist-engine.ts.
+   */
+  flushPersistSync(): void {
+    this.persistEngine.flushSync();
+  }
+
+  /** Coalesce high-frequency cost/context ticks into one persist ~1s later. */
   private scheduleCostFlush(): void {
-    if (this.costFlushTimer !== null) return;
-    this.costFlushTimer = setTimeout(() => {
-      this.costFlushTimer = null;
-      this.persist();
-    }, 1000);
+    this.persistEngine.scheduleCostFlush();
   }
 
   get projects(): ProjectRecord[] {
@@ -383,18 +409,39 @@ class AppState {
   }
 
   get preferences(): Preferences {
-    // May return defaults when read before load(); callers that render from
-    // this re-apply on `state-loaded`/`preferences-changed`.
+    // Single accessor (P2-84): a persisted state file may omit
+    // `preferences`; `load()` normalizes via `hydrateLoadedState`, and this
+    // lazy fill covers reads before `load()` (pre-hydration defaults).
+    // Callers that render from this re-apply on
+    // `state-loaded`/`preferences-changed`.
+    const prefs = this.state.preferences;
+    if (prefs) return prefs;
+    this.state.preferences = { ...defaultPreferences };
     return this.state.preferences;
   }
 
   /** Sidebar-section lookup with the default-on fallback baked in. */
   sidebarView(key: keyof SidebarViews): boolean {
-    return this.state.preferences.sidebarViews?.[key] ?? true;
+    return this.preferences.sidebarViews?.[key] ?? true;
   }
 
   setPreference<K extends keyof Preferences>(key: K, value: Preferences[K]): void {
-    this.state.preferences[key] = value;
+    this.preferences[key] = value;
+    this.persist();
+    this.emit('preferences-changed');
+  }
+
+  /**
+   * Apply many preference keys with ONE persist + ONE 'preferences-changed'
+   * emit. The emit re-themes every live terminal (index.ts), so a settings
+   * save that touches N keys must not fire it N times.
+   */
+  setPreferences(entries: Partial<Preferences>): void {
+    const keys = Object.keys(entries) as (keyof Preferences)[];
+    if (keys.length === 0) return;
+    // Union-key per-entry assignment is untypeable; Object.assign applies
+    // exactly the Partial<Preferences> pairs entries carries.
+    Object.assign(this.preferences, entries);
     this.persist();
     this.emit('preferences-changed');
   }
@@ -437,13 +484,19 @@ class AppState {
     const sessions = project?.sessions ?? [];
 
     this.state.projects = this.state.projects.filter((p) => p.id !== id);
-    for (const s of sessions) this.sessionIndex.delete(s.id);
+    for (const s of sessions) {
+      this.sessionIndex.delete(s.id);
+      this.transcriptFlags.delete(s.id);
+    }
     if (this.state.activeProjectId === id) {
       this.state.activeProjectId = this.state.projects[0]?.id ?? null;
     }
     this.persist();
     for (const session of sessions) {
-      this.emit('session-removed', { projectId: id, sessionId: session.id });
+      // `deferRender`: consumers that tear down a pane per session (split-layout)
+      // skip their per-event layout render — the `project-changed` emit below
+      // renders once for the whole batch, so removing N sessions costs 1 render, not N+1.
+      this.emit('session-removed', { projectId: id, sessionId: session.id, deferRender: true });
     }
     this.emit('project-removed', id);
     this.emit('project-changed');
@@ -459,29 +512,46 @@ class AppState {
     this.emit('project-changed');
   }
 
+  /**
+   * Flip the project's sidebar favorite flag. Clearing deletes the key so an
+   * unfavorited project keeps the exact pre-feature record shape. Persistence
+   * rides the whole-state `store:save` path, which allowlists `preferences`
+   * keys only — an additive project field flows through with no main-side
+   * change (the setProjectLead contract).
+   */
+  toggleProjectFavorite(projectId: string): void {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) return;
+    if (project.favorite) delete project.favorite;
+    else project.favorite = true;
+    this.persist();
+    this.emit('project-changed');
+  }
+
   addPlanSession(
     projectId: string,
     name: string,
     planMode: boolean = true,
     providerIdOverride?: ProviderId,
     profileId?: string,
+    opts?: { activate?: boolean },
   ): SessionRecord | undefined {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) return undefined;
-    const providerId = resolvePlanProvider(project, this.state.preferences, providerIdOverride);
+    const providerId = resolvePlanProvider(project, this.preferences, providerIdOverride);
     const args = buildPlanSessionArgs(project, getProviderCapabilities(providerId), planMode);
-    return this.addSession(projectId, name, args, providerId, profileId);
+    return this.addSession(projectId, name, args, providerId, profileId, undefined, opts);
   }
 
-  addSession(projectId: string, name: string, args?: string, providerId?: ProviderId, profileId?: string, envVars?: string): SessionRecord | undefined {
+  addSession(projectId: string, name: string, args?: string, providerId?: ProviderId, profileId?: string, envVars?: string, opts?: { activate?: boolean }): SessionRecord | undefined {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) return undefined;
 
-    const cliProviderId = resolveCliProvider(this.state.preferences, providerId, project);
+    const cliProviderId = resolveCliProvider(this.preferences, providerId, project);
     // Pin the effective profile (explicit > project default > global default,
     // provider-matched) onto the session at creation so it stays sticky — resume
     // must reuse the same config dir even if a default changes later.
-    const pinnedProfileId = resolveProfile({ profileId }, project, this.state.preferences, cliProviderId, this.profiles)?.id;
+    const pinnedProfileId = resolveProfile({ profileId }, project, this.preferences, cliProviderId, this.profiles)?.id;
     const session = buildCliSession({
       name,
       providerId: cliProviderId,
@@ -489,8 +559,8 @@ class AppState {
       profileId: pinnedProfileId,
       envVars: envVars ?? project.defaultEnv,
     });
-    attachSessionToProject(project, session, { addToSwarm: true });
-    this.commitNewSession(projectId, session);
+    attachSessionToProject(project, session, { addToSwarm: true, activate: opts?.activate ?? true });
+    this.commitNewSession(projectId, session, opts);
     return session;
   }
 
@@ -499,24 +569,26 @@ class AppState {
       project.activeSessionId = existing.id;
       this.pushNav(existing.id);
       this.persist();
-      this.emit('session-changed');
+      this.emitSessionChanged({ sessionId: existing.id, kind: 'activate' });
     }
     return existing;
   }
 
-  private commitNewSession(projectId: string, session: SessionRecord): void {
+  private commitNewSession(projectId: string, session: SessionRecord, opts?: { activate?: boolean }): void {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (project) this.sessionIndex.set(session.id, { project, session });
     // History tracks CLI sessions from creation: a spawn shows in the history
     // panel immediately, and a close finalizes the entry in place.
-    if (project && isCliSession(session) && this.state.preferences.sessionHistoryEnabled) {
+    if (project && isCliSession(session) && this.preferences.sessionHistoryEnabled) {
       archiveSessionOnCreate(project, session);
       this.emit('history-changed', project.id);
     }
-    this.pushNav(session.id);
+    // A background session (`activate: false`) must stay out of the nav ring —
+    // Cmd+[ must not land on a tab the user never opened.
+    if (opts?.activate !== false) this.pushNav(session.id);
     this.persist();
     this.emit('session-added', { projectId, session });
-    this.emit('session-changed');
+    this.emitSessionChanged({ sessionId: session.id, kind: 'add' });
   }
 
   addDiffViewerSession(projectId: string, filePath: string, area: string, worktreePath?: string): SessionRecord | undefined {
@@ -532,7 +604,7 @@ class AppState {
     return session;
   }
 
-  addRemoteSession(projectId: string, sessionId: string, hostSessionName: string, shareMode: 'readonly' | 'readwrite'): SessionRecord | undefined {
+  addRemoteSession(projectId: string, sessionId: string, hostSessionName: string, shareMode: ShareMode): SessionRecord | undefined {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) return undefined;
 
@@ -617,18 +689,29 @@ class AppState {
     return this.team.members.find((m) => m.id === id);
   }
 
-  addTeamMember(input: Omit<TeamMember, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }): TeamMember {
+  addTeamMember(input: Omit<TeamMember, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }): TeamMember | undefined {
+    // C4TM-06: an oversize prompt dies in the CLI spawn (E2BIG class) — reject at the door.
+    if (isSystemPromptOversize(input.systemPrompt)) return undefined;
     const member = buildNewMember(input);
+    // C4TM-03: predefined ids arrive from upstream frontmatter (attacker-influenced);
+    // a duplicate id makes one card's delete remove both members — suffix it.
+    member.id = uniqueMemberId(this.team.members, member.id);
     this.team.members.push(member);
-    this.persist();
     this.emit('team-changed');
     if (member.installAsAgent) {
-      void syncAgentInstallPure(window.vibeyard.provider, this.team, member, () => this.persist());
+      // P2-116: target the pinned profile's config dir (the tree the profiled
+      // CLI actually reads), mirroring the MCP channel's configDir threading.
+      const configDir = member.profileId
+        ? this.profiles.find((p) => p.id === member.profileId)?.configDir
+        : undefined;
+      void syncAgentInstallPure(window.finevibe.provider, this.team, member, () => this.persist(), configDir);
     }
     return member;
   }
 
   updateTeamMember(id: string, patch: Partial<Omit<TeamMember, 'id' | 'createdAt'>>): TeamMember | undefined {
+    // C4TM-06: same spawn E2BIG cap as addTeamMember.
+    if (isSystemPromptOversize(patch.systemPrompt)) return undefined;
     const result = applyMemberPatch(this.team, id, patch);
     if (!result) return undefined;
     this.persist();
@@ -636,7 +719,10 @@ class AppState {
     // A rename/role edit changes the assignee badge on any board task assigned
     // to this member; board views key off board-changed, so announce it here.
     if (this.boardReferencesMember(id)) this.notifyBoardChanged();
-    void reconcileAgentPure(window.vibeyard.provider, this.team, result.before, result.after, () => this.persist());
+    const configDir = result.after.profileId
+      ? this.profiles.find((p) => p.id === result.after.profileId)?.configDir
+      : undefined;
+    void reconcileAgentPure(window.finevibe.provider, this.team, result.before, result.after, () => this.persist(), configDir);
     return result.after;
   }
 
@@ -664,18 +750,13 @@ class AppState {
     this.emit('team-changed');
     if (boardChanged) this.notifyBoardChanged();
     if (removed.installAsAgent && removed.agentSlug) {
-      fireAndForgetRemoveAgent(window.vibeyard.provider, removed.agentSlug);
+      fireAndForgetRemoveAgent(window.finevibe.provider, removed.agentSlug);
     }
   }
 
   setTeamPredefinedCache(suggestions: TeamMember[]): void {
     this.team.predefinedCache = { fetchedAt: Date.now(), suggestions };
     this.persist();
-  }
-
-  notifyTeamChanged(): void {
-    this.persist();
-    this.emit('team-changed');
   }
 
   // --- CLI provider profiles ---
@@ -695,7 +776,7 @@ class AppState {
    */
   async addProfile(input: { name: string; providerId: ProviderId; customPath?: string }): Promise<Profile> {
     const id = crypto.randomUUID();
-    const { configDir, managed } = await window.vibeyard.profiles.provision(id, input.customPath, input.providerId);
+    const { configDir, managed } = await window.finevibe.profiles.provision(id, input.customPath, input.providerId);
     const profile: Profile = {
       id,
       name: input.name.trim(),
@@ -719,21 +800,30 @@ class AppState {
     return profile;
   }
 
+  /**
+   * True while a live session references the profile. This gates the UI's
+   * delete button (preferences/profiles-section.ts): a conversation must
+   * never silently resume under a different account, so a profile with live
+   * sessions is undeletable. Archived history rows deliberately do NOT count
+   * (P3-4): counting them made a history-referenced profile permanently
+   * undeletable while removeProfile's own cleanup loops could never run.
+   * History entries have no conversation to resume — they drop the id.
+   */
   isProfileInUse(id: string): boolean {
     return this.state.projects.some((project) =>
-      project.sessions.some((session) => session.profileId === id) ||
-      (project.sessionHistory ?? []).some((archived) => archived.profileId === id)
+      project.sessions.some((session) => session.profileId === id)
     );
   }
 
   removeProfile(id: string): void {
     const idx = this.profiles.findIndex((p) => p.id === id);
     if (idx === -1) return;
-    // A conversation must never silently resume under a different account.
-    if (this.isProfileInUse(id)) return;
+    const removedProviderId = this.profiles[idx].providerId;
     this.profiles.splice(idx, 1);
     // Don't orphan references: any session/project/preference pointing at the
-    // deleted profile falls back to the default config dir.
+    // deleted profile falls back to the provider default config dir and
+    // archived history rows drop the id (P3-4: the old isProfileInUse
+    // early-return made the session/history loops below dead code).
     for (const project of this.state.projects) {
       if (project.defaultProfileId === id) project.defaultProfileId = undefined;
       for (const session of project.sessions) {
@@ -746,10 +836,10 @@ class AppState {
         if (task.profileId === id) task.profileId = undefined;
       }
     }
-    const defaultProfiles = this.state.preferences.defaultProfiles;
+    const defaultProfiles = this.preferences.defaultProfiles;
     if (defaultProfiles) {
-      for (const providerId of Object.keys(defaultProfiles)) {
-        if (defaultProfiles[providerId as ProviderId] === id) delete defaultProfiles[providerId as ProviderId];
+      for (const key of Object.keys(defaultProfiles)) {
+        if (keyMatchesProvider(key, removedProviderId) && defaultProfiles[key] === id) delete defaultProfiles[key];
       }
     }
     for (const member of this.team.members) {
@@ -773,16 +863,32 @@ class AppState {
   setProjectCodingDefaults(projectId: string, providerId: ProviderId | undefined, profileId?: string): void {
     const project = this.state.projects.find(p => p.id === projectId);
     if (!project) return;
-    const effectiveProvider = providerId ?? this.state.preferences.defaultProvider ?? 'claude';
+    const effectiveProvider = providerId ?? this.preferences.defaultProvider ?? 'claude';
     project.defaultProvider = providerId;
     project.defaultProfileId = this.profiles.find(p => p.id === profileId && p.providerId === effectiveProvider)?.id;
     this.persist();
     this.emit('project-changed');
   }
 
-  /** Set (or clear) the global default profile for one provider. */
+  /**
+   * Write (or clear) the project's team-lead persona (team-lead-persona-plan
+   * M1). `undefined` removes the key entirely, which is the absent feature:
+   * nothing in the app reads a project without `lead`. Persistence rides the
+   * whole-state `store:save` path, which allowlists `preferences` keys only —
+   * an additive project field flows through with no main-side change.
+   */
+  setProjectLead(projectId: string, lead: ProjectLead | undefined): void {
+    const project = this.state.projects.find(p => p.id === projectId);
+    if (!project) return;
+    if (lead) project.lead = lead;
+    else delete project.lead;
+    this.persist();
+    this.emit('project-changed');
+  }
+
+  /** Set (or clear) the default profile for one provider. */
   setProviderDefaultProfile(providerId: ProviderId, profileId: string | undefined): void {
-    const map = { ...this.state.preferences.defaultProfiles };
+    const map = { ...this.preferences.defaultProfiles };
     if (profileId) map[providerId] = profileId;
     else delete map[providerId];
     this.setPreference('defaultProfiles', map);
@@ -792,6 +898,7 @@ class AppState {
     projectId: string,
     member: TeamMember,
     overrideProviderId?: ProviderId,
+    opts?: TeamChatOpts,
   ): SessionRecord | undefined {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) return undefined;
@@ -800,14 +907,24 @@ class AppState {
     const backend = resolveTeamChatBackend(
       member,
       project,
-      this.state.preferences,
+      this.preferences,
       activeSession,
       this.profiles,
       overrideProviderId,
     );
     if (!backend) return undefined;
 
-    const session = buildTeamChatSession(project, member, backend.providerId, MAX_SESSION_NAME_LENGTH, backend.profileId);
+    // C4T-01: derive the ordinal from the member's names across the live tabs
+    // and the state-wide session index — a live count reused closed tabs'
+    // numbers and produced a name colliding with a surviving tab.
+    const memberSessionNames = new Set<string>();
+    for (const entry of this.sessionIndex.values()) {
+      if (entry.session.teamMemberId === member.id) memberSessionNames.add(entry.session.name);
+    }
+    for (const s of project.sessions) {
+      if (s.teamMemberId === member.id) memberSessionNames.add(s.name);
+    }
+    const session = buildTeamChatSession(project, member, backend.providerId, MAX_SESSION_NAME_LENGTH, backend.profileId, opts, memberSessionNames);
     attachSessionToProject(project, session, { addToSwarm: true });
     this.commitNewSession(projectId, session);
     return session;
@@ -841,7 +958,7 @@ class AppState {
       // setFileReaderLine and scrolls to the new position.
       if (activating || lineChanged) {
         this.persist();
-        this.emit('session-changed');
+        this.emitSessionChanged({ sessionId: existing.id, kind: 'activate' });
       }
       return existing;
     }
@@ -862,19 +979,19 @@ class AppState {
     return session;
   }
 
-  removeSession(projectId: string, sessionId: string, opts?: { exitReason?: string; exitCode?: number; exitSignal?: number; processId?: number }): void {
+  removeSession(projectId: string, sessionId: string, opts?: { exitReason?: string; exitCode?: number; exitSignal?: number; processId?: number; deferRender?: boolean }): void {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) return;
 
     // Archive CLI sessions before removing (cost data must be captured before session-removed triggers destroyTerminal)
     const session = project.sessions.find((s) => s.id === sessionId);
     if (session && isCliSession(session)) {
-      const transcriptAvailable = this.isArchivable(session, project);
+      const transcriptAvailable = this.isArchivable(session);
       // A creation entry exists for every live CLI session (history-on-create);
       // finalize it on close even when there is no transcript — the row then
       // carries `transcriptAvailable: false` and offers no Resume.
       const hadCreateEntry = !!findCreateEntry(project, sessionId);
-      if (this.state.preferences.sessionHistoryEnabled) {
+      if (this.preferences.sessionHistoryEnabled) {
         if (opts?.exitReason || transcriptAvailable || hadCreateEntry) {
           this.archiveSession(project, session, { ...opts, transcriptAvailable, finalize: hadCreateEntry });
         }
@@ -892,6 +1009,8 @@ class AppState {
     const closingIndex = project.sessions.findIndex((s) => s.id === sessionId);
     project.sessions = project.sessions.filter((s) => s.id !== sessionId);
     this.sessionIndex.delete(sessionId);
+    // PA-25: the prefetched transcript flag dies with the tab.
+    this.transcriptFlags.delete(sessionId);
     this.pruneNav(sessionId);
     if (project.activeSessionId === sessionId) {
       const newIndex = closingIndex > 0 ? closingIndex - 1 : 0;
@@ -900,9 +1019,16 @@ class AppState {
     }
     // Also remove from split/swarm panes
     project.layout.splitPanes = project.layout.splitPanes.filter((id) => id !== sessionId);
+    // Group membership is persisted state, so it is pruned inline beside the
+    // splitPanes filter — removeSession is the single funnel for every close
+    // path (batch closes loop through it); a group below 2 members dissolves.
+    pruneSessionFromTabGroups(project, sessionId);
     this.persist();
-    this.emit('session-removed', { projectId, sessionId });
-    this.emit('session-changed');
+    // S3-06: batch closes (removeAllSessions et al., mirroring removeProject's
+    // contract above) pass `deferRender` — consumers skip the per-event
+    // rebuild and the batch emits exactly one trailing render kick.
+    this.emit('session-removed', opts?.deferRender ? { projectId, sessionId, deferRender: true } : { projectId, sessionId });
+    this.emitSessionChanged(opts?.deferRender ? { sessionId, kind: 'remove', deferRender: true } : { sessionId, kind: 'remove' });
   }
 
   /** Resolve the config dir backing a provider profile (for transcript lookup). */
@@ -916,18 +1042,65 @@ class AppState {
    * transcript actually exists on disk. A cliSessionId alone is NOT enough — it is
    * assigned at PTY spawn (SessionStart hook) before any user interaction, so a session
    * that was never prompted has an id but no transcript and would fail to resume.
+   * PA-25: the answer is the flag prefetched at cli-id bind (see
+   * {@link transcriptFlags}). This runs on the close path, where the old
+   * `session:transcriptExistsSync` call blocked the whole renderer for a
+   * main-side stat/decompress per archived close. An unknown flag means
+   * PRESENT: archiving best-effort is the cheap direction — a Resume of a
+   * transcript that is really gone is caught by `resumeFromHistorySafe`,
+   * which re-checks asynchronously and marks the row `transcriptAvailable:
+   * false` (it is never deleted).
    */
-  private isArchivable(session: SessionRecord, project: ProjectRecord): boolean {
+  private isArchivable(session: SessionRecord): boolean {
     if (!session.cliSessionId) return false;
     const providerId = session.providerId ?? 'claude';
-    return window.vibeyard.session.transcriptExistsSync(
-      providerId,
-      session.cliSessionId,
-      project.path,
-      this.profileConfigDir(providerId, session.profileId),
-      // Pi/OMP transcripts live only in the exclusive per-launch dir.
-      session.id,
-    );
+    return this.transcriptFlags.get(session.id)?.get(`${providerId}|${session.cliSessionId}`) ?? true;
+  }
+
+  /**
+   * PA-25: ask main — asynchronously — whether this session's transcript
+   * exists, and cache the answer under the cli id it was measured for
+   * ({@link transcriptFlags}). Idempotent per (session, cli id). Called when a
+   * cli id is bound and for the tabs restored at load.
+   */
+  private prefetchTranscriptFlag(session: SessionRecord, project: ProjectRecord): Promise<void> {
+    const cliSessionId = session.cliSessionId;
+    if (!cliSessionId || !isCliSession(session)) return Promise.resolve();
+    const providerId = session.providerId ?? 'claude';
+    const key = `${providerId}|${cliSessionId}`;
+    if (this.transcriptFlags.get(session.id)?.has(key)) return Promise.resolve();
+    // One entry per session: the gate reads the CURRENT cli id only, so the id
+    // a `/clear` replaced is dropped together with its flag.
+    const flags = new Map<string, boolean>([[key, true]]);
+    this.transcriptFlags.set(session.id, flags);
+    const probe = window.finevibe.session.transcriptExists;
+    if (typeof probe !== 'function') return Promise.resolve();
+    return probe
+      .call(
+        window.finevibe.session,
+        providerId,
+        cliSessionId,
+        project.path,
+        this.profileConfigDir(providerId, session.profileId),
+        // A pre-move Pi/OMP transcript lives only in its tab's launch dir.
+        session.id,
+      )
+      .then((exists) => { flags.set(key, exists === true); })
+      // A failed probe keeps the optimistic default; resume re-checks.
+      .catch(() => {});
+  }
+
+  /**
+   * PA-25: seed the flags for the CLI tabs restored from disk, one probe at a
+   * time (see the call in load()).
+   */
+  private async prefetchRestoredTranscriptFlags(): Promise<void> {
+    for (const project of this.state.projects) {
+      for (const session of project.sessions) {
+        if (!session.cliSessionId) continue;
+        await this.prefetchTranscriptFlag(session, project);
+      }
+    }
   }
 
   private archiveSession(
@@ -992,10 +1165,36 @@ class AppState {
   }
 
   /**
+   * Probe whether a history row's transcript is still on disk. A Pi/OMP row
+   * launched before the move to the CLI default store has its transcript only
+   * in a launch dir, and a RESUMED generation appends in place to the SOURCE
+   * transcript: the row's liveSessionId dir can be empty even though the
+   * conversation is alive. (Newer rows resolve in the CLI store from any dir.) Probe the chained source dir first, then
+   * the row's own dir; the first hit wins. Non-Pi providers get one probe (main
+   * ignores the dir for them, so a second would be pointless).
+   */
+  private async probeResumeTranscript(project: ProjectRecord, archived: ArchivedSession): Promise<boolean> {
+    const probe = (dir?: string) => window.finevibe.session.transcriptExists(
+      archived.providerId,
+      archived.cliSessionId,
+      project.path,
+      this.profileConfigDir(archived.providerId, archived.profileId),
+      dir,
+    );
+    const sourceDir = archived.resumeSourceSessionId;
+    if (await probe(sourceDir ?? archived.liveSessionId)) return true;
+    if (sourceDir && CHAINED_RESUME_PROVIDERS.has(archived.providerId)) return await probe(archived.liveSessionId);
+    return false;
+  }
+
+  /**
    * Resume from history, but first verify the transcript still exists on disk.
-   * If it's gone (a stale entry, or the user deleted the transcript), silently
-   * drop the history entry instead of spawning a session that would immediately
-   * exit and auto-close. Preferred entry point for all UI resume actions.
+   * If it is gone (a stale entry, or the user deleted the transcript) the row is
+   * MARKED `transcriptAvailable: false`, persisted, and announced via the
+   * `transcript-missing` event -- it is never deleted, so its name and bookmark
+   * survive; the panel drops the Resume affordance and toasts why. Crash rows
+   * (an `exitReason`) and rows with a live tab are left untouched. Preferred
+   * entry point for all UI resume actions.
    */
   async resumeFromHistorySafe(projectId: string, archivedSessionId: string): Promise<SessionRecord | undefined> {
     const project = this.state.projects.find((p) => p.id === projectId);
@@ -1015,25 +1214,27 @@ class AppState {
       }
     }
 
-    const exists = await window.vibeyard.session.transcriptExists(
-      archived.providerId,
-      archived.cliSessionId,
-      project.path,
-      this.profileConfigDir(archived.providerId, archived.profileId),
-      // Pi/OMP transcripts live only in the exclusive per-launch dir.
-      archived.liveSessionId,
-    );
+    // Pi/OMP rows may need two probes: the chained source dir first, then the
+    // row's own (see {@link probeResumeTranscript}).
+    const exists = await this.probeResumeTranscript(project, archived);
     if (!exists) {
-      // Preserve crash diagnostics even when the transcript disappeared, and
-      // never drop the row of a tab that is still running.
-      if (!archived.exitReason && archived.state !== 'active') this.removeHistoryEntry(projectId, archivedSessionId);
+      // Crash rows keep their diagnostics untouched and a running tab's row
+      // is never marked; everything else used to be silently DELETED, which
+      // took the row's name and bookmark with it and left the user with no
+      // explanation of why Resume stopped working. Mark it instead and tell
+      // the UI why; the panel drops the Resume affordance and toasts the reason.
+      if (archived.exitReason || archived.state === 'active') return undefined;
+      archived.transcriptAvailable = false;
+      this.persist();
+      this.emit('history-changed', projectId);
+      this.emit('transcript-missing', { projectId, archivedId: archivedSessionId });
       return undefined;
     }
 
     return this.resumeFromHistory(projectId, archivedSessionId);
   }
 
-  /** Open a CLI session by cliSessionId, bypassing Vibeyard history. Used for cross-project deep search results. */
+  /** Open a CLI session by cliSessionId, bypassing FineVibe history. Used for cross-project deep search results. */
   openCliSession(projectId: string, cliSessionId: string, name: string, providerId: ProviderId = 'claude', profileId?: string): SessionRecord | undefined {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) return undefined;
@@ -1071,13 +1272,13 @@ class AppState {
     // The source transcript lives under its profile's config dir (if any), so
     // pass it through to locate the right .jsonl when building the handoff.
     const sourceProfile = resolved.profileId ? this.profiles.find((p) => p.id === resolved.profileId && p.providerId === resolved.providerId) : undefined;
-    const initialPrompt = await window.vibeyard.session.buildResumeWithPrompt(
+    const initialPrompt = await window.finevibe.session.buildResumeWithPrompt(
       resolved.providerId,
       resolved.cliSessionId ?? null,
       project.path,
       resolved.name,
       sourceProfile?.configDir,
-      // Pi/OMP transcripts live only in the exclusive per-launch dir.
+      // A pre-move Pi/OMP transcript lives only in its tab's launch dir.
       resolved.liveSessionId,
     );
 
@@ -1108,7 +1309,7 @@ class AppState {
     project.activeSessionId = sessionId;
     this.pushNav(sessionId);
     this.persist();
-    this.emit('session-changed');
+    this.emitSessionChanged({ sessionId, kind: 'activate' });
   }
 
   updateSessionCliId(projectId: string, sessionId: string, cliSessionId: string): void {
@@ -1123,8 +1324,12 @@ class AppState {
     // If session already had a different cliSessionId (e.g., /clear was used),
     // archive the previous session (only if its transcript exists) and reset the tab name.
     // isArchivable is checked while session.cliSessionId still holds the OLD id.
+    // P2-87: the archive must honor the "Record session history" preference like
+    // every other archive site (:687 close, :1078 create) - with the pref OFF the
+    // sidebar hides the rows, so an unasked archive is undeletable and its
+    // profileId keeps the profile's Delete button disabled.
     if (session.cliSessionId) {
-      if (this.isArchivable(session, project)) {
+      if (this.preferences.sessionHistoryEnabled && this.isArchivable(session)) {
         this.archiveSession(project, session);
       }
       session.name = defaultSessionName(project);
@@ -1133,13 +1338,16 @@ class AppState {
     }
 
     session.cliSessionId = cliSessionId;
+    // PA-25: the archive gate for this tab must not pay a sync IPC at close,
+    // so availability is probed now, when the id is bound.
+    void this.prefetchTranscriptFlag(session, project);
     // Mirror the discovered id onto the active history entry (spawned before
     // the id existed) so the history row is resumable/live-linked immediately.
-    if (this.state.preferences.sessionHistoryEnabled && syncCreateEntryCliId(project, sessionId, cliSessionId)) {
+    if (this.preferences.sessionHistoryEnabled && syncCreateEntryCliId(project, sessionId, cliSessionId)) {
       this.emit('history-changed', project.id);
     }
     this.persist();
-    this.emit('session-changed');
+    this.emitSessionChanged({ sessionId, kind: 'metadata' });
   }
 
   hasSession(sessionId: string): boolean {
@@ -1189,17 +1397,19 @@ class AppState {
     if (userRenamed) session.userRenamed = true;
     // Keep history in sync. A live tab updates its own row (created at
     // spawn); rows closed earlier with the same cliSessionId are immutable
-    // history. Restored tabs (no active row) keep the legacy shared-row sync.
+    // history. Restored tabs (no active row) keep the legacy shared-row sync,
+    // on the NEWEST closed row of that conversation (OPEN-37: rows written
+    // before resume re-used its row can still repeat one cliSessionId).
     if (session.cliSessionId && project.sessionHistory) {
       const historyEntry = findCreateEntry(project, session.id)
-        ?? project.sessionHistory.find((a) => a.cliSessionId === session.cliSessionId && a.state !== 'active');
+        ?? [...project.sessionHistory].reverse().find((a) => a.cliSessionId === session.cliSessionId && a.state !== 'active');
       if (historyEntry) {
         historyEntry.name = session.name;
         this.emit('history-changed', project.id);
       }
     }
     this.persist();
-    this.emit('session-changed');
+    this.emitSessionChanged({ sessionId, kind: 'metadata' });
   }
 
   notifyBoardChanged(): void {
@@ -1227,7 +1437,7 @@ class AppState {
     project.activeSessionId = next;
     this.pushNav(next);
     this.persist();
-    this.emit('session-changed');
+    this.emitSessionChanged({ sessionId: next, kind: 'activate' });
   }
 
   gotoSession(index: number): void {
@@ -1238,7 +1448,7 @@ class AppState {
     project.activeSessionId = next;
     this.pushNav(next);
     this.persist();
-    this.emit('session-changed');
+    this.emitSessionChanged({ sessionId: next, kind: 'activate' });
   }
 
   removeAllSessions(projectId: string): void {
@@ -1261,7 +1471,13 @@ class AppState {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) return;
     const ids = collectRemovalIds(project, mode, anchorSessionId);
-    for (const id of ids) this.removeSession(projectId, id);
+    if (ids.length === 0) return;
+    // S3-06: every per-session close defers its consumer renders (same
+    // contract removeProject uses); the single trailing `session-changed`
+    // kick below is the batch's one render — closing N tabs costs N cheap
+    // per-session teardowns + 1 render, not N rebuilds.
+    for (const id of ids) this.removeSession(projectId, id, { deferRender: true });
+    this.emitSessionChanged({ sessionId: ids[ids.length - 1], kind: 'remove' });
   }
 
   addInsightSnapshot(projectId: string, snapshot: InitialContextSnapshot): void {
@@ -1307,7 +1523,6 @@ class AppState {
     if (!project) return;
     project.overviewLayout = layout;
     this.persist();
-    this.emit('overview-layout-changed', projectId);
   }
 
   setGithubItemSeen(projectId: string, itemId: string, isoTimestamp: string): void {
@@ -1315,6 +1530,7 @@ class AppState {
     if (!project) return;
     if (!project.githubLastSeen) project.githubLastSeen = {};
     project.githubLastSeen[itemId] = isoTimestamp;
+    pruneGithubLastSeen(project.githubLastSeen);
     this.persist();
     this.emit('github-unread-changed', projectId);
   }
@@ -1331,6 +1547,7 @@ class AppState {
       }
     }
     if (!changed) return;
+    pruneGithubLastSeen(project.githubLastSeen);
     this.persist();
     this.emit('github-unread-changed', projectId);
   }
@@ -1345,7 +1562,32 @@ class AppState {
     if (!project) return;
     if (!reorderSessionInProject(project, sessionId, toIndex)) return;
     this.persist();
-    this.emit('session-changed');
+    this.emitSessionChanged({ sessionId, kind: 'reorder' });
+  }
+
+  /** Center-zone tab drop: group the dragged tab (or its whole group) with the target. */
+  groupSessions(projectId: string, draggedSessionId: string, targetSessionId: string): void {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) return;
+    if (!groupTabsInProject(project, draggedSessionId, targetSessionId)) return;
+    this.persist();
+    this.emitSessionChanged({ sessionId: draggedSessionId, kind: 'reorder' });
+  }
+
+  renameTabGroup(projectId: string, groupId: string, name: string): void {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) return;
+    if (!renameTabGroupInProject(project, groupId, name.slice(0, MAX_SESSION_NAME_LENGTH))) return;
+    this.persist();
+    this.emitSessionChanged({ kind: 'metadata' });
+  }
+
+  ungroupTabGroup(projectId: string, groupId: string): void {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) return;
+    if (!ungroupInProject(project, groupId)) return;
+    this.persist();
+    this.emitSessionChanged({ kind: 'metadata' });
   }
 }
 
@@ -1369,7 +1611,13 @@ export function _resetForTesting(): void {
     clearTimeout((appState as any)['persistTimer']);
     (appState as any)['persistTimer'] = null;
   }
-  (appState as any)['lastPersistAt'] = 0;
+  // The engine owns the write path: drop its armed timers and latches so a
+  // frame scheduled in a previous case cannot write into this one.
+  (appState as any)['persistEngine'].resetForTesting();
+  (appState as any)['transcriptFlags'] = new Map();
+  // startTeamChat's ordinal scan (C4T-01) reads the whole index: a previous
+  // case's entries must not leak into this one.
+  (appState as any)['sessionIndex'] = new Map();
 }
 
 export const appState = new AppState();

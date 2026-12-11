@@ -19,7 +19,6 @@ let logEl: HTMLElement | null = null;
 let autoScroll = true;
 let filterType = '';
 let filterSessionId = '';
-let countInterval: ReturnType<typeof setInterval> | null = null;
 let countBar: HTMLElement | null = null;
 
 const TYPE_COLORS: Record<string, string> = {
@@ -29,6 +28,8 @@ const TYPE_COLORS: Record<string, string> = {
 
   'ptyExit': '#e94560',
   'stateEvent': '#bb86fc',
+  'perfStats': '#8ab4f8',
+  'rendererError': '#f28b82',
 };
 
 export function logDebugEvent(type: string, sessionId: string, data?: unknown): void {
@@ -266,7 +267,7 @@ export function setDebugVisible(show: boolean): void {
     panel.classList.remove('hidden');
     document.body.classList.add('debug-panel-open');
     renderAllEvents();
-    if (!countInterval && countBar) {
+    if (countBar) {
       const updateCount = () => {
         const filtered = getFilteredEvents();
         const filters: string[] = [];
@@ -281,10 +282,6 @@ export function setDebugVisible(show: boolean): void {
   } else {
     panel.classList.add('hidden');
     document.body.classList.remove('debug-panel-open');
-    if (countInterval) {
-      clearInterval(countInterval);
-      countInterval = null;
-    }
   }
   requestAnimationFrame(fitAllVisible);
 }

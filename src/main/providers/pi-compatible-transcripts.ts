@@ -1,15 +1,18 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 import * as readline from 'readline';
 import type { TranscriptDescriptor } from './provider';
 import type { CliSessionStatus } from '../../shared/types';
 import { isWin, isMac } from '../platform';
+import { hasActiveSubagentRun } from '../pi-subagent-runs';
 import {
   MAX_INDEX_BYTES,
   MAX_INDEX_FILE_BYTES,
   IndexTextBudget,
   TRANSCRIPT_IO_CONCURRENCY,
   mapWithConcurrency,
+  readdirForDiscovery,
 } from './transcript-utils';
 
 /**
@@ -124,11 +127,25 @@ export function readTranscriptTailSync(filePath: string, bytes = TAIL_READ_BYTES
  * so there is nothing to report. Non-event lines (title, model_change, …) are
  * skipped.
  */
+/**
+ * One parsed JSONL line of a Pi/OMP transcript. Fields depend on `type`;
+ * only the fields this module reads are named — everything else stays
+ * `unknown` so a consumer cannot index blindly and get a usable `any`.
+ */
+interface TranscriptEntry {
+  type?: string;
+  customType?: string;
+  id?: string;
+  title?: string;
+  message?: { role?: string; stopReason?: string };
+  [key: string]: unknown;
+}
+
 export function transcriptStatusFromTail(tail: string | null): CliSessionStatus | null {
   if (!tail) return null;
   const lines = tail.split(/\r?\n/).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
-    let entry: Record<string, any>;
+    let entry: TranscriptEntry;
     try {
       entry = JSON.parse(lines[i]);
     } catch {
@@ -136,6 +153,9 @@ export function transcriptStatusFromTail(tail: string | null): CliSessionStatus 
       // scanning backwards for the last complete line.
       continue;
     }
+    // A bare `null` (or any JSON scalar) parses fine and is not an entry:
+    // reading `.type` off it throws a TypeError out of the status poller.
+    if (!entry || typeof entry !== 'object') continue;
     if (entry.type === 'custom' && entry.customType === 'session_exit') return null;
     const status = statusFromEntry(entry);
     if (status) return status;
@@ -143,7 +163,7 @@ export function transcriptStatusFromTail(tail: string | null): CliSessionStatus 
   return null;
 }
 
-function statusFromEntry(entry: Record<string, any>): CliSessionStatus | null {
+function statusFromEntry(entry: TranscriptEntry): CliSessionStatus | null {
   if (entry.type === 'custom') {
     if (entry.customType === 'session_exit') return null; // session is removed on PTY exit; nothing to report
     if (entry.customType === 'tool_execution_start') return 'working';
@@ -208,7 +228,7 @@ export function readTranscriptStatusSync(filePath: string): CliSessionStatus | n
   if (status !== null) {
     // The small window works again — any cached fallback is stale.
     statusTailCache.delete(filePath);
-    return status;
+    return holdCompletedForSubagents(status, filePath);
   }
   let size: number;
   try {
@@ -220,11 +240,22 @@ export function readTranscriptStatusSync(filePath: string): CliSessionStatus | n
   const cached = statusTailCache.get(filePath);
   if (cached && cached.size === size) {
     putStatusTailCache(filePath, cached);
-    return cached.status;
+    return holdCompletedForSubagents(cached.status, filePath);
   }
   const fallback = transcriptStatusFromTail(readTranscriptTailSync(filePath, MAX_STATUS_TAIL_BYTES));
   putStatusTailCache(filePath, { size, status: fallback });
-  return fallback;
+  return holdCompletedForSubagents(fallback, filePath);
+}
+
+/**
+ * A `completed` while `pi-subagents` still has a run queued/running for this
+ * transcript is not a completion — the parent paused on its children, so report
+ * `working` (see `pi-subagents-runs.ts`). The hold is applied AFTER the tail
+ * cache: the cache stores what the transcript says, so the completion surfaces
+ * the moment the run finishes, with no transcript write in between.
+ */
+function holdCompletedForSubagents(status: CliSessionStatus | null, filePath: string): CliSessionStatus | null {
+  return status === 'completed' && hasActiveSubagentRun(filePath) ? 'working' : status;
 }
 
 export function _resetStatusTailCacheForTesting(): void {
@@ -290,7 +321,7 @@ export function sessionExitReasonFromTail(tail: string | null): SessionExitReaso
     if (e.type === 'custom' && e.customType === 'session_exit') {
       return {
         reason: String(e.data?.reason ?? 'unknown'),
-        ...(e.data?.kind !== undefined ? { kind: String(e.data.kind) } : {}),
+        ...(e.data?.kind === undefined ? {} : { kind: String(e.data.kind) }),
         ...(typeof e.timestamp === 'string' ? { timestamp: e.timestamp } : {}),
       };
     }
@@ -328,10 +359,9 @@ export function readSessionExitReasonSync(filePath: string): SessionExitReason |
  * header and rewrites it in place when the title changes, so the header is
  * not always line 1. Parse the JSON entries of the first few lines.
  */
-// pi-lens-ignore: no-unsafe-dictionary-any
-function headEntries(window: string | null): Array<Record<string, any>> {
+function headEntries(window: string | null): TranscriptEntry[] {
   if (!window) return [];
-  const out: Array<Record<string, any>> = [];
+  const out: TranscriptEntry[] = [];
   const lines = window.split('\n');
   for (let i = 0; i < lines.length && out.length < 4; i++) {
     const line = lines[i];
@@ -382,6 +412,50 @@ export async function readSessionHeaderAsync(filePath: string): Promise<Compatib
 }
 
 /**
+ * The user's own session-folder override, resolved the way the CLIs do
+ * (pi 1.7.0 `main.js`: `--session-dir` > PI_CODING_AGENT_SESSION_DIR >
+ * settings `sessionDir`; omp 18.12.6 `cli/args.ts` honours the env var).
+ * FineVibe never passes `--session-dir`, so the env var wins, then - for the
+ * Pi settings readers - the project `.pi/settings.json`, then the agent
+ * dir's `settings.json`. An override is a FLAT folder shared by every
+ * project (no per-cwd subfolder), so lookups in it must check the cwd.
+ * Undefined = the CLI's default per-cwd store.
+ */
+export function sessionDirOverride(
+  agentDirPath: string,
+  cwd: string | undefined,
+  readSettings: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const isHome = (value: string): boolean => value === '~' || value.startsWith('~/') || value.startsWith('~\\');
+  const expand = (value: string, base: string): string =>
+    path.resolve(base, isHome(value) ? path.join(os.homedir(), value.slice(1)) : value);
+  // The CLI resolves a relative env value against ITS cwd - the project the
+  // tab runs in - not FineVibe's own process cwd (System32 for a Start-menu
+  // launch). Without a cwd (global search) only an absolute value is usable.
+  const fromEnv = env.PI_CODING_AGENT_SESSION_DIR;
+  if (fromEnv) {
+    if (cwd) return expand(fromEnv, cwd);
+    return isHome(fromEnv) || path.isAbsolute(fromEnv) ? expand(fromEnv, '/') : undefined;
+  }
+  if (!readSettings) return undefined;
+  const fromSettings = (file: string): string | undefined => {
+    try {
+      const v = JSON.parse(fs.readFileSync(file, 'utf8'))?.sessionDir;
+      return typeof v === 'string' && v ? v : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  if (cwd) {
+    const project = fromSettings(path.join(cwd, '.pi', 'settings.json'));
+    if (project) return expand(project, cwd);
+  }
+  const global = fromSettings(path.join(agentDirPath, 'settings.json'));
+  return global ? expand(global, agentDirPath) : undefined;
+}
+
+/**
  * The CLI's own session title from a transcript head: the `type:"title"`
  * entry (OMP) wins, falling back to the header's `title` field (OMP mirrors
  * it there). Null when the session has no title (e.g. every Pi transcript).
@@ -398,6 +472,49 @@ export function transcriptTitleFromWindow(window: string | null): string | null 
 
 export function readTranscriptTitleSync(filePath: string): string | null {
   return transcriptTitleFromWindow(readHeaderWindowSync(filePath));
+}
+
+/**
+ * The latest user-set session name from a window: the last
+ * `{"type":"session_info","name":"..."}` entry with a non-empty name.
+ * Pi/Pi-Bolt append one per `/name` / `--name` / `pi.setSessionName()`
+ * (append-only: the LAST one in file order is current, unlike OMP's
+ * in-place-rewritten `title` line). A partial first line (tail windows
+ * start mid-line) simply fails to parse and is skipped. This scans every
+ * line of the window — `headEntries`' 4-line cap is tuned for the header.
+ */
+export function sessionInfoNameFromWindow(window: string | null): string | null {
+  if (!window) return null;
+  let name: string | null = null;
+  for (const line of window.split(/\r?\n/)) {
+    if (!line) continue;
+    let entry: { type?: unknown; name?: unknown };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue; // partial tail-window line, or not JSON
+    }
+    if (entry && entry.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+      name = entry.name.trim();
+    }
+  }
+  return name;
+}
+
+/**
+ * Session title for Pi-lineage transcripts (Pi, Pi-Bolt): the newest
+ * `session_info` name from the tail window (a recent `/name`), falling back
+ * to the head window (a name set at launch, before the file grew) and then
+ * to the OMP-shaped head title. A mid-session rename stops being visible
+ * once more than one window of entries has been appended after it — the
+ * windows never scan the whole file; the CLI's own picker reads the full
+ * file, a mirror cannot.
+ */
+export function readTranscriptTitleWithSessionInfoSync(filePath: string): string | null {
+  const head = readHeaderWindowSync(filePath);
+  const tailName = sessionInfoNameFromWindow(readTranscriptTailSync(filePath));
+  if (tailName) return tailName;
+  return sessionInfoNameFromWindow(head) ?? transcriptTitleFromWindow(head);
 }
 
 /**
@@ -495,13 +612,26 @@ export function findTranscriptPathSync(
 /**
  * Flat-layout twin of findTranscriptPathSync: per-launch session dirs
  * (see launch-session-dir.ts) hold transcripts directly, with no per-cwd
- * subdirs. Same authoritative cwd rule — a cwd-mismatched file is never
- * returned.
+ * subdirs.
+ *
+ * The cwd rule is NOT applied by default (`requireCwd` is false for a launch
+ * dir), and that is a difference from the shared-tree search above, not an
+ * oversight: a launch dir is named after
+ * the FineVibe session id (`<userData>/<provider>-sessions/<uiSessionId>`), so
+ * only that session's launches ever write into it and the id in the filename is
+ * already the ownership proof. Requiring `sameCwd` on top meant a project that
+ * was moved or renamed stopped resolving - its icon AND title froze indefinitely
+ * behind a 2 s-to-60 s backoff - while the watcher kept adopting the same file by
+ * id. The shared tree has no such exclusivity, so it keeps the cwd rule, and so
+ * does a user `sessionDir` override folder (flat but shared by every project):
+ * its callers pass `requireCwd = true`.
  */
 export function findTranscriptPathInFlatDir(
   flatDir: string,
   cliSessionId: string,
-  projectPath: string
+  projectPath: string,
+  /** True for a folder shared by every project (a user `sessionDir` override). */
+  requireCwd = false
 ): string | null {
   try {
     if (!fs.existsSync(flatDir)) return null;
@@ -510,8 +640,12 @@ export function findTranscriptPathInFlatDir(
       if (!f.endsWith(suffix)) continue;
       const full = path.join(flatDir, f);
       const header = readSessionHeaderSync(full);
+      // The header id must still match: it is what proves this file belongs to the
+      // session the filename claims, and it is untrusted input (see the
+      // COMPATIBLE_SESSION_ID_RE gate upstream).
       if (!header || header.id !== cliSessionId) continue;
-      if (sameCwd(header.cwd, projectPath)) return full;
+      if (requireCwd && !sameCwd(header.cwd, projectPath)) continue;
+      return full;
     }
     return null;
   } catch {
@@ -519,24 +653,23 @@ export function findTranscriptPathInFlatDir(
   }
 }
 
-/** Emit a descriptor per .jsonl in a sessions root, from the session header. */
+/**
+ * Emit a descriptor per .jsonl in a sessions root, from the session header.
+ * A readdir failure on the root or on an existing project dir (other than
+ * "missing") propagates: the caller marks the discovery pass incomplete so
+ * the derived index is not pruned off a partial scan (P2-70).
+ */
 export async function scanTranscriptSessionsRoot(
   sessionsRoot: string,
   profileId: string | undefined,
   signal?: AbortSignal
 ): Promise<TranscriptDescriptor[]> {
-  let dirs: string[];
-  try {
-    dirs = await fs.promises.readdir(sessionsRoot);
-  } catch {
-    return [];
-  }
+  const dirs = await readdirForDiscovery(sessionsRoot);
   const out: TranscriptDescriptor[] = [];
   for (const dir of dirs) {
     if (signal?.aborted) return out;
     const dirPath = path.join(sessionsRoot, dir);
-    let files: string[];
-    try { files = await fs.promises.readdir(dirPath); } catch { continue; }
+    const files = await readdirForDiscovery(dirPath);
     // Header reads are independent, but one project dir can hold hundreds
     // of transcripts — cap the fan-out so a search never opens them all
     // at once.
@@ -567,12 +700,7 @@ export async function scanFlatSessionDir(
   profileId: string | undefined,
   signal?: AbortSignal
 ): Promise<TranscriptDescriptor[]> {
-  let files: string[];
-  try {
-    files = await fs.promises.readdir(flatDir);
-  } catch {
-    return [];
-  }
+  const files = await readdirForDiscovery(flatDir);
   const out: TranscriptDescriptor[] = [];
   for (const f of files) {
     if (signal?.aborted) return out;
@@ -619,6 +747,9 @@ export async function indexCompatibleTranscript(transcriptPath: string): Promise
       } catch {
         continue;
       }
+      // A bare `null`/scalar parses fine and is not an entry: `.type` on it
+      // throws a TypeError out of the search indexer.
+      if (!entry || typeof entry !== 'object') continue;
       if (entry.type === 'session' && typeof entry.cwd === 'string') {
         cwd = entry.cwd;
         continue;
@@ -634,7 +765,7 @@ export async function indexCompatibleTranscript(transcriptPath: string): Promise
         for (const block of c) {
           if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text'
             && typeof (block as { text?: unknown }).text === 'string') {
-            text += (block as { text: string }).text + '\n';
+            text += `${(block as { text: string }).text}\n`;
           }
         }
       }

@@ -15,12 +15,45 @@ export interface TranscriptDescriptor {
   profileId?: string;
 }
 
+/**
+ * One discovery pass over a provider's transcript roots. `complete` is false
+ * when a root scan threw anything other than "root missing" (EIO/EPERM/EACCES
+ * on a mounted tree): the descriptor list is then a partial corpus, so the
+ * caller MUST NOT prune the provider's derived index from it. `incompleteRoots`
+ * carries the failing roots in scan order for the caller's log.
+ */
+export interface TranscriptDiscovery {
+  descriptors: TranscriptDescriptor[];
+  complete: boolean;
+  incompleteRoots: string[];
+}
+
 export interface CliProvider {
   readonly meta: CliProviderMeta;
   resolveBinaryPath(): string;
+  /**
+   * Row 17: async twin of `resolveBinaryPath` for the PTY spawn lane — the
+   * cold resolution spawns `which`/`npm prefix -g`, which must not block main
+   * in front of the spawn. Optional: callers fall back to `resolveBinaryPath()`.
+   */
+  resolveBinaryPathAsync?(): Promise<string>;
   validatePrerequisites(): boolean;
-  buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string }): Record<string, string>;
-  buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string }): string[];
+  /**
+   * PA-01: async availability probe for the boot fan-out — the probes are
+   * spawn-bound (`which`/`npm prefix -g`), so main.ts runs every
+   * provider's async probe with Promise.all AFTER the first window.
+   * Optional: callers must fall back to `validatePrerequisites()`.
+   */
+  validatePrerequisitesAsync?(): Promise<boolean>;
+  /**
+   * `pathEnv` (row 17) is the caller's PRE-RESOLVED login-shell PATH, awaited
+   * off the spawn lane by `spawnPty`. Providers use it when present and only
+   * probe (`getFullPath()`) when it is absent — the resolver stays pure and
+   * the spawn path runs no synchronous PATH probe.
+   */
+  buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string; pathEnv?: string }): Record<string, string>;
+  /** `noSession`: an ephemeral run that must leave no transcript (lead review); providers without such a flag ignore it. */
+  buildArgs(opts: { sessionId: string; cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string; noSession?: boolean }): string[];
   installHooks(win?: BrowserWindow | null, projectPath?: string): Promise<void>;
   installStatusScripts(): void;
   cleanup(): void;
@@ -34,12 +67,36 @@ export interface CliProvider {
   getConfig(projectPath: string, configDir?: string): Promise<ProviderConfig>;
   getShiftEnterSequence(): string | null;
   validateSettings(projectPath?: string, configDir?: string): SettingsValidationResult;
-  reinstallSettings(): void;
+  /**
+   * Force-repair the provider's hook/statusLine config ("Fix Settings").
+   * `configDir` is the dir the per-session warning banner was computed from
+   * (P2-127): a profiled Claude session reads its pinned profile dir, not
+   * ~/.claude, so the repair MUST target that dir when one is given.
+   * Providers whose settings tree is not relocatable ignore it.
+   * `projectPath` is the session cwd the banner was validated against
+   * (P2-55/P2-86): Copilot's hooks live per project, so its repair MUST
+   * target that project when one is given. Other providers ignore it.
+   */
+  reinstallSettings(configDir?: string, projectPath?: string): void;
   parseCostFromOutput?(rawText: string): { totalCostUsd: number } | null;
   /** Return the absolute path to the source transcript file for a prior session, if any. */
   getTranscriptPath?(cliSessionId: string, projectPath: string, configDir?: string, sessionDir?: string): string | null;
-  /** Cheap enumeration of every on-disk transcript for global session search. */
-  discoverTranscripts?(signal?: AbortSignal): Promise<TranscriptDescriptor[]>;
+  /**
+   * Cheap enumeration of every on-disk transcript for global session search.
+   * The result reports completeness: a root whose scan threw a real error
+   * (EIO/EPERM on a mounted tree) yields a partial descriptor list, and the
+   * caller MUST NOT prune the provider's derived index from it — pruning a
+   * partial list reads as "this provider has no transcripts" and unlinks the
+   * whole corpus, so every later search re-reads every transcript (P2-70).
+   */
+  discoverTranscripts?(signal?: AbortSignal): Promise<TranscriptDiscovery>;
+  /**
+   * One idempotent pass copying transcripts FineVibe kept in its legacy
+   * per-launch dirs into the CLI's own store (Pi, Pi-Bolt; P4). main.ts runs
+   * it once at boot, off the boot path. Null = the provider keeps its legacy
+   * dirs in place.
+   */
+  copyLegacyTranscripts?(): Promise<{ dirs: number; copied: number; pending: number } | null>;
   /** Read user-visible text (and optionally the cwd) out of one transcript file. */
   indexTranscript?(transcriptPath: string): Promise<{ text: string; cwd: string }>;
   startConfigWatcher?(win: BrowserWindow, projectPath: string): void;
@@ -51,16 +108,27 @@ export interface CliProvider {
    */
   onSessionStarted?(sessionId: string, cwd: string, win: BrowserWindow, configDir?: string): void;
   /**
+   * The CLI session id this launch pinned for a FRESH session (the id
+   * `onSessionStarted` generated and put in the argv), or null when the CLI
+   * generates its own. Callers that must attribute an on-disk transcript
+   * before the id is discoverable.
+   */
+  getLaunchCliSessionId?(sessionId: string): string | null;
+  /**
    * Re-attach to on-disk state for a RESUMED session — one spawned with a
    * known `cliSessionId`, so `onSessionStarted` discovery never runs for
    * it. Pi/OMP use this to seed their sessions watcher as an ADOPTED entry
-   * (known id + existing transcript path, inside the launch's exclusive
-   * session dir), which is what lets the session follow a later `/clear`:
-   * the CLI starts a brand-new transcript under a new id in the same dir,
-   * and the watcher re-adopts it (handing the new id to the transcript
-   * sync) instead of the tab freezing on the pre-clear conversation.
+   * (known id + existing transcript path), which is what lets the session
+   * follow a later `/clear`: the CLI starts a brand-new transcript under a
+   * new id, the session-report extension names it, and the watcher re-adopts
+   * it instead of the tab freezing on the pre-clear conversation.
+   *
+   * `opts.sourceSessionDir` (Pi-compatible providers only) is the launch dir
+   * of the session being resumed. A row launched before the move to the CLI
+   * default store has its transcript only there; the provider resolves it to
+   * a path and resumes by path. Newer rows resolve in the CLI store.
    */
-  onSessionResumed?(sessionId: string, cwd: string, win: BrowserWindow, configDir: string | undefined, cliSessionId: string): void;
+  onSessionResumed?(sessionId: string, cwd: string, win: BrowserWindow, configDir: string | undefined, cliSessionId: string, opts?: { sourceSessionDir?: string }): void;
   /**
    * The CLI's own title read from a resolved transcript path, or null when
    * it has none yet. Only meaningful for providers with
@@ -89,10 +157,15 @@ export interface CliProvider {
   readSessionExitReason?(transcriptPath: string): SessionExitReason | null;
   /** Cancel pending session-id discovery — PTY exited, or the spawn failed. */
   onSessionExited?(sessionId: string): void;
-  /** Absolute path to the user-global agents directory (e.g. ~/.claude/agents). */
-  agentsDir?(): string;
+  /**
+   * Absolute path to the user-global agents directory (e.g. ~/.claude/agents).
+   * `configDir` pins the CLI config root whose agents dir the spawned CLI
+   * reads (CLAUDE_CONFIG_DIR for a profile-pinned Claude launch); omit it
+   * for the provider's default root (P2-116).
+   */
+  agentsDir?(configDir?: string): string;
   /** Write `<slug>.md` into the agents dir with the given markdown content. */
-  installAgent?(slug: string, content: string): Promise<{ filePath: string }>;
+  installAgent?(slug: string, content: string, configDir?: string): Promise<{ filePath: string }>;
   /** Remove `<slug>.md` from the agents dir. Best-effort: missing file is not an error. */
-  removeAgent?(slug: string): Promise<void>;
+  removeAgent?(slug: string, configDir?: string): Promise<void>;
 }

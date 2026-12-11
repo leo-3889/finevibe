@@ -15,6 +15,7 @@ export function createHelpSection(): SectionController {
         { visual: () => glyph(STATUS_GLYPH.completed, 'var(--status-completed)'), label: t('help.status.completed'), description: t('help.status.completedDesc') },
         { visual: () => glyph(STATUS_GLYPH.input, 'var(--status-input)', true), label: t('help.status.input'), description: t('help.status.inputDesc') },
         { visual: () => glyph(STATUS_GLYPH.idle, 'var(--text-muted)'), label: t('help.status.idle'), description: t('help.status.idleDesc') },
+        { visual: () => glyph(STATUS_GLYPH.stopped, 'var(--text-muted)'), label: t('help.status.stopped'), description: t('help.status.stoppedDesc') },
       ]));
 
       helpContainer.appendChild(buildSection(t('help.tabBadges'), [
@@ -24,17 +25,17 @@ export function createHelpSection(): SectionController {
       helpContainer.appendChild(buildSection(t('help.statusBar'), [
         { visual: () => mono(t('help.statusBarSample1')), label: t('help.statusBarCostLabel'), description: t('help.statusBarCostDesc') },
         { visual: () => mono(t('help.statusBarSample2')), label: t('help.statusBarCtxLabel'), description: t('help.statusBarCtxDesc') },
-        { visual: () => mono(t('help.statusBarSample3'), '#f4b400'), label: t('help.statusBarWarnLabel'), description: t('help.statusBarWarnDesc') },
-        { visual: () => mono(t('help.statusBarSample4'), '#e94560'), label: t('help.statusBarCritLabel'), description: t('help.statusBarCritDesc') },
+        { visual: () => mono(t('help.statusBarSample3'), 'var(--status-waiting)'), label: t('help.statusBarWarnLabel'), description: t('help.statusBarWarnDesc') },
+        { visual: () => mono(t('help.statusBarSample4'), 'var(--color-critical)'), label: t('help.statusBarCritLabel'), description: t('help.statusBarCritDesc') },
       ]));
 
       helpContainer.appendChild(buildSection(t('help.gitStatus'), [
-        { visual: () => mono(t('help.gitSampleBranch'), '#a0a0b0'), label: t('help.gitBranchLabel'), description: t('help.gitBranchDesc') },
-        { visual: () => mono(t('help.gitSampleStaged'), '#34a853'), label: t('help.gitStagedLabel'), description: t('help.gitStagedDesc') },
-        { visual: () => mono(t('help.gitSampleModified'), '#f4b400'), label: t('help.gitModifiedLabel'), description: t('help.gitModifiedDesc') },
-        { visual: () => mono(t('help.gitSampleUntracked'), '#606070'), label: t('help.gitUntrackedLabel'), description: t('help.gitUntrackedDesc') },
-        { visual: () => mono(t('help.gitSampleConflicted'), '#e94560'), label: t('help.gitConflictedLabel'), description: t('help.gitConflictedDesc') },
-        { visual: () => mono(t('help.gitSampleAhead'), '#606070'), label: t('help.gitAheadLabel'), description: t('help.gitAheadDesc') },
+        { visual: () => mono(t('help.gitSampleBranch'), 'var(--text-secondary)'), label: t('help.gitBranchLabel'), description: t('help.gitBranchDesc') },
+        { visual: () => mono(t('help.gitSampleStaged'), 'var(--status-completed)'), label: t('help.gitStagedLabel'), description: t('help.gitStagedDesc') },
+        { visual: () => mono(t('help.gitSampleModified'), 'var(--status-waiting)'), label: t('help.gitModifiedLabel'), description: t('help.gitModifiedDesc') },
+        { visual: () => mono(t('help.gitSampleUntracked'), 'var(--text-muted)'), label: t('help.gitUntrackedLabel'), description: t('help.gitUntrackedDesc') },
+        { visual: () => mono(t('help.gitSampleConflicted'), 'var(--color-critical)'), label: t('help.gitConflictedLabel'), description: t('help.gitConflictedDesc') },
+        { visual: () => mono(t('help.gitSampleAhead'), 'var(--text-muted)'), label: t('help.gitAheadLabel'), description: t('help.gitAheadDesc') },
       ]));
 
       container.appendChild(helpContainer);

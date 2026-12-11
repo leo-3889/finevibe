@@ -2,7 +2,7 @@
  * Platform-aware hook command generators.
  *
  * Hook commands always invoke pre-installed Python scripts in SCRIPT_DIR
- * (`~/.vibeyard/run`, see hook-status.ts) rather than inlining Python source
+ * (`~/.finevibe/run`, see hook-status.ts) rather than inlining Python source
  * into `sh -c '...'`. Inlining was fragile
  * because Python string literals containing single quotes (e.g. `r'${DIR}'`)
  * terminated the outer shell single-quoted string, producing broken hooks
@@ -17,7 +17,17 @@ import * as path from 'path';
 import { STATUS_DIR, SCRIPT_DIR } from './hook-status';
 import { isWin, pythonBin as PY } from './platform';
 import { STOP_INFLIGHT_TRUST_MS } from '../shared/constants';
+import { STDIN_UTF8_GUARD } from '../shared/python';
 
+/**
+ * Live pythonBin + UTF-8 mode on Windows (see STDIN_UTF8_GUARD for why).
+ * Computed at generation time, not module load: prerequisites
+ * .checkPythonAvailable() re-points the `pythonBin` binding after boot, and
+ * hook commands must spawn the pinned interpreter (P2-23).
+ */
+function pyUtf8Cmd(): string {
+  return isWin ? `${PY} -X utf8` : PY;
+}
 // Python helper scripts are written to SCRIPT_DIR by installEventScript() and
 // are deliberately kept on exit (hook-status.ts cleanup: deleting them races
 // with CLI processes that outlive the app, and they are reinstalled on
@@ -28,15 +38,14 @@ import { STOP_INFLIGHT_TRUST_MS } from '../shared/constants';
 let scriptsInstalled = false;
 
 /**
- * How long (ms) an in-flight subagent count is trusted before the Stop writer
- * falls back to 'completed'. Guards against a lost SubagentStop (which is
- * known to be unreliable, anthropics/claude-code#27755) wedging a session in
- * 'working' forever. Generous because a slow-but-active subagent keeps the
- * counter's timestamp fresh via PostToolUse (see claude-cli.ts captureEventCmd).
+ * How long (ms) an in-flight subagent registry entry is trusted before the Stop
+ * writer stops counting it. Guards against a lost SubagentStop (which is known
+ * to be unreliable, anthropics/claude-code#27755) wedging a session in
+ * 'working' forever. Generous because a slow-but-active subagent keeps its
+ * entry fresh via PostToolUse (see claude-cli.ts captureEventCmd).
  *
- * Only reached on the FALLBACK branch of stop_status_writer.py — a CLI whose
- * Stop payload carries no `background_tasks` key. Modern CLIs answer the
- * question directly and never consult the counter or this constant.
+ * Only reached on the FALLBACK branch of stop_status_writer.py — a Stop whose
+ * `background_tasks` is empty or absent.
  */
 export const STOP_STALE_MS = STOP_INFLIGHT_TRUST_MS;
 
@@ -78,18 +87,18 @@ if sid:
   // optional auto-background timer, so a spurious Stop fired the instant the
   // main agent pauses on freshly-dispatched foreground subagents can carry
   // `[]` while three of them are running — exactly the false completion this
-  // writer exists to prevent. So an empty array falls through to the legacy
-  // <sid>.subagents counter, which captureEventCmd still maintains, and the two
-  // signals are OR'd. Being wrong in this direction costs a late notification
+  // writer exists to prevent. So an empty array falls through to the
+  // <sid>.subagents registry of in-flight agent ids, which captureEventCmd
+  // still maintains, and the two signals are OR'd. Being wrong in this direction costs a late notification
   // bounded by the renderer's STOP_FALLBACK_MS backstop; being wrong in the
   // other direction fires a completion mid-orchestration.
   //
-  // The counter is also the whole answer on older CLIs, where the key is absent
-  // entirely.
+  // The registry is also the whole answer on older CLIs, where the key is
+  // absent entirely.
   //
   // argv: [1]=session-id env var, [2]=status_dir, [3]=stale_ms, [4]=marker.
   installEventScript('stop_status_writer.py', `import sys,os,json,time
-sid=os.environ.get(sys.argv[1],'')
+${STDIN_UTF8_GUARD}sid=os.environ.get(sys.argv[1],'')
 status_dir=sys.argv[2]
 try:
     stale_ms=int(sys.argv[3])
@@ -111,35 +120,74 @@ force_working=bool(d.get('agent_id') or d.get('hook_event_name')=='SubagentStop'
 HOLD=('subagent','teammate','workflow')
 DONE=('completed','complete','done','failed','error','cancelled','canceled','killed','stopped','timed_out','timeout')
 inflight=False
+# One pass sorts each live task into three groups. HOLD keeps the turn open.
+# SHOW is work that dies with the tab, so the tab marks it: a run_in_background
+# shell, a monitor, an MCP task. Everything else is ignored, mirroring Claude
+# Code's own filter for internal tasks (cloud session, dream, auto-mode scan,
+# memory save) and failing toward no marker for a type added later, since a
+# ring that never clears also blocks close and quit. Claude Code's ambient
+# artifact watcher ("live updates for artifact ...", re-armed on every resume)
+# is also a monitor, but unlike one the user asked for it carries neither a
+# command nor an MCP server, which is how it is told apart.
+SHOW=('shell','monitor','mcp task')
+bg=[]
 bt=d.get('background_tasks')
 if isinstance(bt,list):
     for task in bt:
         if not isinstance(task,dict):
             continue
-        if str(task.get('type','')).strip().lower() in HOLD and str(task.get('status','')).strip().lower() not in DONE:
+        if str(task.get('status','')).strip().lower() in DONE:
+            continue
+        ty=str(task.get('type','')).strip().lower()
+        if ty in HOLD:
             inflight=True
-            break
-# An empty/absent list is not proof of an idle session — fall back to the counter.
+            continue
+        if ty not in SHOW or (ty=='monitor' and not (task.get('command') or task.get('server'))):
+            continue
+        desc=str(task.get('description') or task.get('command') or '')
+        bg.append({'type':ty,'description':desc[:120]})
+# An empty/absent list is not proof of an idle session — fall back to the registry.
+# The registry is {"ids":{agent_id:last_seen_ms}}; a file from before the
+# registry ({"n":count,"t":ms}) is still honoured so an upgrade mid-orchestration
+# cannot fire a false completion.
 if not inflight:
-    n=0
-    t=0
+    now=int(time.time()*1000)
     try:
         with open(os.path.join(status_dir,sid+'.subagents')) as f:
             c=json.load(f)
-            n=int(c.get('n',0))
-            t=int(c.get('t',0))
+        ids=c.get('ids')
+        if isinstance(ids,dict):
+            inflight=any(now-int(v)<stale_ms for v in ids.values())
+        else:
+            inflight=int(c.get('n',0))>0 and now-int(c.get('t',0))<stale_ms
     except:
         pass
-    inflight=n>0 and (int(time.time()*1000)-t)<stale_ms
 status='working' if (force_working or inflight) else 'completed'
 os.makedirs(status_dir,exist_ok=True)
+# Only a payload that carries the list can say anything about background work,
+# and a subagent's own Stop says nothing about the parent. Rewritten only on
+# change (each write is an fs event plus an IPC round-trip), and atomically: the
+# watcher must never read a truncated file, or a clearing write is lost. The
+# temp name does not end in .background, so the watcher ignores it.
+if isinstance(bt,list) and not force_working:
+    bp=os.path.join(status_dir,sid+'.background')
+    out=json.dumps({'tasks':bg})
+    try:
+        with open(bp) as f:
+            same=f.read()==out
+    except:
+        same=not bg
+    if not same:
+        with open(bp+'.tmp','w') as f:
+            f.write(out)
+        os.replace(bp+'.tmp',bp)
 with open(os.path.join(status_dir,sid+'.status'),'w') as f:
     f.write('Stop:'+status)
 `);
 
   // session_id_capture.py — captures session_id from JSON stdin
   installEventScript('session_id_capture.py', `import sys,json,os
-try:
+${STDIN_UTF8_GUARD}try:
     d=json.load(sys.stdin)
 except:
     sys.exit(0)
@@ -157,7 +205,7 @@ if sid_env and claude_sid:
   // must not raise a missing-tool insight. Random suffix so several failures in
   // one turn can't collide.
   installEventScript('tool_failure_capture.py', `import sys,json,os,random,string
-try:
+${STDIN_UTF8_GUARD}try:
     d=json.load(sys.stdin)
 except:
     sys.exit(0)
@@ -180,6 +228,16 @@ if sid and tn and err and not d.get('is_interrupt'):
 }
 
 /**
+ * Quote one word for POSIX `sh`: single quotes, embedded `'` escaped as
+ * '\'' — the same convention as quoteShellPath
+ * (renderer/components/terminal-utils.ts). This module's header records why
+ * nothing may be interpolated unquoted into `sh -c '...'`: any apostrophe
+ * in the value terminates the outer quoted string.
+ */
+export function shQuote(word: string): string {
+  return `'${word.replace(/'/g, `'\\''`)}'`;
+}
+/**
  * Generate a hook command that writes event:status to the .status file.
  */
 export function statusCmd(
@@ -199,7 +257,7 @@ export function statusCmd(
     // one-liner; the Python writer is left as-is because NTFS mtime is 100 ns,
     // far below the 2 s poll cadence, so the lost-update window below is a
     // POSIX (coarse-mtime tmpfs/HFS+) hazard.
-    return `${PY} "${py}" "${event}" "${status}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
+    return `${pyUtf8Cmd()} "${py}" "${event}" "${status}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
   }
   // Write to a temp name, then rename into place. `>` truncates the target
   // before writing, and on a coarse-mtime filesystem (1 s tmpfs, HFS+) the
@@ -209,7 +267,24 @@ export function statusCmd(
   // records the truncate's mtime, sees the empty/partial content rejected, and
   // never re-reads the completed value — the transition is dropped forever.
   // `mv` within one directory is atomic and stamps the final mtime.
-  return `sh -c 'mkdir -p ${STATUS_DIR} && echo ${event}:${status} > ${STATUS_DIR}/$${sessionIdVar}.status.tmp && mv ${STATUS_DIR}/$${sessionIdVar}.status.tmp ${STATUS_DIR}/$${sessionIdVar}.status ${hookMarker}'`;
+  //
+  // Every interpolated path is quoted (P2-78): STATUS_DIR lives under
+  // os.tmpdir(), so a user-set TMPDIR with a space word-split the command
+  // and one with an apostrophe terminated the outer `sh -c '...'` quoting —
+  // mkdir -p failed, the redirect wrote a stray file, and every event:status
+  // hook died silently. The session var stays in double quotes OUTSIDE the
+  // path quotes (adjacent quoted segments concatenate) so the CLI still
+  // expands it at hook runtime and a spaced id cannot split the filename.
+  // The whole inner command is then quoted for the outer sh, escaping the
+  // inner quotes one layer deeper. The written payload is unchanged:
+  // `<event>:<status>` (HOOKS.md). hookMarker stays bare — it is a trailing
+  // `#` comment, not an argument.
+  const dir = shQuote(`${STATUS_DIR}/`);
+  const inner =
+    `mkdir -p ${shQuote(STATUS_DIR)} && echo ${shQuote(`${event}:${status}`)} > ` +
+    `${dir}"$${sessionIdVar}.status.tmp" && mv ${dir}"$${sessionIdVar}.status.tmp" ` +
+    `${dir}"$${sessionIdVar}.status" ${hookMarker}`;
+  return `sh -c ${shQuote(inner)}`;
 }
 
 /**
@@ -223,7 +298,7 @@ export function stopStatusCmd(
 ): string {
   const py = path.join(SCRIPT_DIR, 'stop_status_writer.py').replace(/\\/g, '/');
   const dir = STATUS_DIR.replace(/\\/g, '/');
-  return `${PY} "${py}" "${sessionIdVar}" "${dir}" "${STOP_STALE_MS}" "${hookMarker}"`;
+  return `${pyUtf8Cmd()} "${py}" "${sessionIdVar}" "${dir}" "${STOP_STALE_MS}" "${hookMarker}"`;
 }
 
 /**
@@ -235,7 +310,7 @@ export function captureSessionIdCmd(
 ): string {
   const py = path.join(SCRIPT_DIR, 'session_id_capture.py').replace(/\\/g, '/');
   const dir = STATUS_DIR.replace(/\\/g, '/');
-  return `${PY} "${py}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
+  return `${pyUtf8Cmd()} "${py}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
 }
 
 /**
@@ -247,7 +322,7 @@ export function captureToolFailureCmd(
 ): string {
   const py = path.join(SCRIPT_DIR, 'tool_failure_capture.py').replace(/\\/g, '/');
   const dir = STATUS_DIR.replace(/\\/g, '/');
-  return `${PY} "${py}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
+  return `${pyUtf8Cmd()} "${py}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
 }
 
 /**
@@ -280,6 +355,6 @@ export function wrapPythonHookCmd(
   _pipeStdin = true,
 ): string {
   const pyCmd = path.join(SCRIPT_DIR, scriptName).replace(/\\/g, '/');
-  return `${PY} "${pyCmd}" "${hookMarker}"`;
+  return `${pyUtf8Cmd()} "${pyCmd}" "${hookMarker}"`;
 }
 

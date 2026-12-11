@@ -6,6 +6,7 @@
   },
   "preferences": {
     "title": "偏好设置",
+    "applyHint": "✓ 部分设置会立即生效",
     "cancel": "取消",
     "done": "完成"
   },
@@ -16,21 +17,36 @@
     "desktopNotifications": "会话需要关注时显示桌面通知",
     "recordSessionHistory": "会话关闭时记录会话历史",
     "showInsightAlerts": "显示洞察提醒",
-    "autoNameSessions": "根据 CLI 的会话标题自动命名会话（仅限 Claude）",
+    "autoNameSessions": "根据 CLI 的会话标题自动命名会话（Claude、OMP、Pi、Pi-Bolt）",
     "confirmClosingActiveSession": "关闭活动会话前进行确认",
-    "copyOnSelect": "选中即复制"
+    "copyOnSelect": "选中即复制",
+    "tuiMouseMode": "TUI 鼠标模式（左键传给应用；Shift+拖动进行选择）",
+    "leadReviews": "主管评审：会话完成后，项目主管对该会话进行一次隐藏评审（仅适用于启用主管且开启评审模式的项目）",
+    "askAiFocus": "Ask AI 在何处打开新会话",
+    "askAiFocusSwitch": "新标签页（并切换焦点）",
+    "askAiFocusStay": "后台 — 保留当前标签页",
+    "planModeHeading": "快捷 AI 会话默认计划模式",
+    "defaultProjectsFolder": "默认项目文件夹",
+    "defaultProjectsFolderPlaceholder": "新建项目所在的文件夹",
+    "defaultProjectsFolderClear": "清除"
   },
   "appearance": {
     "theme": "主题",
     "themeDark": "深色",
     "themeLight": "浅色",
     "zoom": "缩放",
+    "terminal": "终端",
+    "bidiText": "双向文字（希伯来语/阿拉伯语）",
+    "bidiTextDesc": "关闭终端的 GPU 加速渲染，使从右到左的文字按正确方向显示。输出量大时速度较慢，且在从右到左的文本中选择时可能高亮错误的字符。",
+    "usageLimits": "在状态栏显示套餐用量限额",
+    "usageLimitsDesc": "显示您已使用的 Claude 5 小时和 7 天限额（或网关支出限额）。适用于 Pro、Max 和 Ultra 套餐，会话收到首次回复后显示。",
     "sidebarViews": "侧边栏视图",
     "fileTree": "项目文件树",
     "gitPanel": "Git 面板",
     "sessionHistory": "会话历史",
     "discussions": "讨论",
     "activeSessions": "活动会话",
+    "activeSessionStatuses": "活动会话状态",
     "board": "看板",
     "showMetricsOnCards": "在卡片上显示指标"
   },
@@ -39,6 +55,8 @@
     "defaultProfileOption": "默认",
     "profileTooltip": "编码工具与默认配置文件",
     "removeProjectTooltip": "移除项目",
+    "addFavoriteTooltip": "收藏项目",
+    "removeFavoriteTooltip": "取消收藏项目",
     "overview": "概览",
     "kanban": "看板",
     "sessions": "会话",
@@ -50,17 +68,37 @@
       "nameLabel": "名称",
       "namePlaceholder": "我的项目",
       "pathLabel": "路径",
-      "pathPlaceholder": "/path/to/project",
+      "urlPlaceholder": "现有目录 —— 或粘贴 GitHub/Codeberg URL",
       "browseButton": "浏览",
       "defaultProfileLabel": "默认配置文件",
-      "directoryNotExist": "目录不存在"
+      "directoryNotCreated": "无法创建该目录",
+      "checkoutAndCreate": "检出并创建",
+      "selectButton": "选择",
+      "cloning": "正在克隆…",
+      "cloneFailed": "克隆失败"
+    },
+    "remoteBrowser": {
+      "title": "浏览 {name}",
+      "up": "上一层",
+      "loading": "加载中…",
+      "empty": "没有子文件夹",
+      "error": "无法列出该文件夹"
     },
     "projectSettings": {
       "title": "项目设置",
-      "defaultProfileLabel": "默认配置文件"
+      "defaultProfileLabel": "默认配置文件",
+      "leadEnabledLabel": "团队负责人",
+      "leadPersonaLabel": "负责人人格",
+      "leadPersonaNone": "无人格",
+      "leadNameLabel": "负责人名称",
+      "leadNamePlaceholder": "技术负责人",
+      "leadNameDefault": "团队负责人",
+      "leadCharterLabel": "职责章程",
+      "leadCharterPlaceholder": "该负责人在本项目中负责的内容（最多 4 KiB）",
+      "leadCharterTooLong": "章程为 {size} 字节，上限为 {max} 字节。"
     },
     "removeConfirm": {
-      "withDataMessage": "确定移除项目「{name}」？这将从 Vibeyard 中删除 {parts}。不会影响磁盘上的文件。",
+      "withDataMessage": "确定移除项目「{name}」？这将从 FineVibe 中删除 {parts}。不会影响磁盘上的文件。",
       "emptyMessage": "确定移除项目「{name}」？不会影响磁盘上的文件。",
       "title": "移除项目",
       "confirmLabel": "移除",
@@ -75,8 +113,8 @@
       "title": "活动会话"
     },
     "discussions": {
-      "tooltip": "Vibeyard 讨论",
-      "title": "Vibeyard 讨论",
+      "tooltip": "FineVibe 讨论",
+      "title": "FineVibe 讨论",
       "description": "加入关于 AI 编程的讨论"
     }
   },
@@ -84,6 +122,7 @@
     "tooltip": {
       "statusPrefix": "状态：{status}",
       "sessionPrefix": "会话：{cliSessionId}",
+      "background": "{count} 个后台任务仍在运行",
       "diff": "差异：{name}",
       "mcpInspector": "MCP 检查器",
       "file": "文件：{name}",
@@ -100,9 +139,18 @@
       "team": "{name} - 团队"
     },
     "shareIndicatorTooltip": "分享中",
+    "leadBadge": "负责",
+    "leadBadgeTooltip": "团队负责人：{name}",
     "closeTooltip": "关闭会话",
+    "scrollLeftTooltip": "向左滚动标签页",
+    "scrollRightTooltip": "向右滚动标签页",
     "newSession": {
       "defaultName": "会话 {num}"
+    },
+    "group": {
+      "defaultName": "分组 {num}",
+      "tooltip": "{name} · {count} 个标签",
+      "renameTooltip": "重命名分组"
     },
     "moreMenu": {
       "swarmLayoutActive": "群组布局 ✓",
@@ -116,14 +164,23 @@
       "argumentsLabel": "参数",
       "argumentsPlaceholder": "例如 --model sonnet",
       "keepArgsLabel": "为后续会话保留参数",
+      "planModeLabel": "计划模式",
+      "planModeUnsupportedTooltip": "该提供方不支持计划模式",
       "envLabel": "环境变量",
       "envPlaceholder": "KEY=VALUE（每行一个）",
       "keepEnvLabel": "为后续会话保留环境变量",
       "providerLabel": "提供方",
       "providerNotInstalled": "{name}（未安装）",
       "profileLabel": "配置文件",
+      "personaLabel": "团队角色",
+      "personaNone": "无",
+      "personaNotCapable": "{name} 无法运行团队角色",
+      "personaPinNote": "{name} 已固定到 {provider};启动时将使用固定后端。",
+      "promptLabel": "提示词",
+      "promptPlaceholder": "为该角色添加自定义提示词…",
       "title": "新建会话",
-      "envError": "请使用 KEY=VALUE 格式——非法行：{line}"
+      "envError": "请使用 KEY=VALUE 格式——非法行：{line}",
+      "envOwnedError": "{keys} 由固定的 Provider Profile 管理，启动时会被忽略。请删除这些行；如需选择 Profile 或配置目录，请使用“Profile”下拉框。"
     },
     "newMcpInspector": {
       "defaultName": "检查器 {num}"
@@ -157,7 +214,9 @@
       "copyCliSessionId": "复制 CLI 会话 ID",
       "copyInternalId": "复制内部 ID",
       "closeInspector": "关闭检查器",
-      "inspect": "检查"
+      "inspect": "检查",
+      "renameGroup": "重命名分组",
+      "ungroup": "取消分组"
     },
     "board": {
       "deleteTag": "删除标签"
@@ -178,6 +237,16 @@
     "title": "看板",
     "helpTooltip": "关于看板",
     "helpAriaLabel": "关于看板",
+    "settingsTooltip": "看板设置",
+    "settingsAriaLabel": "看板设置",
+    "settings": {
+      "leadGate": "移入「完成」需负责人批准",
+      "leadGateNeedsLead": "移入「完成」需负责人批准（先在项目设置中启用负责人）"
+    },
+    "leadGate": {
+      "refusalFlagged": "负责人已标记此次运行 —— 该卡片不能移入「完成」。",
+      "refusalUnreviewed": "尚无负责人评审 —— 负责人门槛阻止该卡片移入「完成」。"
+    },
     "searchPlaceholder": "搜索任务",
     "newTaskButton": "新建任务",
     "filterLabel": "筛选",
@@ -209,7 +278,8 @@
       "waiting": "等待中",
       "idle": "空闲",
       "done": "已完成",
-      "input": "需要输入"
+      "input": "需要输入",
+      "stopped": "已停止"
     },
     "card": {
       "untitledFallback": "未命名",
@@ -220,7 +290,10 @@
       "costTooltip": "缓存读取：{read} · 缓存写入：{create} · 耗时：{dur}s · API：{apiDur}s",
       "costTooltipArchived": "已归档 · 耗时：{dur}s",
       "tokenTooltip": "输入 {input} / 输出 {output}",
-      "contextTooltip": "上下文：{total} / {window} tokens"
+      "contextTooltip": "上下文：{total} / {window} tokens",
+      "reviewApproved": "负责人已通过",
+      "reviewFlagged": "负责人已标记",
+      "reviewTooltip": "负责人评审 · {when} · {summary}"
     },
     "deleteTaskTitle": "删除任务",
     "deleteTaskMessage": "确定删除「{label}」？此操作不可撤销。",
@@ -343,7 +416,8 @@
       "confirmEdit": "保存",
       "nameRequired": "名称不能为空",
       "roleRequired": "角色不能为空",
-      "systemPromptRequired": "系统提示不能为空"
+      "systemPromptRequired": "系统提示不能为空",
+      "systemPromptTooLong": "系统提示过长（最多 {limit}）"
     },
     "picker": {
       "title": "浏览团队成员",
@@ -384,6 +458,10 @@
     "editLayoutButton": "编辑布局",
     "editLayoutTooltip": "切换拖动与调整大小",
     "doneEditingButton": "完成编辑",
+    "github": {
+      "markAllRead": "将本项目中所有 GitHub 条目标记为已读",
+      "markAllReadTooltip": "将本项目中所有未读的 GitHub 条目标记为已读——包括拉取请求和议题，以及另一个 GitHub 小组件中的列表。"
+    },
     "sessionsSettings": {
       "title": "会话设置",
       "limitLabel": "最近会话上限",
@@ -415,49 +493,121 @@
       "View": "视图",
       "Browser": "浏览器"
     },
-    "new-session": { "label": "新建会话" },
-    "new-session-alt": { "label": "新建会话（Alt）" },
-    "new-project": { "label": "新建项目" },
-    "goto-session-1": { "label": "转到会话 1" },
-    "goto-session-2": { "label": "转到会话 2" },
-    "goto-session-3": { "label": "转到会话 3" },
-    "goto-session-4": { "label": "转到会话 4" },
-    "goto-session-5": { "label": "转到会话 5" },
-    "goto-session-6": { "label": "转到会话 6" },
-    "goto-session-7": { "label": "转到会话 7" },
-    "goto-session-8": { "label": "转到会话 8" },
-    "goto-session-9": { "label": "转到会话 9" },
-    "next-session": { "label": "下一个会话" },
-    "prev-session": { "label": "上一个会话" },
-    "tab-back": { "label": "后退（标签历史）" },
-    "tab-forward": { "label": "前进（标签历史）" },
-    "toggle-sidebar": { "label": "切换侧边栏" },
-    "toggle-split": { "label": "切换分屏模式" },
-    "project-terminal": { "label": "项目终端" },
-    "project-terminal-alt": { "label": "项目终端（Alt）" },
-    "debug-panel": { "label": "调试面板" },
-    "git-panel": { "label": "Git 面板" },
-    "quick-open": { "label": "快速打开文件" },
-    "session-search": { "label": "搜索所有会话" },
-    "find-in-terminal": { "label": "查找" },
-    "goto-line": { "label": "跳转到行" },
-    "help": { "label": "帮助" },
-    "close-session": { "label": "关闭会话" },
-    "toggle-inspector": { "label": "切换会话检查器" },
-    "zoom-in": { "label": "放大" },
-    "zoom-out": { "label": "缩小" },
-    "zoom-reset": { "label": "重置缩放" },
-    "browser-reload": { "label": "重新加载页面" },
-    "browser-hard-reload": { "label": "强制重新加载（绕过缓存）" }
+    "new-session": {
+      "label": "新建会话"
+    },
+    "new-session-alt": {
+      "label": "新建会话（Alt）"
+    },
+    "new-project": {
+      "label": "新建项目"
+    },
+    "goto-session-1": {
+      "label": "转到会话 1"
+    },
+    "goto-session-2": {
+      "label": "转到会话 2"
+    },
+    "goto-session-3": {
+      "label": "转到会话 3"
+    },
+    "goto-session-4": {
+      "label": "转到会话 4"
+    },
+    "goto-session-5": {
+      "label": "转到会话 5"
+    },
+    "goto-session-6": {
+      "label": "转到会话 6"
+    },
+    "goto-session-7": {
+      "label": "转到会话 7"
+    },
+    "goto-session-8": {
+      "label": "转到会话 8"
+    },
+    "goto-session-9": {
+      "label": "转到会话 9"
+    },
+    "next-session": {
+      "label": "下一个会话"
+    },
+    "prev-session": {
+      "label": "上一个会话"
+    },
+    "tab-back": {
+      "label": "后退（标签历史）"
+    },
+    "tab-forward": {
+      "label": "前进（标签历史）"
+    },
+    "toggle-sidebar": {
+      "label": "切换侧边栏"
+    },
+    "toggle-split": {
+      "label": "切换分屏模式"
+    },
+    "project-terminal": {
+      "label": "项目终端"
+    },
+    "project-terminal-alt": {
+      "label": "项目终端（Alt）"
+    },
+    "debug-panel": {
+      "label": "调试面板"
+    },
+    "git-panel": {
+      "label": "Git 面板"
+    },
+    "quick-open": {
+      "label": "快速打开文件"
+    },
+    "session-search": {
+      "label": "搜索所有会话"
+    },
+    "find-in-terminal": {
+      "label": "查找"
+    },
+    "goto-line": {
+      "label": "跳转到行"
+    },
+    "help": {
+      "label": "帮助"
+    },
+    "close-session": {
+      "label": "关闭会话"
+    },
+    "toggle-inspector": {
+      "label": "切换会话检查器"
+    },
+    "zoom-in": {
+      "label": "放大"
+    },
+    "zoom-out": {
+      "label": "缩小"
+    },
+    "zoom-reset": {
+      "label": "重置缩放"
+    },
+    "reload-main-window": {
+      "label": "重新加载主窗口"
+    },
+    "browser-reload": {
+      "label": "重新加载页面"
+    },
+    "browser-hard-reload": {
+      "label": "强制重新加载（绕过缓存）"
+    }
   },
   "profiles": {
     "heading": "CLI 配置文件",
     "description": "每个配置文件让 CLI 在独立的配置目录下运行，可隔离登录、设置和历史记录——非常适合工作和个人许可证分开使用。",
     "descriptionClaude": "Claude Code：配置目录通过 CLAUDE_CONFIG_DIR 注入。创建配置文件后，使用它启动一个会话并运行一次 /login 进行登录。",
     "descriptionPi": "Pi：配置目录通过 PI_CODING_AGENT_DIR 注入。创建配置文件后，请在该配置目录中完成认证和模型配置。",
+    "descriptionPiBolt": "Pi-Bolt：由 Pi 编译而来的 Pi 分支。配置目录通过 PI_CODING_AGENT_DIR 注入（与 Pi 相同的 agent dir 机制）。请确保已安装 pi-bolt CLI，创建配置文件后，请在该配置目录中完成认证和模型配置。",
     "descriptionOmp": "Oh my Pi：配置目录通过 PI_CODING_AGENT_DIR 注入（与 Pi 相同的 omp agent dir 机制）。请确保已安装 omp CLI，创建配置文件后，请在该配置目录中完成认证和模型配置。",
     "keychainUnsupported": "此版本的 Claude Code{version} 将所有登录信息存储在同一个 macOS 钥匙串条目中，因此配置文件无法保持账号隔离。请更新 Claude Code 后再创建并使用配置文件。",
-    "keychainUnknown": "Vibeyard 还无法确认此 Claude Code 版本是否在 macOS 钥匙串中隔离配置文件登录。请登录一次配置文件，隔离状态将自动验证。",
+    "keychainUnknown": "FineVibe 还无法确认此 Claude Code 版本是否在 macOS 钥匙串中隔离配置文件登录。请登录一次配置文件，隔离状态将自动验证。",
     "empty": "暂无配置文件。",
     "tagManaged": "托管",
     "tagCustom": "自定义",
@@ -485,6 +635,15 @@
     "fixButton": "修复",
     "fixingButton": "修复中…",
     "checking": "正在检查配置…",
+    "remoteScopeDesc": "检查通过 SSH 通道在 “{host}” 上实时运行。",
+    "enrollFirstLabel": "请先注册此主机",
+    "enrollFirstDesc": "FineVibe 无法在 “{host}” 上运行检查（状态：{status}）。请在侧边栏主机页完成注册。",
+    "remoteNotFoundHelp": "未在 “{host}” 上找到 {binaryName}。请在该主机安装 CLI 后重新检查。",
+    "recheckButton": "重新检查",
+    "settingsSyncLabel": "设置同步",
+    "settingsSyncRemoteDesc": "状态行和钩子位于主机上；FineVibe 通过设置同步推送（侧边栏 → 主机）。",
+    "settingsSyncOn": "已同步",
+    "settingsSyncOff": "未同步",
     "binaryDescription": "必须安装 {binaryName} 二进制文件，会话才能正常工作。",
     "installed": "已安装",
     "notFound": "未找到",
@@ -492,14 +651,34 @@
     "statusLineConfigured": "已配置",
     "statusLineMissing": "未配置",
     "statusLineForeign": "已被其他工具覆盖",
+    "statusLineKept": "已保留你的选择",
     "statusLineLabel": "状态行",
     "statusLineDescription": "用于成本跟踪和上下文窗口监控。",
     "hooksComplete": "所有钩子已安装",
     "hooksMissing": "未安装钩子",
+    "hooksMissingProject": "{project} 未安装钩子",
     "hooksPartial": "部分钩子缺失",
+    "hooksProjectScoped": "按项目安装",
+    "hooksProjectScopedDesc": "钩子在启动会话时按项目安装；打开项目即可检查或安装。",
     "hooksLabel": "会话钩子",
     "hooksDescription": "用于会话活动跟踪。",
     "fixAllButton": "一键修复"
+  },
+  "statuslineConflict": {
+    "title": "设置冲突",
+    "intro": "Claude Code 已由其他工具配置了 <strong>statusLine</strong> 设置。",
+    "currentLabel": "当前 statusLine",
+    "warning": "FineVibe 需要自己的 statusLine 来实现成本跟踪和上下文窗口监控。如果保留当前 statusLine，这些功能将不可用。",
+    "keepButton": "保留当前 statusLine",
+    "replaceButton": "使用 FineVibe statusLine"
+  },
+  "settingsGuard": {
+    "bothMissing": "{provider} 中缺少 FineVibe 设置。成本跟踪和会话活动跟踪可能无法工作。",
+    "statusLineForeign": "其他工具覆盖了 FineVibe 的 statusLine 设置。成本跟踪不可用。",
+    "statusLineMissing": "成本跟踪不可用 —— {provider} 中未配置 FineVibe 的 statusLine 设置。",
+    "hooksMissing": "{provider} 设置中缺少部分会话跟踪钩子。活动跟踪可能无法工作。",
+    "fixButton": "修复设置",
+    "fixingButton": "修复中…"
   },
   "help": {
     "tabStatusDot": "标签状态点",
@@ -513,7 +692,9 @@
       "input": "需要输入",
       "inputDesc": "Claude 正在等待用户输入",
       "idle": "空闲",
-      "idleDesc": "会话处于非活动状态（CLI 已退出）"
+      "idleDesc": "会话处于非活动状态（CLI 已退出）",
+      "stopped": "已停止",
+      "stoppedDesc": "从早前的会话恢复，但本次运行中尚未打开"
     },
     "tabBadges": "标签徽章",
     "tabBadgeSample": "会话 1",
@@ -553,7 +734,7 @@
     "gitAheadDesc": "领先/落后于远程的提交数"
   },
   "about": {
-    "appName": "Vibeyard",
+    "appName": "FineVibe",
     "versionLoading": "版本：加载中…",
     "updateButton": "检查更新",
     "updateChecking": "检查中…",
@@ -563,19 +744,17 @@
     "githubLink": "GitHub",
     "bugLink": "报告 Bug",
     "contributeLink": "在 GitHub 上贡献代码",
-    "communityPrefix": "Vibeyard 是开源的。",
+    "communityPrefix": "FineVibe 是开源的。",
     "communitySuffix": "——如果觉得有用，请给我们点个 Star！",
     "debugModeLabel": "调试模式",
     "versionLoaded": "版本：{ver}"
   },
-  "agentmemory": {
-    "autoStart": "启动应用时自动启动智能体记忆引擎",
-    "probing": "检测中…",
-    "running": "运行中",
-    "stopped": "未运行",
-    "startButton": "启动引擎",
-    "starting": "启动中…",
-    "openConsole": "打开控制台"
+  "disk": {
+    "lowSpace": "磁盘空间不足——剩余 {available}。请释放空间，以免 FineVibe 无法继续保存您的工作。",
+    "lowSpaceUnknown": "磁盘空间不足。请释放空间，以免 FineVibe 无法继续保存您的工作。"
+  },
+  "update": {
+    "downloadFailed": "更新下载失败"
   },
   "preferencesNav": {
     "browser": "浏览器",
@@ -586,7 +765,31 @@
     "about": "关于",
     "general": "通用",
     "appearance": "外观",
-    "agentmemory": "智能体记忆"
+    "storage": "存储"
+  },
+  "storage": {
+    "usageHeading": "磁盘占用（应用数据）",
+    "scanning": "扫描中…",
+    "scanFailed": "扫描失败",
+    "truncated": "结果不完整 — 已达扫描上限",
+    "subPi": "Pi 会话",
+    "subOmp": "OMP 会话",
+    "subPiBolt": "Pi-Bolt 会话",
+    "subPartitions": "浏览器配置文件",
+    "subCache": "缓存",
+    "subMisc": "其他应用数据",
+    "clearButton": "清理缓存",
+    "clearConfirm": "删除浏览器与应用缓存（Cache、GPUCache、Code Cache、Dawn 缓存）及 Chrome 导入临时文件？会话、转录与浏览器配置文件登录信息不受影响。",
+    "clearing": "清理中…",
+    "cleared": "缓存已清理",
+    "clearFailed": "清理失败",
+    "retirementHeading": "旧版数据退役",
+    "retirementNone": "无待退役的旧版数据",
+    "retirementEntry": "{from}：{outcome}",
+    "outcomeRemoved": "已删除",
+    "outcomeKept": "保留（宽限期）",
+    "outcomeUnverified": "未验证",
+    "outcomeError": "错误"
   },
   "session": {
     "crashedTitle": "会话异常结束",
@@ -595,6 +798,9 @@
       "exportSaved": "导出已保存：{path}",
       "exportFailed": "导出失败：{err}",
       "resume": "恢复会话",
+      "resumeWithProvider": "使用 {provider} 恢复",
+      "transcriptMissing": "转录文件已不在磁盘上",
+      "transcriptMissingToast": "无法恢复「{name}」：其转录文件已不在磁盘上。",
       "removeFromHistory": "从历史中移除",
       "exportZip": "导出会话（zip）…",
       "exportZipTooltip": "保存包含 meta.json、提供方 transcript 文件和 hook sidecar 的 zip 压缩包。",
@@ -621,11 +827,17 @@
     "closeTitleOne": "关闭会话",
     "closeTitleOther": "关闭会话",
     "closeMessageOne": "「{name}」仍在活动。关闭将中断它。",
+    "closeMessageOneBg": "「{name}」仍有后台任务可能在运行。关闭将停止它。",
+    "closeMessageOtherBg": "有 {count} 个会话仍有后台任务可能在运行。关闭将停止它。",
+    "closeMessageOtherMixed": "有 {count} 个会话仍在活动或正在运行后台任务。关闭将停止它们。",
     "closeMessageOther": "有 {count} 个会话仍在活动。关闭将中断它们。",
     "closeConfirmOne": "关闭",
     "closeConfirmOther": "全部关闭",
-    "quitTitle": "退出 Vibeyard",
+    "quitTitle": "退出 FineVibe",
     "quitMessageOne": "仍有会话在活动。退出将中断它。",
+    "quitMessageOneBg": "仍有会话有后台任务可能在运行。退出将停止它。",
+    "quitMessageOtherBg": "有 {count} 个会话仍有后台任务可能在运行。退出将停止它。",
+    "quitMessageOtherMixed": "有 {count} 个会话仍在活动或正在运行后台任务。退出将停止它们。",
     "quitMessageOther": "有 {count} 个会话仍在活动。退出将中断它们。",
     "quitConfirm": "退出"
   },
@@ -639,5 +851,26 @@
     "clear": "清除",
     "eventCount": "{count} 个事件",
     "filteredSuffix": " （已过滤：{filters}）"
+  },
+  "joinDialog": {
+    "join": "加入",
+    "close": "关闭",
+    "authFailed": "主机拒绝了该响应码",
+    "shareEnded": "主机已结束共享。"
+  },
+  "legacyImport": {
+    "buttonTitle": "从 Vibeyard 导入项目",
+    "title": "从 Vibeyard 导入项目",
+    "intro": "以下项目由本应用的旧版 Vibeyard 记录。勾选要添加到 FineVibe 的项目——磁盘上的文件不会被移动或修改。",
+    "empty": "没有需要导入的 Vibeyard 项目。",
+    "sessionsOne": "1 个会话",
+    "sessionsOther": "{count} 个会话",
+    "import": "导入",
+    "cancel": "取消",
+    "close": "关闭",
+    "resultOne": "已导入 1 个项目。",
+    "resultOther": "已导入 {count} 个项目。",
+    "skippedOne": "已跳过 1 个——FineVibe 中已存在。",
+    "skippedOther": "已跳过 {count} 个——FineVibe 中已存在。"
   }
 }

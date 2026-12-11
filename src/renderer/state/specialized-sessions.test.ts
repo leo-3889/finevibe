@@ -6,7 +6,7 @@ const mockSave = vi.fn();
 const mockProvision = vi.fn(async (id: string) => ({ configDir: `/cfg/${id}`, managed: true }));
 
 vi.stubGlobal('window', {
-  vibeyard: {
+  finevibe: {
     store: { load: mockLoad, save: mockSave },
     profiles: { provision: mockProvision },
   },
@@ -33,8 +33,9 @@ vi.mock('../provider-availability.js', () => ({
 }));
 
 import { appState, _resetForTesting } from '../state';
-import { resolveProfile, resolveProjectFilePath } from './specialized-sessions.js';
-import type { BoardData, BoardTask, Profile, ProjectRecord } from '../../shared/types.js';
+import { resolveProfile, resolveProjectFilePath, isPlanModeSupported, resolvePlanModePreference } from './specialized-sessions.js';
+import { getProviderCapabilities } from '../provider-availability.js';
+import type { BoardData, BoardTask, CliProviderCapabilities, Profile, ProjectRecord, ProviderId } from '../../shared/types.js';
 import { getCost } from '../session-cost.js';
 const mockGetCost = vi.mocked(getCost);
 
@@ -262,6 +263,7 @@ describe('resolveProfile()', () => {
   it('returns undefined when the referenced profile no longer exists', () => {
     expect(resolveProfile({ profileId: 'gone' }, undefined, {}, 'claude', PROFILES)).toBeUndefined();
   });
+
 });
 
 describe('addSession profile pinning', () => {
@@ -290,7 +292,7 @@ describe('addSession profile pinning', () => {
 });
 
 describe('removeProfile reference cleanup', () => {
-  it('protects sessions and history, then clears other references once those are gone', async () => {
+  it('deletes the profile and clears every reference, live and archived (P3-4)', async () => {
     const project = addProject();
     const profile = await appState.addProfile({ name: 'Work', providerId: 'claude' });
     appState.setProjectDefaultProfile(project.id, profile.id);
@@ -304,19 +306,79 @@ describe('removeProfile reference cleanup', () => {
 
     appState.removeProfile(profile.id);
 
-    expect(appState.isProfileInUse(profile.id)).toBe(true);
-    expect(appState.getProfile(profile.id)).toBeDefined();
-    expect(session.profileId).toBe(profile.id);
-    expect(project.sessionHistory![0].profileId).toBe(profile.id);
-
-    project.sessions = [];
-    project.sessionHistory = [];
-    appState.removeProfile(profile.id);
-
+    // Deletion completes — no early return, so every cleanup loop runs.
     expect(appState.getProfile(profile.id)).toBeUndefined();
+    // The live session falls back to the provider default (profileId cleared)…
+    expect(session.profileId).toBeUndefined();
+    // …and the archived history row drops the id.
+    expect(project.sessionHistory![0].profileId).toBeUndefined();
     expect(project.defaultProfileId).toBeUndefined();
     expect(appState.preferences.defaultProfiles?.claude).toBeUndefined();
     expect(task.profileId).toBeUndefined();
   });
+
+  it('isProfileInUse ignores archived rows so a history-only reference stays deletable (P3-4)', async () => {
+    const project = addProject();
+    const profile = await appState.addProfile({ name: 'Work', providerId: 'claude' });
+    project.sessionHistory = [{ id: 'a', name: 'old', providerId: 'claude', cliSessionId: 'c', createdAt: '0', closedAt: '0', profileId: profile.id, cost: null }];
+
+    // UI delete-button gate: history rows must not disable it.
+    expect(appState.isProfileInUse(profile.id)).toBe(false);
+
+    appState.addSession(project.id, 'S', undefined, 'claude', profile.id);
+    // A live session is the only thing that marks the profile in use.
+    expect(appState.isProfileInUse(profile.id)).toBe(true);
+  });
 });
 
+
+describe('isPlanModeSupported()', () => {
+  // Mirrors the verified planModeArg matrix (docs/provider-contracts.md):
+  // claude/copilot/gemini/omp carry a startup flag; codex is
+  // verification-pending (flag unset); pi is a permanent non-goal.
+  const capsMatrix = {
+    claude: { planModeArg: '--permission-mode plan' },
+    copilot: { planModeArg: '--mode plan' },
+    gemini: { planModeArg: '--approval-mode=plan' },
+    omp: { planModeArg: '--plan-yolo' },
+    codex: {},
+    pi: {},
+  } as unknown as Record<string, CliProviderCapabilities>;
+
+  it('is true exactly for providers with a planModeArg', () => {
+    vi.mocked(getProviderCapabilities).mockImplementation((id) => capsMatrix[id] ?? null);
+    expect(isPlanModeSupported('claude')).toBe(true);
+    expect(isPlanModeSupported('copilot')).toBe(true);
+    expect(isPlanModeSupported('gemini')).toBe(true);
+    expect(isPlanModeSupported('omp')).toBe(true);
+    expect(isPlanModeSupported('codex')).toBe(false);
+    expect(isPlanModeSupported('pi')).toBe(false);
+  });
+
+  it('is false for an unknown provider (no cached capabilities)', () => {
+    vi.mocked(getProviderCapabilities).mockReturnValue(null);
+    expect(isPlanModeSupported('nonexistent' as ProviderId)).toBe(false);
+  });
+});
+
+describe('resolvePlanModePreference()', () => {
+  const capsMatrix = {
+    claude: { planModeArg: '--permission-mode plan' },
+    pi: {},
+  } as unknown as Record<string, CliProviderCapabilities>;
+
+  it('defaults to true for a supported provider with no stored preference', () => {
+    vi.mocked(getProviderCapabilities).mockImplementation((id) => capsMatrix[id] ?? null);
+    expect(resolvePlanModePreference({}, 'claude')).toBe(true);
+  });
+
+  it('is false for an unsupported provider even when the preference is true', () => {
+    vi.mocked(getProviderCapabilities).mockImplementation((id) => capsMatrix[id] ?? null);
+    expect(resolvePlanModePreference({ planModeDefaults: { pi: true } }, 'pi')).toBe(false);
+  });
+
+  it('honors an explicit false for a supported provider', () => {
+    vi.mocked(getProviderCapabilities).mockImplementation((id) => capsMatrix[id] ?? null);
+    expect(resolvePlanModePreference({ planModeDefaults: { claude: false } }, 'claude')).toBe(false);
+  });
+});

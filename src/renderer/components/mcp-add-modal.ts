@@ -91,6 +91,11 @@ export function showMcpAddModal(onAdded: () => void, configDir?: string): void {
     r.addEventListener('change', () => rebuildTypeFields(overlay)),
   );
 
+  // A modal that never returns focus leaves the PTY holding the keyboard, which
+  // is the failure the createModalShell rule exists to prevent. Capture the
+  // opener and hand focus back on close.
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
   overlay.style.display = '';
   requestAnimationFrame(() => (overlay.querySelector('#mcp-add-name') as HTMLInputElement).focus());
 
@@ -114,6 +119,7 @@ export function showMcpAddModal(onAdded: () => void, configDir?: string): void {
     cancel.removeEventListener('click', handleCancel);
     confirm.removeEventListener('click', handleConfirm);
     overlay.removeEventListener('keydown', handleKeydown);
+    if (opener?.isConnected) opener.focus();
   };
 }
 
@@ -161,7 +167,7 @@ async function submit(overlay: HTMLElement): Promise<void> {
     showError(overlay, 'No active project for project scope');
     return;
   }
-  const result = await window.vibeyard.mcp.addServer(name, config, scope, projectPath, addConfigDir);
+  const result = await window.finevibe.mcp.addServer(name, config, scope, projectPath, addConfigDir);
   if (!result.success) {
     showError(overlay, result.error || 'Failed to add server');
     return;
@@ -171,7 +177,7 @@ async function submit(overlay: HTMLElement): Promise<void> {
   onAddedFn?.();
 }
 
-export function closeMcpAddModal(): void {
+function closeMcpAddModal(): void {
   const overlay = document.getElementById('mcp-add-overlay');
   if (!overlay) return;
   overlay.style.display = 'none';

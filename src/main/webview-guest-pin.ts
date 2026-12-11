@@ -22,24 +22,25 @@ import { isWin } from './platform';
  * camera/mic/geolocation in the partition holding imported Chrome cookies.
  * The app UI only ever touches the clipboard (copy path, paste into the
  * terminal); guests keep page clipboard writes and fullscreen. */
-export const GUEST_PERMISSIONS: Record<string, true> = {
+const GUEST_PERMISSIONS: Record<string, true> = {
   'clipboard-sanitized-write': true,
   fullscreen: true,
 };
 
 /** Allowlist membership, own-keys only (a permission name is not attacker
  * controlled, but the lookup must not answer `true` for `constructor`). */
-export function isGuestPermission(permission: string): boolean {
+function isGuestPermission(permission: string): boolean {
   return Object.hasOwn(GUEST_PERMISSIONS, permission);
 }
 
 /** The subset of `Electron.WebPreferences` the pinning reads and writes. The
  * attributes arrive from the renderer as serializable data, so only strings
  * and booleans are ever present - never a `Session` object. */
-export interface GuestWebPreferences {
+interface GuestWebPreferences {
   nodeIntegration?: boolean;
   contextIsolation?: boolean;
   sandbox?: boolean;
+  webviewTag?: boolean;
   preload?: string;
   partition?: string;
 }
@@ -101,8 +102,11 @@ export function pinGuestPermissions(partition: string | undefined): boolean {
 
 /**
  * `will-attach-webview` handler body: Node integration off, context isolation
- * and sandbox forced on, a preload kept ONLY when it is the shipped
- * browser-tab preload, and the guest partition's permission allowlist pinned.
+ * and sandbox forced on, `webviewTag` forced OFF so a remote page cannot nest
+ * a `<webview>` into the guest's own partition (the imported Chrome cookie
+ * jar) with an un-pinned webpreferences, a preload kept ONLY when it is the
+ * shipped browser-tab preload, and the guest partition's permission allowlist
+ * pinned.
  */
 export function pinWebviewGuest(
   webPreferences: GuestWebPreferences,
@@ -111,6 +115,7 @@ export function pinWebviewGuest(
   webPreferences.nodeIntegration = false;
   webPreferences.contextIsolation = true;
   webPreferences.sandbox = true;
+  webPreferences.webviewTag = false;
   if (!webPreferences.preload || !isBrowserGuestPreload(webPreferences.preload, browserGuestPreload)) {
     // pi-lens-ignore: ts-delete-property
     delete webPreferences.preload;

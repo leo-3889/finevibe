@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
-import { isWin } from './platform';
+import { isWin, isMac, whichCmd } from './platform';
 
-const STATUS_DIR = path.join('/tmp', 'vibeyard');
-const SCRIPT_DIR = path.join('/home/test', '.vibeyard', 'run');
+// Mirrors getStatusDir(): on POSIX the module suffixes the uid (shared
+// world-writable /tmp); Windows keeps the bare name under per-user %TEMP%.
+const STATUS_DIR = path.join('/tmp', !isWin && process.getuid ? `finevibe-${process.getuid()}` : 'finevibe');
+const SCRIPT_DIR = path.join('/home/test', '.finevibe', 'run');
 const STATUSLINE_SCRIPT = path.join(SCRIPT_DIR, isWin ? 'statusline.cmd' : 'statusline.sh');
 
 vi.mock('fs', () => ({
@@ -38,6 +40,9 @@ vi.mock('electron', () => ({
 import * as fs from 'fs';
 import {
   buildStatusLinePython,
+  PUSH_DEBOUNCE_MS,
+  SAFETY_NET_POLL_MS,
+  WATCHER_REARM_MS,
   installStatusLineScript,
   startWatching,
   resyncAllSessions,
@@ -47,8 +52,56 @@ import {
   registerSession,
 } from './hook-status';
 
-let watchCallback: ((eventType: string, filename: string | null) => void) | null = null;
-const mockClose = vi.fn();
+/**
+ * chokidar stand-in — the push lane's watcher (row 18). The vi.mock factory is
+ * hoisted above module bindings, so the fake is built inside vi.hoisted.
+ */
+const chokidarFake = vi.hoisted(() => {
+  const state = {
+    addCalls: [] as string[],
+    closeCalls: 0,
+    all: null as null | ((event: string, changedPath: string) => void),
+    error: null as null | ((err: unknown) => void),
+  };
+  class FakeFSWatcher {
+    on(event: string, handler: (...args: never[]) => void): this {
+      if (event === 'all') state.all = handler as (event: string, p: string) => void;
+      if (event === 'error') state.error = handler as (err: unknown) => void;
+      return this;
+    }
+    add(dir: string): this { state.addCalls.push(dir); return this; }
+    close(): Promise<void> { state.closeCalls++; return Promise.resolve(); }
+  }
+  return { state, FakeFSWatcher };
+});
+vi.mock('chokidar', () => ({ FSWatcher: chokidarFake.FakeFSWatcher }));
+
+const chokidarState = chokidarFake.state;
+
+/**
+ * Fire one push-lane event the way chokidar does (full path) and run the
+ * coalescing window to its end. Every delivery the mapping suite asserts on
+ * arrives through the push lane: no safety-net tick is advanced.
+ */
+function emitChange(filename: string): void {
+  chokidarState.all?.('change', path.join(STATUS_DIR, filename));
+  vi.advanceTimersByTime(PUSH_DEBOUNCE_MS);
+}
+
+// The 'error' handler the module registers on the chokidar watcher; a test
+// fires it to simulate the watcher dying (the PA-09 cadence switch).
+function killWatcher(): void {
+  const handler = chokidarState.error;
+  chokidarState.error = null;
+  handler?.(new Error('EMFILE: too many open files'));
+}
+
+function resetChokidarState(): void {
+  chokidarState.addCalls = [];
+  chokidarState.closeCalls = 0;
+  chokidarState.all = null;
+  chokidarState.error = null;
+}
 
 const mockSend = vi.fn();
 function createMockWin(destroyed = false) {
@@ -67,13 +120,7 @@ beforeEach(() => {
   vi.mocked(fs.promises.stat).mockRejectedValue(new Error('ENOENT') as any);
   vi.mocked(fs.unlinkSync).mockImplementation(vi.fn() as any);
   vi.mocked(fs.rmdirSync).mockImplementation(vi.fn() as any);
-  vi.mocked(fs.watch).mockImplementation((_path: any, cb: any) => {
-    watchCallback = cb;
-    return { close: mockClose, on: vi.fn() } as any;
-  });
-
-  watchCallback = null;
-  mockClose.mockClear();
+  resetChokidarState();
   mockSend.mockClear();
 
   // Reset module-level watcher state
@@ -81,12 +128,7 @@ beforeEach(() => {
 
   // Clear call counts after cleanup
   vi.clearAllMocks();
-  watchCallback = null;
-
-  vi.mocked(fs.watch).mockImplementation((_path: any, cb: any) => {
-    watchCallback = cb;
-    return { close: mockClose, on: vi.fn() } as any;
-  });
+  resetChokidarState();
 });
 
 afterEach(() => {
@@ -101,7 +143,7 @@ describe('hook-status', () => {
     // used by the Windows branch is exercised on every platform's CI run.
     const body = () => buildStatusLinePython(STATUS_DIR);
 
-    // Feeds the script to python3 on stdin. PYTHONIOENCODING is required:
+    // Feeds the script to Python on stdin. PYTHONIOENCODING is required:
     // Node writes `input` as UTF-8, but on Windows sys.stdin defaults to the
     // locale codepage, so a non-ascii path comes back mojibake'd (\u00fc ->
     // \u00c3\u00bc). Production is unaffected — the body is written to a .py file,
@@ -109,16 +151,27 @@ describe('hook-status', () => {
     const runPython = (code: string, input: string) => {
       const { spawnSync } = require('child_process') as typeof import('child_process');
       const opts = { input, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } };
-      return spawnSync('python3', ['-c', code], opts);
+      return spawnSync(findPython()!, ['-c', code], opts);
     };
-    // Memoised: three tests probe for python3, and each probe is a process launch.
-    let pythonAvailable: boolean | undefined;
-    const hasPython = () => {
-      if (pythonAvailable === undefined) {
+    // Memoised: several tests need Python, and each probe is a process launch.
+    // Searches PATH, so a Homebrew, pyenv or Nix install runs these tests.
+    // Checks the exit status, not just a spawn error: on Windows a bare
+    // `python3` is usually the Microsoft Store stub, which launches fine and
+    // exits 9009. On macOS without the Command Line Tools, /usr/bin/python3 is
+    // a stub that opens an install dialog, so it is never launched there.
+    let python: string | null | undefined;
+    const findPython = () => {
+      if (python === undefined) {
         const { spawnSync } = require('child_process') as typeof import('child_process');
-        pythonAvailable = !spawnSync('python3', ['-c', 'pass']).error;
+        const macStubOnly = isMac && spawnSync('xcode-select', ['-p']).status !== 0;
+        const isMacStub = (bin: string) =>
+          macStubOnly && spawnSync(whichCmd, [bin], { encoding: 'utf8' }).stdout?.trim() === `/usr/bin/${bin}`;
+        python = ['python3', 'python'].find(
+          (bin) => !isMacStub(bin) && spawnSync(bin, ['-c', 'pass']).status === 0,
+        ) ?? null;
+        if (!python) console.warn('hook-status.test: no Python on PATH, skipping the statusline script runs');
       }
-      return pythonAvailable;
+      return python;
     };
 
     it('extracts cost, context_window, session_id and session_name', () => {
@@ -126,6 +179,19 @@ describe('hook-status', () => {
       for (const field of ['cost', 'context_window', 'session_id', 'session_name']) {
         expect(script).toContain(field);
       }
+    });
+
+    it('reconfigures stdin to UTF-8 before the first json.load(sys.stdin)', () => {
+      // Windows: Python <3.15 decodes sys.stdin with the ANSI code page, so
+      // a non-ASCII payload raises UnicodeDecodeError inside the try/except
+      // and the script exits at line ~5 — cost, context, title and session
+      // id all die silently (see STDIN_UTF8_GUARD in shared/python.ts).
+      const script = body();
+      const guard = script.indexOf('sys.stdin.reconfigure(encoding="utf-8")');
+      const read = script.indexOf('json.load(sys.stdin)');
+      expect(guard, 'no UTF-8 guard in the statusline body').not.toBe(-1);
+      expect(guard).toBeLessThan(read);
+      expect(script.startsWith('import sys'), 'guard precedes the sys import').toBe(true);
     });
 
     it('builds every path with os.path.join off the status_dir literal', () => {
@@ -138,12 +204,12 @@ describe('hook-status', () => {
     });
 
     it.each([
-      ['posix', '/tmp/vibeyard'],
-      ['windows backslashes', 'C:\\Users\\dev\\Temp\\vibeyard'],
-      ['apostrophe in path', "C:\\Users\\O'Brien\\Temp\\vibeyard"],
-      ['double quote in path', '/tmp/we"ird/vibeyard'],
-      ['trailing separator', '/tmp/vibeyard/'],
-      ['non-ascii', '/tmp/\u00fcn\u00efcode/vibeyard'],
+      ['posix', '/tmp/finevibe'],
+      ['windows backslashes', 'C:\\Users\\dev\\Temp\\finevibe'],
+      ['apostrophe in path', "C:\\Users\\O'Brien\\Temp\\finevibe"],
+      ['double quote in path', '/tmp/we"ird/finevibe'],
+      ['trailing separator', '/tmp/finevibe/'],
+      ['non-ascii', '/tmp/\u00fcn\u00efcode/finevibe'],
     ])('embeds a %s status dir as a valid Python literal', (_label, dir) => {
       // A SyntaxError here is silent in production and kills cost, context,
       // sessionid and name at once. A raw literal breaks on an apostrophe.
@@ -151,7 +217,7 @@ describe('hook-status', () => {
       const literal = script.split('\n').find((l) => l.startsWith('status_dir='))!;
       expect(literal).toBe(`status_dir=${JSON.stringify(dir)}`);
 
-      if (!hasPython()) return; // no python3 here
+      if (!findPython()) return; // no Python here
 
       const result = runPython(
         `import sys,json;ns={};exec(sys.stdin.read(),ns);print(json.dumps(ns["status_dir"]))`,
@@ -164,9 +230,12 @@ describe('hook-status', () => {
     it('writes the name as ASCII-safe JSON', () => {
       // json.dumps defaults to ensure_ascii=True, so a CJK/emoji title never
       // hits Windows' locale codepage and raises UnicodeEncodeError — which
-      // would abort the script and take the .cost write down with it.
+      // would abort the script and take the .cost write down with it. The
+      // proxy is "no open() carries an encoding kwarg"; the UTF-8 stdin
+      // guard's reconfigure(encoding="utf-8") is a deliberate, scoped
+      // exception — it decodes INPUT, it never re-encodes these writes.
       expect(body()).toContain('json.dumps(');
-      expect(body()).not.toContain("encoding=");
+      expect(body()).not.toMatch(/open\([^)]*encoding/);
     });
 
     it('writes .sessionid only when the id changed', () => {
@@ -174,13 +243,13 @@ describe('hook-status', () => {
       // renderer as an IPC that ends in a persist plus a full renderLayout(),
       // which used to re-append the terminal pane many times a second — blurring
       // the in-pane find bar and collapsing an in-progress selection.
-      if (!hasPython()) return; // no python3 on this runner
+      if (!findPython()) return; // no Python on this runner
 
       // Real fs, deliberately: `fs` is mocked in this suite, so the script's own
       // writes are observed from inside Python instead.
       const tmp = path.join(
         process.env.TMPDIR || process.env.TEMP || '/tmp',
-        `vibeyard-statusline-${process.pid}`,
+        `finevibe-statusline-${process.pid}`,
       );
       const driver = `
 import sys,os,io,json,builtins,shutil
@@ -220,11 +289,45 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       expect(seen.final).toBe('cli-b');
     });
 
+    it('forwards rate_limits into .cost only when Claude sends them', () => {
+      if (!findPython()) return; // no Python on this runner
+
+      const tmp = path.join(
+        process.env.TMPDIR || process.env.TEMP || '/tmp',
+        `vibeyard-statusline-rl-${process.pid}`,
+      );
+      const driver = `
+import sys,os,io,json,shutil
+src=sys.stdin.read()
+d=${JSON.stringify(tmp)}
+shutil.rmtree(d,ignore_errors=True)
+os.makedirs(d)
+os.environ['CLAUDE_IDE_SESSION_ID']='sess1'
+def run(payload):
+    sys.stdin=io.StringIO(json.dumps(payload))
+    try:
+        exec(compile(src,'statusline','exec'),{})
+    except SystemExit:
+        pass
+    return json.load(open(os.path.join(d,'sess1.cost')))
+rl={'five_hour':{'used_percentage':42,'resets_at':1900000000}}
+with_rl=run({'cost':{'total_cost_usd':1},'rate_limits':rl})
+without=run({'cost':{'total_cost_usd':2}})
+shutil.rmtree(d,ignore_errors=True)
+sys.stdout.write(json.dumps({'with':with_rl.get('rate_limits'),'without':'rate_limits' in without}))
+`;
+      const result = runPython(driver, buildStatusLinePython(tmp));
+      expect(result.status, result.stderr.toString()).toBe(0);
+      const seen = JSON.parse(result.stdout.toString());
+      expect(seen.with).toEqual({ five_hour: { used_percentage: 42, resets_at: 1900000000 } });
+      expect(seen.without).toBe(false);
+    });
+
     it('is syntactically valid Python', () => {
       // A syntax error here is silent in production: it kills cost, context,
       // sessionid and name at once, with the traceback going only to
       // statusline.log. Nothing else in this suite would catch it.
-      if (!hasPython()) return; // no python3 on this runner
+      if (!findPython()) return; // no Python on this runner
 
       const result = runPython('import sys;compile(sys.stdin.read(),"statusline","exec")', body());
 
@@ -262,15 +365,23 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       expect(wrapper).toContain(`"${pyPath}"`);
       expect(wrapper).not.toContain('-c');
     });
+
+    it('invokes python with -X utf8 on Windows, plain elsewhere', () => {
+      // UTF-8 stdin fix, invocation layer: paired with the body guard above.
+      installStatusLineScript();
+      const wrapper = vi.mocked(fs.writeFileSync).mock.calls
+        .find(([target]) => target === STATUSLINE_SCRIPT)![1] as string;
+      expect(wrapper.includes('-X utf8')).toBe(isWin);
+    });
   });
 
   describe('startWatching', () => {
-    it('creates dir and calls fs.watch', () => {
+    it('creates the dir and admits it to the push watcher', () => {
       const win = createMockWin();
       startWatching(win);
 
       expect(fs.mkdirSync).toHaveBeenCalledWith(STATUS_DIR, { recursive: true, mode: 0o700 });
-      expect(fs.watch).toHaveBeenCalledWith(STATUS_DIR, expect.any(Function));
+      expect(chokidarState.addCalls).toContain(STATUS_DIR);
     });
   });
 
@@ -280,7 +391,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       startWatching(win);
 
       vi.mocked(fs.readFileSync).mockReturnValue('working');
-      watchCallback!('change', 'unknown-session.status');
+      emitChange('unknown-session.status');
 
       expect(mockSend).not.toHaveBeenCalled();
     });
@@ -291,7 +402,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       registerSession('abc123');
 
       vi.mocked(fs.readFileSync).mockReturnValue('working');
-      watchCallback!('change', 'abc123.status');
+      emitChange('abc123.status');
 
       expect(mockSend).toHaveBeenCalledWith('session:hookStatus', 'abc123', 'working', '');
     });
@@ -302,7 +413,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       registerSession('abc123');
 
       vi.mocked(fs.readFileSync).mockReturnValue('PostToolUse:working');
-      watchCallback!('change', 'abc123.status');
+      emitChange('abc123.status');
 
       expect(mockSend).toHaveBeenCalledWith('session:hookStatus', 'abc123', 'working', 'PostToolUse');
     });
@@ -313,7 +424,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       registerSession('abc123');
 
       vi.mocked(fs.readFileSync).mockReturnValue('invalid-status');
-      watchCallback!('change', 'abc123.status');
+      emitChange('abc123.status');
 
       expect(mockSend).not.toHaveBeenCalled();
     });
@@ -323,7 +434,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       startWatching(win);
       registerSession('abc123');
 
-      watchCallback!('change', 'abc123.subagents');
+      emitChange('abc123.subagents');
 
       expect(mockSend).not.toHaveBeenCalled();
       // Must not even read the counter file — it is purely a hook-side artifact.
@@ -336,7 +447,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       registerSession('abc123');
 
       vi.mocked(fs.readFileSync).mockReturnValue('claude-session-xyz');
-      watchCallback!('change', 'abc123.sessionid');
+      emitChange('abc123.sessionid');
 
       expect(mockSend).toHaveBeenCalledWith('session:cliSessionId', 'abc123', 'claude-session-xyz');
     });
@@ -348,9 +459,34 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       const costData = { cost: { total: 1.5 }, context_window: { used: 100 } };
       vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(costData));
-      watchCallback!('change', 'abc123.cost');
+      emitChange('abc123.cost');
 
       expect(mockSend).toHaveBeenCalledWith('session:costData', 'abc123', costData);
+    });
+
+    it('.background forwards the task list, including an empty one that clears the marker', () => {
+      const win = createMockWin();
+      startWatching(win);
+      registerSession('abc123');
+
+      const tasks = [{ type: 'shell', description: 'npm run dev' }];
+      vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ tasks }));
+      emitChange('abc123.background');
+      expect(mockSend).toHaveBeenCalledWith('session:backgroundTasks', 'abc123', tasks);
+
+      vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ tasks: [] }));
+      emitChange('abc123.background');
+      expect(mockSend).toHaveBeenCalledWith('session:backgroundTasks', 'abc123', []);
+    });
+
+    it('.background ignores a partial write', () => {
+      const win = createMockWin();
+      startWatching(win);
+      registerSession('abc123');
+
+      vi.mocked(fs.readFileSync).mockReturnValue('{"tasks":[');
+      emitChange('abc123.background');
+      expect(mockSend).not.toHaveBeenCalledWith('session:backgroundTasks', expect.anything(), expect.anything());
     });
 
     it('.name parses JSON and sends session:sessionName with the CLI session id', () => {
@@ -361,7 +497,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       vi.mocked(fs.readFileSync).mockReturnValue(
         JSON.stringify({ name: 'Fix the flaky test', session_id: 'cli-1' }),
       );
-      watchCallback!('change', 'abc123.name');
+      emitChange('abc123.name');
 
       expect(mockSend).toHaveBeenCalledWith('session:sessionName', 'abc123', 'Fix the flaky test', 'cli-1');
     });
@@ -372,7 +508,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       registerSession('abc123');
 
       vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ name: 'Untagged' }));
-      watchCallback!('change', 'abc123.name');
+      emitChange('abc123.name');
 
       expect(mockSend).toHaveBeenCalledWith('session:sessionName', 'abc123', 'Untagged', '');
     });
@@ -384,7 +520,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       // A partially-flushed write looks exactly like this
       vi.mocked(fs.readFileSync).mockReturnValue('{"name": "Fix the fla');
-      expect(() => watchCallback!('change', 'abc123.name')).not.toThrow();
+      expect(() => emitChange('abc123.name')).not.toThrow();
 
       expect(mockSend).not.toHaveBeenCalledWith('session:sessionName', expect.anything(), expect.anything());
     });
@@ -396,7 +532,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       for (const payload of ['{}', '{"name":""}', '{"name":123}']) {
         vi.mocked(fs.readFileSync).mockReturnValue(payload);
-        watchCallback!('change', 'abc123.name');
+        emitChange('abc123.name');
       }
 
       expect(mockSend).not.toHaveBeenCalledWith('session:sessionName', expect.anything(), expect.anything());
@@ -407,7 +543,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       startWatching(win);
 
       vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ name: 'Nope' }));
-      watchCallback!('change', 'stranger.name');
+      emitChange('stranger.name');
 
       expect(mockSend).not.toHaveBeenCalled();
     });
@@ -419,7 +555,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       const failureData = { tool_name: 'Bash', tool_input: { command: 'gh pr list' }, error: 'exit 127' };
       vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(failureData));
-      watchCallback!('change', 'abc123-xyzabc.toolfailure');
+      emitChange('abc123-xyzabc.toolfailure');
 
       expect(mockSend).toHaveBeenCalledWith('session:toolFailure', 'abc123', failureData);
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'abc123-xyzabc.toolfailure'));
@@ -432,7 +568,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       const failureData = { tool_name: 'Bash', tool_input: { command: 'jq .' }, error: 'exit 127' };
       vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(failureData));
-      watchCallback!('change', 'my-session-id-abcdef.toolfailure');
+      emitChange('my-session-id-abcdef.toolfailure');
 
       expect(mockSend).toHaveBeenCalledWith('session:toolFailure', 'my-session-id', failureData);
     });
@@ -443,7 +579,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       registerSession('abc123');
 
       vi.mocked(fs.readFileSync).mockReturnValue('invalid json');
-      watchCallback!('change', 'abc123-xyzabc.toolfailure');
+      emitChange('abc123-xyzabc.toolfailure');
 
       expect(mockSend).not.toHaveBeenCalled();
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'abc123-xyzabc.toolfailure'));
@@ -458,7 +594,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
         throw new Error('ENOENT');
       });
 
-      expect(() => watchCallback!('change', 'abc123.status')).not.toThrow();
+      expect(() => emitChange('abc123.status')).not.toThrow();
       expect(mockSend).not.toHaveBeenCalled();
     });
 
@@ -475,25 +611,11 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       registerSession('abc123');
       destroyableWin.isDestroyed.mockReturnValue(true);
       vi.mocked(fs.readFileSync).mockReturnValue('working');
-      watchCallback!('change', 'abc123.status');
+      emitChange('abc123.status');
 
       expect(mockSend).not.toHaveBeenCalled();
     });
 
-    it('resyncs all sessions on null filename', () => {
-      const win = createMockWin();
-      startWatching(win);
-      registerSession('abc123');
-
-      vi.mocked(fs.readdirSync).mockReturnValue(['abc123.cost'] as any);
-      const costData = { cost: { total: 1.0 }, context_window: {} };
-      vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(costData));
-
-      watchCallback!('change', null);
-
-      expect(fs.readdirSync).toHaveBeenCalledWith(STATUS_DIR);
-      expect(mockSend).toHaveBeenCalledWith('session:costData', 'abc123', costData);
-    });
   });
 
   describe('resyncAllSessions', () => {
@@ -547,13 +669,13 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       restartAndResync(win);
 
-      expect(fs.watch).toHaveBeenCalledWith(STATUS_DIR, expect.any(Function));
+      expect(chokidarState.addCalls).toContain(STATUS_DIR);
       expect(fs.readdirSync).toHaveBeenCalledWith(STATUS_DIR);
     });
   });
 
   describe('cleanupSessionStatus', () => {
-    it('unlinks all 7 file types', () => {
+    it('unlinks all 8 file types', () => {
       cleanupSessionStatus('sess-1');
 
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'sess-1.status'));
@@ -563,7 +685,8 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'sess-1.toolfailure'));
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'sess-1.events'));
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'sess-1.subagents'));
-      expect(fs.unlinkSync).toHaveBeenCalledTimes(7);
+      expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'sess-1.background'));
+      expect(fs.unlinkSync).toHaveBeenCalledTimes(8);
     });
 
     it('handles errors when files do not exist', () => {
@@ -572,6 +695,26 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       });
 
       expect(() => cleanupSessionStatus('sess-1')).not.toThrow();
+    });
+
+    // P2-20: the writer emits `sess-1-<6 random>.toolfailure`, not the plain
+    // name; the plain-name loop alone left pending records behind.
+    it('unlinks the suffixed toolfailure variants the writer emits', () => {
+      vi.mocked(fs.readdirSync).mockReturnValue([
+        'sess-1.status',
+        'sess-1-abc123.toolfailure',
+        'sess-1-xyz789.toolfailure',
+        'sess-1-other.json',
+        'sess-1x-abc123.toolfailure',
+      ] as any);
+
+      cleanupSessionStatus('sess-1');
+
+      const unlinked = vi.mocked(fs.unlinkSync).mock.calls.map((c) => String(c[0]));
+      expect(unlinked).toContain(path.join(STATUS_DIR, 'sess-1-abc123.toolfailure'));
+      expect(unlinked).toContain(path.join(STATUS_DIR, 'sess-1-xyz789.toolfailure'));
+      expect(unlinked).not.toContain(path.join(STATUS_DIR, 'sess-1-other.json'));
+      expect(unlinked).not.toContain(path.join(STATUS_DIR, 'sess-1x-abc123.toolfailure'));
     });
   });
 
@@ -587,7 +730,10 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       // First poll processes the file, but readFileSync is not mocked to
       // valid JSON yet, so the read fails and nothing reaches the window.
-      await vi.advanceTimersByTimeAsync(2000);
+      // The push watcher is alive, so the sweep runs at the 30 s safety-net
+      // cadence (row 18) — a backstop for missed events, not the delivery
+      // mechanism.
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
       expect(mockSend).not.toHaveBeenCalled();
 
       // Now file has changed mtime
@@ -595,7 +741,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       const costData = { cost: { total: 0.5 }, context_window: {} };
       vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(costData));
 
-      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
       expect(mockSend).toHaveBeenCalledWith('session:costData', 's1', costData);
     });
 
@@ -608,10 +754,10 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       startWatching(win);
 
       // Seed mtimes
-      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
 
       // Same mtime — no change
-      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
       expect(mockSend).not.toHaveBeenCalled();
     });
 
@@ -625,7 +771,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       // status/cost/sessionid update was lost until the next change.
       vi.mocked(fs.promises.readdir).mockResolvedValue([] as any);
       startWatching(win);
-      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
       expect(mockSend).not.toHaveBeenCalled();
 
       vi.mocked(fs.promises.readdir).mockResolvedValue(['s1.cost'] as any);
@@ -633,7 +779,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
       const costData = { cost: { total: 0.25 }, context_window: {} };
       vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(costData));
 
-      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
       expect(mockSend).toHaveBeenCalledWith('session:costData', 's1', costData);
     });
 
@@ -647,6 +793,96 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       vi.advanceTimersByTime(4000);
       expect(fs.statSync).not.toHaveBeenCalled();
+    });
+
+    it('does not touch the status dir while no session is registered (PA-09)', async () => {
+      const win = createMockWin();
+      vi.mocked(fs.promises.readdir).mockResolvedValue(['s1.cost'] as any);
+      vi.mocked(fs.promises.stat).mockResolvedValue({ mtimeMs: 1000 } as any);
+
+      startWatching(win);
+      await vi.advanceTimersByTimeAsync(90_000); // three safety-net ticks
+
+      // handleFileChange drops every file whose id is unknown, so the sweep
+      // was pure waste: an idle app now issues zero status-dir reads.
+      expect(fs.promises.readdir).not.toHaveBeenCalled();
+      expect(fs.promises.stat).not.toHaveBeenCalled();
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    it('sweeps on the safety-net cadence while the watch lives, at 2s once it dies (PA-09)', async () => {
+      const win = createMockWin();
+      registerSession('s1');
+      vi.mocked(fs.promises.readdir).mockResolvedValue(['s1.cost'] as any);
+      vi.mocked(fs.promises.stat).mockResolvedValue({ mtimeMs: 1000 } as any);
+      const costData = { cost: { total: 0.5 }, context_window: {} };
+      vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(costData));
+
+      startWatching(win);
+      await vi.advanceTimersByTimeAsync(2_000);
+      // the push watcher delivers these changes itself; the sweep is
+      // now the 30 s safety net, so this tick must not fire.
+      expect(mockSend).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(28_000); // t=30s: the safety-net tick
+      expect(mockSend).toHaveBeenCalledTimes(1);
+
+      // The watch dies (EMFILE): the fast 2s fallback comes back.
+      killWatcher();
+      mockSend.mockClear();
+      vi.mocked(fs.promises.stat).mockResolvedValue({ mtimeMs: 2000 } as any);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(mockSend).toHaveBeenCalledWith('session:costData', 's1', costData);
+    });
+
+    it('survives a watcher re-arm that throws, logs it and re-arms again (OPEN-53)', async () => {
+      const win = createMockWin();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        startWatching(win);
+        expect(chokidarState.addCalls).toHaveLength(1);
+        // The status dir's parent vanished: the first restart's mkdir throws.
+        vi.mocked(fs.mkdirSync).mockImplementationOnce(() => {
+          throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        });
+        killWatcher();
+        // Pre-fix this throw escaped the bare re-arm timer as an uncaught
+        // exception in main; vitest would fail the run on it.
+        await vi.advanceTimersByTimeAsync(WATCHER_REARM_MS);
+        expect(chokidarState.addCalls).toHaveLength(1);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('status watcher restart failed'), expect.any(Error));
+        // The next attempt succeeds and the push watch is back.
+        await vi.advanceTimersByTimeAsync(WATCHER_REARM_MS);
+        expect(chokidarState.addCalls).toHaveLength(2);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('forgets tracked mtimes for files that disappeared (PA-23)', async () => {
+      const win = createMockWin();
+      registerSession('s1');
+      const costData = { cost: { total: 0.5 }, context_window: {} };
+      vi.mocked(fs.promises.readdir).mockResolvedValue(['s1.cost'] as any);
+      vi.mocked(fs.promises.stat).mockResolvedValue({ mtimeMs: 1000 } as any);
+      vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify(costData));
+
+      startWatching(win);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      mockSend.mockClear();
+
+      // The file is unlinked (release / /clear retraction) and later recreated
+      // with the SAME mtime — routine on a coarse-mtime filesystem.
+      vi.mocked(fs.promises.readdir).mockResolvedValue([] as any);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS); // the sweep drops the stale key
+      expect(fs.promises.stat).toHaveBeenCalledTimes(1); // nothing statted for a gone file
+
+      vi.mocked(fs.promises.readdir).mockResolvedValue(['s1.cost'] as any);
+      vi.mocked(fs.promises.stat).mockResolvedValue({ mtimeMs: 1000 } as any);
+      await vi.advanceTimersByTimeAsync(SAFETY_NET_POLL_MS);
+      // Pre-fix the stale key suppressed this delivery: prev === mtime.
+      expect(mockSend).toHaveBeenCalledWith('session:costData', 's1', costData);
     });
   });
 
@@ -665,7 +901,7 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       cleanupAll();
 
-      expect(mockClose).toHaveBeenCalled();
+      expect(chokidarState.closeCalls).toBeGreaterThan(0);
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'a.status'));
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'b.sessionid'));
       expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(STATUS_DIR, 'c.cost'));
@@ -683,5 +919,40 @@ sys.stdout.write(json.dumps({'afterRepeat':after_repeat,'total':len(writes),'fin
 
       expect(() => cleanupAll()).not.toThrow();
     });
+  });
+});
+
+describe('getStatusDir (multi-user tmpdir)', () => {
+  // POSIX /tmp is world-writable and shared: a fixed 'finevibe' name under
+  // mode 0700 belongs to whoever created it first, and every other user's
+  // hooks then fail to write their status files — silently. The uid suffix
+  // gives each user a private directory; Windows %TEMP% is already per-user.
+  it('suffixes the uid on POSIX and stays bare on Windows', async () => {
+    const cases = [
+      { win: false, uid: 1000, want: path.join('/tmp', 'finevibe-1000') },
+      { win: true, uid: 1000, want: path.join('/tmp', 'finevibe') },
+      { win: false, uid: undefined, want: path.join('/tmp', 'finevibe') },
+    ] as const;
+    for (const { win, uid, want } of cases) {
+      vi.resetModules();
+      vi.doMock('./platform', async (importOriginal) => {
+        const actual = await importOriginal<typeof import('./platform')>();
+        return { ...actual, isWin: win };
+      });
+      const realGetuid = process.getuid;
+      if (uid === undefined) delete (process as { getuid?: unknown }).getuid;
+      else (process as { getuid?: unknown }).getuid = () => uid;
+      try {
+        const m = await import('./hook-status');
+        expect(m.getStatusDir(), `isWin=${win} uid=${uid}`).toBe(want);
+        // STATUS_DIR is the one constant every producer/consumer routes
+        // through (watcher, mkdirs, cleanup, generated scripts).
+        expect(m.STATUS_DIR).toBe(want);
+      } finally {
+        (process as { getuid?: unknown }).getuid = realGetuid;
+        vi.doUnmock('./platform');
+        vi.resetModules();
+      }
+    }
   });
 });

@@ -1,15 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import type { CliProvider, TranscriptDescriptor } from './provider';
+import type { CliProvider, TranscriptDiscovery } from './provider';
 import type { CliProviderMeta, ProviderConfig, SettingsValidationResult } from '../../shared/types';
 import { tokenizeArgs } from '../../shared/launch-args';
 import { getFullPath } from '../pty-manager';
-import { resolveBinary, validateBinaryExists } from './resolve-binary';
+import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
 import { getGeminiConfig } from '../gemini-config';
 import { installGeminiHooks, validateGeminiHooks, cleanupGeminiHooks, SESSION_ID_VAR } from '../gemini-hooks';
 import { startConfigWatcher as startConfigWatch, stopConfigWatcher as stopConfigWatch } from '../config-watcher';
-import { MAX_INDEX_FILE_BYTES, IndexTextBudget } from './transcript-utils';
+import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, TranscriptDiscoveryScan, readdirForDiscovery, isMissingRootError } from './transcript-utils';
 import { writeAgentFile, deleteAgentFile } from './agent-files';
 import { sameCwd } from './pi-compatible-transcripts';
 import type { BrowserWindow } from 'electron';
@@ -57,6 +57,10 @@ async function readSessionId(transcriptPath: string, size: number): Promise<stri
   const id = raw.match(SESSION_ID_RE)?.[1];
   if (id) return id;
   if (size <= DISCOVERY_HEADER_BYTES) return parseSessionId(raw);
+  // C3M-06: the fallback materializes the WHOLE file. Cap it at the index
+  // byte ceiling: a file above it is indexed to empty text, so discovery
+  // would read up to 64 MiB for a descriptor the indexer cannot serve.
+  if (size > MAX_INDEX_BYTES) return null;
   raw = await fs.promises.readFile(transcriptPath, 'utf-8');
   const full = raw.match(SESSION_ID_RE)?.[1];
   if (full) return full;
@@ -98,14 +102,25 @@ export class GeminiProvider implements CliProvider {
     return resolveBinary('gemini', binaryCache);
   }
 
+  // Row 17: spawn-lane twin — the cold path spawns `which` (and `npm prefix -g`
+  // on Windows); sync that blocked main in front of every first spawn.
+  resolveBinaryPathAsync(): Promise<string> {
+    return resolveBinaryAsync('gemini', binaryCache);
+  }
+
   validatePrerequisites(): boolean {
     return validateBinaryExists('gemini');
   }
 
-  buildEnv(sessionId: string, baseEnv: Record<string, string>, _opts?: { configDir?: string }): Record<string, string> {
+  // PA-01: async twin so boot can probe every provider concurrently.
+  validatePrerequisitesAsync(): Promise<boolean> {
+    return validateBinaryExistsAsync('gemini');
+  }
+
+  buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string; pathEnv?: string }): Record<string, string> {
     const env = { ...baseEnv };
     env[SESSION_ID_VAR] = sessionId;
-    env.PATH = getFullPath();
+    env.PATH = opts?.pathEnv ?? getFullPath();
     return env;
   }
 
@@ -117,6 +132,12 @@ export class GeminiProvider implements CliProvider {
     if (opts.extraArgs) {
       args.push(...tokenizeArgs(opts.extraArgs));
     }
+    // Audit row 98: this push is deliberately NOT gated on `!isResume`. The
+    // provider declares `pendingPromptTrigger: 'startup-arg'`, so terminal-pane
+    // hands the queued prompt to the spawn argv and never types it into the
+    // pane — moving it inside the fresh-spawn branch silently loses a
+    // browser-tab / team / Restart Session prompt delivered to a dormant
+    // session (the shape copilot-provider.ts:81-90 documents for the same case).
     if (opts.initialPrompt) {
       args.push('-i', opts.initialPrompt);
     }
@@ -192,8 +213,15 @@ export class GeminiProvider implements CliProvider {
       if (!chatsDir || !fs.existsSync(chatsDir)) return null;
 
       // Filenames only encode the first 8 chars of the id (session-<ts>-<shortId>.json),
-      // so an 8-char prefix can collide. Prefer matching the full sessionId recorded
-      // inside the file; fall back to newest-mtime if we can't read any JSON.
+      // so an 8-char prefix can collide. Accept ONLY a file whose head records the
+      // full sessionId. The newest-mtime fallback used to return the newest
+      // prefix-match UNVERIFIED (P1-21/P2-54): this chats dir is keyed by the real
+      // cwd Gemini ran under (.project_root), so for a session launched with an
+      // overridden cwd the newest prefix-match here is a FOREIGN session's
+      // transcript — transcript-sync then mirrors its title/status into the tab
+      // and resume cross-attaches. No verified match reports nothing (fail
+      // closed): the caller resumes by id alone, the honest outcome, exactly like
+      // the Pi/OMP tree scan (pi-compatible-transcripts.findTranscriptPathSync).
       const shortId = cliSessionId.slice(0, 8);
       const suffix = `-${shortId}.json`;
       const candidates = fs.readdirSync(chatsDir)
@@ -217,62 +245,64 @@ export class GeminiProvider implements CliProvider {
           // unreadable — skip
         }
       }
-      return candidates[0]?.full ?? null;
+      // No candidate verified the full id: report nothing, never the newest
+      // unverified prefix-match (P1-21/P2-54).
+      return null;
     } catch {
       return null;
     }
   }
 
-  async discoverTranscripts(signal?: AbortSignal): Promise<TranscriptDescriptor[]> {
+  async discoverTranscripts(signal?: AbortSignal): Promise<TranscriptDiscovery> {
+    // The tmp root is the scan root: a readdir failure on it, on an
+    // existing project's chats dir, or an unreadable (non-missing)
+    // .project_root marks the pass incomplete — a partial scan must not
+    // prune the derived index (P2-70). Files that vanished mid-scan
+    // (ENOENT) stay per-file tolerances, not scan failures.
     const tmpRoot = path.join(os.homedir(), '.gemini', 'tmp');
-    let keys: string[];
-    try {
-      keys = await fs.promises.readdir(tmpRoot);
-    } catch {
-      return [];
-    }
-    const out: TranscriptDescriptor[] = [];
-    for (const key of keys) {
-      if (signal?.aborted) return out;
-      const projectDir = path.join(tmpRoot, key);
-      let projectCwd = '';
-      try {
-        projectCwd = (await fs.promises.readFile(path.join(projectDir, '.project_root'), 'utf-8')).trim();
-      } catch {
-        continue;
-      }
-      const chatsDir = path.join(projectDir, 'chats');
-      let files: string[];
-      try {
-        files = await fs.promises.readdir(chatsDir);
-      } catch {
-        continue;
-      }
-      for (const file of files) {
-        if (signal?.aborted) return out;
-        if (!file.startsWith('session-') || !file.endsWith('.json')) continue;
-        const transcriptPath = path.join(chatsDir, file);
-        // The indexer indexes files above MAX_INDEX_FILE_BYTES to empty text,
-        // so skip them here too — reading a whole oversized transcript just
-        // to extract its id would pay for content search can never use.
-        let size: number;
+    const scan = new TranscriptDiscoveryScan();
+    await scan.collect(tmpRoot, async () => {
+      const keys = await readdirForDiscovery(tmpRoot);
+      for (const key of keys) {
+        if (signal?.aborted) return;
+        const projectDir = path.join(tmpRoot, key);
+        let projectCwd = '';
         try {
-          size = (await fs.promises.stat(transcriptPath)).size;
-        } catch {
-          continue;
+          projectCwd = (await fs.promises.readFile(path.join(projectDir, '.project_root'), 'utf-8')).trim();
+        } catch (err) {
+          // A dir under tmp/ without .project_root is not a Gemini project.
+          // Any other read failure means this project's chats are unseen.
+          if (isMissingRootError(err)) continue;
+          throw err;
         }
-        if (size > MAX_INDEX_FILE_BYTES) continue;
-        let cliSessionId: string | null = null;
-        try {
-          cliSessionId = await readSessionId(transcriptPath, size);
-        } catch {
-          continue;
+        const chatsDir = path.join(projectDir, 'chats');
+        const files = await readdirForDiscovery(chatsDir);
+        for (const file of files) {
+          if (signal?.aborted) return;
+          if (!file.startsWith('session-') || !file.endsWith('.json')) continue;
+          const transcriptPath = path.join(chatsDir, file);
+          // The indexer indexes files above MAX_INDEX_FILE_BYTES to empty text,
+          // so skip them here too — reading a whole oversized transcript just
+          // to extract its id would pay for content search can never use.
+          let size: number;
+          try {
+            size = (await fs.promises.stat(transcriptPath)).size;
+          } catch {
+            continue;
+          }
+          if (size > MAX_INDEX_FILE_BYTES) continue;
+          let cliSessionId: string | null = null;
+          try {
+            cliSessionId = await readSessionId(transcriptPath, size);
+          } catch {
+            continue;
+          }
+          if (!cliSessionId) continue;
+          scan.descriptors.push({ cliSessionId, transcriptPath, projectCwd, projectSlug: key });
         }
-        if (!cliSessionId) continue;
-        out.push({ cliSessionId, transcriptPath, projectCwd, projectSlug: key });
       }
-    }
-    return out;
+    });
+    return scan.result();
   }
 
   async indexTranscript(transcriptPath: string): Promise<{ text: string; cwd: string }> {
@@ -283,6 +313,9 @@ export class GeminiProvider implements CliProvider {
       return { text: '', cwd: '' };
     }
     if (size > MAX_INDEX_FILE_BYTES) return { text: '', cwd: '' };
+    // C3M-06: the JSON path parses the whole file at once; keep the parse
+    // under the index byte ceiling — above it, index to empty text.
+    if (size > MAX_INDEX_BYTES) return { text: '', cwd: '' };
     let parsed: { messages?: Array<{ type?: string; content?: unknown }> };
     try {
       parsed = JSON.parse(await fs.promises.readFile(transcriptPath, 'utf-8'));
@@ -300,7 +333,8 @@ export class GeminiProvider implements CliProvider {
       } else if (Array.isArray(c)) {
         for (const block of c) {
           if (block && typeof (block as { text?: unknown }).text === 'string') {
-            text += (block as { text: string }).text + '\n';
+            text = `${text}${(block as { text: string }).text}
+`;
           }
         }
       }

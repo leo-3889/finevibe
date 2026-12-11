@@ -18,7 +18,7 @@ vi.mock('./share-crypto.js', () => ({
   computeChallengeResponse: vi.fn(async () => 'response-hex'),
 }));
 
-import { joinShare, _resetForTesting } from './peer-guest.js';
+import { joinShare, _resetForTesting, parseHostMessage, MAX_REMOTE_COLS, MAX_REMOTE_ROWS, MAX_REMOTE_SESSION_NAME } from './peer-guest.js';
 
 it('rejects short sharing keys', () => {
   expect(() => joinShare('offer-code', '1234')).toThrow(/share key/i);
@@ -135,6 +135,47 @@ describe('joinShare', () => {
     expect(authFailed).toHaveBeenCalledWith('bad PIN');
     expect(dc.close).toHaveBeenCalled();
     expect(lastPc!.close).toHaveBeenCalled();
+  });
+
+  // P2-64: the host has a 10 s auth timeout; without a guest twin an
+  // abandoned join (channel opens, host never answers the handshake, ICE
+  // never fires disconnected) kept a live RTCPeerConnection and a
+  // pendingJoinHandles entry until app quit.
+  it('reclaims an abandoned join when no auth-result arrives within the host-parity timeout', () => {
+    vi.useFakeTimers();
+    try {
+      const { handle } = joinShare('offer-code', '0123456789abcdef0123456789abcdef');
+      const authFailed = vi.fn();
+      const onDisc = vi.fn();
+      handle.onAuthFailed(authFailed);
+      handle.onDisconnected(onDisc);
+      const dc = attachChannel(); // channel open, host silent from here on
+      vi.advanceTimersByTime(10_000);
+      expect(authFailed).toHaveBeenCalledWith('Authentication timed out');
+      expect(dc.close).toHaveBeenCalledTimes(1);
+      // The PC must CLOSE, not just be dropped from the map: an open PC
+      // keeps emitting ICE connectivity checks toward the departed host.
+      expect(lastPc!.close).toHaveBeenCalledTimes(1);
+      expect(onDisc).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a successful auth-result disarms the auth timeout', () => {
+    vi.useFakeTimers();
+    try {
+      const { handle } = joinShare('offer-code', '0123456789abcdef0123456789abcdef');
+      const onDisc = vi.fn();
+      handle.onDisconnected(onDisc);
+      const dc = attachChannel();
+      deliver(dc, { type: 'auth-result', ok: true });
+      vi.advanceTimersByTime(60_000);
+      expect(onDisc).not.toHaveBeenCalled();
+      expect(lastPc!.close).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('ignores non-auth messages before authentication completes', () => {
@@ -273,13 +314,41 @@ describe('joinShare', () => {
       expect(lastPc!.close).toHaveBeenCalledTimes(1);
     });
 
-    it('ICE disconnected closes both the peer connection and the data channel', () => {
-      joinShare('offer-code', '0123456789abcdef0123456789abcdef');
-      const dc = attachChannel();
-      (lastPc as unknown as { iceConnectionState: RTCIceConnectionState }).iceConnectionState = 'disconnected';
-      lastPc!.oniceconnectionstatechange?.();
-      expect(dc.close).toHaveBeenCalledTimes(1);
-      expect(lastPc!.close).toHaveBeenCalledTimes(1);
+    it('ICE disconnected tears down only after the C5R-02 grace expires', () => {
+      vi.useFakeTimers();
+      try {
+        joinShare('offer-code', '0123456789abcdef0123456789abcdef');
+        const dc = attachChannel();
+        deliver(dc, { type: 'auth-result', ok: true });
+        (lastPc as unknown as { iceConnectionState: RTCIceConnectionState }).iceConnectionState = 'disconnected';
+        lastPc!.oniceconnectionstatechange?.();
+        // Chromium self-recovers from transient ICE disconnects — no teardown yet.
+        expect(dc.close).not.toHaveBeenCalled();
+        expect(lastPc!.close).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(15_000);
+        expect(dc.close).toHaveBeenCalledTimes(1);
+        expect(lastPc!.close).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('ICE recovery within the grace window keeps the join alive (C5R-02)', () => {
+      vi.useFakeTimers();
+      try {
+        joinShare('offer-code', '0123456789abcdef0123456789abcdef');
+        const dc = attachChannel();
+        deliver(dc, { type: 'auth-result', ok: true });
+        (lastPc as unknown as { iceConnectionState: RTCIceConnectionState }).iceConnectionState = 'disconnected';
+        lastPc!.oniceconnectionstatechange?.();
+        (lastPc as unknown as { iceConnectionState: RTCIceConnectionState }).iceConnectionState = 'completed';
+        lastPc!.oniceconnectionstatechange?.();
+        vi.advanceTimersByTime(60_000);
+        expect(dc.close).not.toHaveBeenCalled();
+        expect(lastPc!.close).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('host-side data-channel close closes the peer connection', () => {
@@ -310,5 +379,47 @@ describe('joinShare', () => {
       const fresh = joinShare('offer-code', '0123456789abcdef0123456789abcdef');
       expect(fresh.guestId).toBe('guest-1');
     });
+  });
+});
+
+describe('parseHostMessage - host frames are untrusted (OPEN-57)', () => {
+  const init = { type: 'init', scrollback: '', mode: 'readonly', cols: 80, rows: 24, sessionName: 'S' };
+
+  it('passes well-formed frames through', () => {
+    expect(parseHostMessage(init)).toEqual(init);
+    expect(parseHostMessage({ type: 'resize', cols: 120, rows: 40 })).toEqual({ type: 'resize', cols: 120, rows: 40 });
+    expect(parseHostMessage({ type: 'data', payload: 'x' })).toEqual({ type: 'data', payload: 'x' });
+    expect(parseHostMessage({ type: 'auth-challenge', challenge: 'a1B2' })).toEqual({ type: 'auth-challenge', challenge: 'a1B2' });
+    expect(parseHostMessage({ type: 'auth-result', ok: true })).toEqual({ type: 'auth-result', ok: true, reason: undefined });
+    expect(parseHostMessage({ type: 'end' })).toEqual({ type: 'end' });
+  });
+
+  it.each([
+    ['cols as string', { ...init, cols: '80' }],
+    ['zero rows', { ...init, rows: 0 }],
+    ['huge cols', { ...init, cols: MAX_REMOTE_COLS + 1 }],
+    ['fractional rows', { ...init, rows: 2.5 }],
+    ['unknown mode', { ...init, mode: 'admin' }],
+    ['non-string scrollback', { ...init, scrollback: 42 }],
+  ])('drops an init with %s', (_label, frame) => {
+    expect(parseHostMessage(frame)).toBeNull();
+  });
+
+  it('drops bad resize, data, challenge and result frames', () => {
+    expect(parseHostMessage({ type: 'resize', cols: 80, rows: MAX_REMOTE_ROWS + 1 })).toBeNull();
+    expect(parseHostMessage({ type: 'resize', cols: NaN, rows: 24 })).toBeNull();
+    expect(parseHostMessage({ type: 'data', payload: { evil: true } })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-challenge' })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-challenge', challenge: 'abc' })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-challenge', challenge: 'zz' })).toBeNull();
+    expect(parseHostMessage({ type: 'auth-result', ok: 'yes' })).toBeNull();
+    expect(parseHostMessage({ type: 'nope' })).toBeNull();
+    expect(parseHostMessage(null)).toBeNull();
+    expect(parseHostMessage([1, 2])).toBeNull();
+  });
+
+  it('caps the host-chosen session name', () => {
+    const out = parseHostMessage({ ...init, sessionName: 'n'.repeat(MAX_REMOTE_SESSION_NAME + 50) });
+    expect(out && out.type === 'init' && out.sessionName.length).toBe(MAX_REMOTE_SESSION_NAME);
   });
 });

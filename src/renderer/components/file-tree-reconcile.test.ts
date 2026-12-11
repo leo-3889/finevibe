@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Mock } from 'vitest';
 import type { FsChange } from '../../shared/types';
 
 vi.mock('../state.js', () => ({
@@ -11,8 +12,9 @@ vi.mock('../file-url.js', () => ({ pathToFileURL: (p: string) => `file://${p}` }
 
 import { renderFileTree, _resetForTesting, DirEntry, isExpanded, FILE_MANAGER } from './file-tree.js';
 import { showContextMenu, MenuOption } from './board/board-context-menu.js';
+import { showConfirmModal } from './modal.js';
 
-// --- Fake filesystem backing window.vibeyard.fs ---
+// --- Fake filesystem backing window.finevibe.fs ---
 let dirContents: Map<string, DirEntry[]>;
 let fsChangeCb: ((changes: FsChange[]) => void) | null = null;
 const watchedDirs = new Set<string>();
@@ -27,7 +29,7 @@ beforeEach(() => {
   fsChangeCb = null;
   watchedDirs.clear();
   (globalThis as any).window = globalThis;
-  (globalThis as any).vibeyard = {
+  (globalThis as any).finevibe = {
     fs: {
       listDir: vi.fn((dir: string) => Promise.resolve(dirContents.get(dir) ?? [])),
       showInFolder: vi.fn(() => Promise.resolve({ ok: true })),
@@ -78,6 +80,7 @@ function openMenu(container: HTMLElement, entryPath: string): MenuOption[] {
 }
 
 describe('file tree reconciliation', () => {
+
   it('adds a new file at the correct sorted position without rebuilding', async () => {
     dirContents.set('/proj', [entry('a.ts', '/proj', false), entry('c.ts', '/proj', false)]);
     const container = document.createElement('div');
@@ -177,6 +180,153 @@ describe('file tree reconciliation', () => {
     expect(watchedDirs.has('/proj/src')).toBe(false);
     expect(isExpanded('p1', '/proj/src')).toBe(false);
   });
+
+  it('does not re-insert a deleted row when a stale reconcile run lands last', async () => {
+    dirContents.set('/proj', [entry('a.ts', '/proj', false), entry('b.ts', '/proj', false)]);
+    const container = document.createElement('div');
+    renderFileTree({ id: 'p1', path: '/proj' } as never, container);
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts', '/proj/b.ts']);
+
+    // Stall the next listDir('/proj'): run 1 (burst 1) captures it and parks on
+    // the pre-deletion snapshot while run 2 (burst 2) reads fresh state.
+    const listDir = (globalThis as unknown as { finevibe: { fs: { listDir: Mock } } }).finevibe.fs.listDir;
+    let staleResolve: ((entries: DirEntry[]) => void) | null = null;
+    let projCalls = 0;
+    listDir.mockImplementation((dir: string) => {
+      if (dir === '/proj' && projCalls++ === 0) {
+        return new Promise<DirEntry[]>((res) => { staleResolve = res; });
+      }
+      return Promise.resolve(dirContents.get(dir) ?? []);
+    });
+
+    emit([{ path: '/proj/new.ts', dir: '/proj', type: 'add' }]);
+    await settle(); // burst 1 → run 1 starts and stalls inside loadEntries
+
+    // b.ts is deleted on disk before burst 2: run 2 reads fresh state and
+    // removes its row.
+    dirContents.set('/proj', [entry('a.ts', '/proj', false)]);
+    emit([{ path: '/proj/b.ts', dir: '/proj', type: 'unlink' }]);
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts']);
+
+    // The stale run 1 resolves last with its pre-deletion snapshot; its
+    // insertion pass must not resurrect b.ts as a ghost row.
+    staleResolve!([entry('a.ts', '/proj', false), entry('b.ts', '/proj', false)]);
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts']);
+  });
+
+  it('re-reads the root listing from disk when the panel re-renders', async () => {
+    // Gap 1: the root cache survives the whole session, so a missed watcher
+    // event at the project root was never manually recoverable.
+    dirContents.set('/proj', [entry('a.ts', '/proj', false)]);
+    const container = document.createElement('div');
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container);
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts']);
+
+    // Filesystem change with NO watcher event, then a panel re-render
+    // (reopen / project switch / preferences-changed).
+    dirContents.set('/proj', [entry('a.ts', '/proj', false), entry('b.ts', '/proj', false)]);
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container);
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts', '/proj/b.ts']);
+  });
+
+  it('re-reads a folder from disk on every expand', async () => {
+    dirContents.set('/proj', [entry('src', '/proj', true)]);
+    dirContents.set('/proj/src', [entry('a.ts', '/proj/src', false)]);
+    const container = document.createElement('div');
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container);
+    await settle();
+    const srcRow = container.querySelector('[data-entry-path="/proj/src"]') as HTMLElement;
+    const listDir = vi.mocked(window.finevibe.fs.listDir);
+    const callsFor = (dir: string) => listDir.mock.calls.filter((c) => c[0] === dir).length;
+
+    srcRow.dispatchEvent(new Event('click')); // expand
+    await settle();
+    expect(rows(container)).toContain('/proj/src/a.ts');
+
+    srcRow.dispatchEvent(new Event('click')); // collapse
+    await settle();
+
+    // fs change while collapsed, with no watcher event.
+    dirContents.set('/proj/src', [entry('a.ts', '/proj/src', false), entry('b.ts', '/proj/src', false)]);
+    const before = callsFor('/proj/src');
+    srcRow.dispatchEvent(new Event('click')); // re-expand
+    await settle();
+    expect(callsFor('/proj/src')).toBe(before + 1);
+    expect(rows(container)).toContain('/proj/src/b.ts');
+  });
+
+  it('expand re-reads even while a stale listing read is in flight', async () => {
+    dirContents.set('/proj', [entry('src', '/proj', true)]);
+    dirContents.set('/proj/src', [entry('a.ts', '/proj/src', false)]);
+    const container = document.createElement('div');
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container);
+    await settle();
+
+    // The first expand's /proj/src read stays in flight; later reads hit disk.
+    const listDir = vi.mocked(window.finevibe.fs.listDir);
+    const baseImpl = listDir.getMockImplementation()!;
+    const callsFor = (dir: string) => listDir.mock.calls.filter((c) => c[0] === dir).length;
+    let resolveStale: (entries: DirEntry[]) => void = () => {};
+    listDir.mockImplementationOnce((dir: string) =>
+      dir === '/proj/src'
+        ? new Promise<DirEntry[]>((res) => { resolveStale = res; })
+        : baseImpl(dir),
+    );
+
+    const srcRow = container.querySelector('[data-entry-path="/proj/src"]') as HTMLElement;
+    srcRow.dispatchEvent(new Event('click')); // expand #1 — read in flight
+    await settle();
+
+    dirContents.set('/proj/src', [entry('a.ts', '/proj/src', false), entry('b.ts', '/proj/src', false)]);
+    srcRow.dispatchEvent(new Event('click')); // collapse
+    srcRow.dispatchEvent(new Event('click')); // expand #2 — must start a fresh read
+    await settle();
+    expect(callsFor('/proj/src')).toBe(2);
+    expect(rows(container)).toContain('/proj/src/b.ts');
+
+    // The stale in-flight read lands late; it must not repopulate the cache
+    // (guarded in loadEntries), so it is silently dropped.
+    resolveStale([entry('a.ts', '/proj/src', false)]);
+    await settle();
+  });
+
+  it('a superseded full rebuild must not repaint over the newer rebuild', async () => {
+    dirContents.set('/proj', [entry('a.ts', '/proj', false)]);
+    const container = document.createElement('div');
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container);
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts']);
+
+    // Pass 1 (a panel re-render) stalls inside loadEntries holding an older
+    // listing; pass 2 (another re-render) reads fresh state and paints.
+    const listDir = vi.mocked(window.finevibe.fs.listDir);
+    const baseImpl = listDir.getMockImplementation()!;
+    let resolveStale: (entries: DirEntry[]) => void = () => {};
+    listDir.mockImplementationOnce((dir: string) =>
+      dir === '/proj'
+        ? new Promise<DirEntry[]>((res) => { resolveStale = res; })
+        : baseImpl(dir),
+    );
+
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container); // pass 1 — stalls
+    await settle();
+
+    dirContents.set('/proj', [entry('a.ts', '/proj', false), entry('b.ts', '/proj', false)]);
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container); // pass 2 — fresh read
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts', '/proj/b.ts']);
+
+    // Pass 1 lands last with its older listing: without the per-container
+    // generation it clears the container and repaints one stale row.
+    resolveStale([entry('a.ts', '/proj', false)]);
+    await settle();
+    expect(rows(container)).toEqual(['/proj/a.ts', '/proj/b.ts']);
+  });
 });
 
 describe('show in file manager menu option', () => {
@@ -190,7 +340,7 @@ describe('show in file manager menu option', () => {
     expect(options.map((o) => o.label)).toEqual([`Open in ${FILE_MANAGER}`, 'Copy Path', 'Delete']);
 
     options[0].action();
-    expect((globalThis as any).vibeyard.fs.showInFolder).toHaveBeenCalledWith('/proj/src');
+    expect((globalThis as any).finevibe.fs.showInFolder).toHaveBeenCalledWith('/proj/src');
   });
 
   it('reveals a file in the file manager', async () => {
@@ -205,7 +355,7 @@ describe('show in file manager menu option', () => {
     ]);
 
     options[1].action();
-    expect((globalThis as any).vibeyard.fs.showInFolder).toHaveBeenCalledWith('/proj/a.ts');
+    expect((globalThis as any).finevibe.fs.showInFolder).toHaveBeenCalledWith('/proj/a.ts');
   });
 
   it('copies the absolute path of a folder to the clipboard', async () => {
@@ -220,5 +370,57 @@ describe('show in file manager menu option', () => {
     options.find((o) => o.label === 'Copy Path')!.action();
     expect(writeText).toHaveBeenCalledWith('/proj/src');
     vi.unstubAllGlobals();
+  });
+});
+
+// A delete the Trash refuses has to be visible. `shell.trashItem` moves the
+// file into the trash of its OWN volume, so it rejects EXDEV for a project
+// under os.tmpdir() or on a secondary drive — the file then sits exactly where
+// it was. The renderer used to console.warn, so the click looked like success
+// and the only record of the reason was in main's console.
+describe('delete menu option (trash failure surfacing)', () => {
+  let alerts: string[];
+  let warn: { mockRestore(): void };
+
+  beforeEach(() => {
+    alerts = [];
+    // file-tree.ts calls window.alert; this suite aliases window = globalThis.
+    (globalThis as any).alert = (msg: string) => { alerts.push(msg); };
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+  afterEach(() => { warn.mockRestore(); });
+
+  /** Right-click → Delete → confirm, with `trashItem` answering `impl`. */
+  async function deleteFile(impl: () => Promise<{ ok: boolean; error?: string }>): Promise<void> {
+    (globalThis as any).finevibe.fs.trashItem = vi.fn(impl);
+    dirContents.set('/proj', [entry('screenshot.png', '/proj', false)]);
+    const container = document.createElement('div');
+    renderFileTree({ id: 'p1', path: '/proj' } as any, container);
+    await settle();
+
+    openMenu(container, '/proj/screenshot.png').find((o) => o.label === 'Delete')!.action();
+    await vi.mocked(showConfirmModal).mock.calls[0][2]();
+  }
+
+  it('names the file and says no permanent delete was attempted on a reported failure', async () => {
+    await deleteFile(async () => ({ ok: false, error: 'EXDEV: cross-device link not permitted, rename' }));
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('screenshot.png');
+    expect(alerts[0]).toContain('EXDEV: cross-device link not permitted, rename');
+    expect(alerts[0]).toContain('Permanent delete not attempted');
+  });
+
+  it('surfaces a rejected channel call instead of an unhandled rejection', async () => {
+    await deleteFile(async () => { throw new Error('EXDEV: cross-device link not permitted'); });
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('screenshot.png');
+    expect(alerts[0]).toContain('Permanent delete not attempted');
+  });
+
+  it('stays silent when the file reaches the Trash', async () => {
+    await deleteFile(async () => ({ ok: true }));
+    expect(alerts).toEqual([]);
   });
 });

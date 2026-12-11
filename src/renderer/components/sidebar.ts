@@ -1,12 +1,15 @@
 import { appState, MAX_PROJECT_NAME_LENGTH, ProjectRecord } from '../state.js';
-import { showModal, setModalError, closeModal, showConfirmDialog, FieldDef } from './modal.js';
+import { showModal, setModalError, closeModal, showConfirmDialog, FieldDef, registerModalCleanup } from './modal.js';
 import { showPreferencesModal } from './preferences-modal.js';
 import { hasUnreadInProject, onChange as onUnreadChange } from '../session-unread.js';
 import { onChange as onActivityChange, STATUS_GLYPH } from '../session-activity.js';
 import { getProjectStatus, projectInitial } from '../project-status.js';
 import { init as initDiscussionsBadge, getNewCount as getDiscussionsNewCount, markSeen as markDiscussionsSeen, onChange as onDiscussionsChange, DISCUSSIONS_URL } from '../discussions-badge.js';
+import { openExternal } from '../open-external.js';
 import { basename, lastSeparatorIndex } from '../../shared/platform.js';
 import { deriveProjectName } from '../../shared/project-name.js';
+import { detectGitCheckoutUrl } from '../../shared/git-url.js';
+import { joinChildPath } from '../path-join.js';
 import { esc } from '../dom-utils.js';
 import { projectProfileBadge, providerProfileOptions } from '../profile-utils.js';
 import { renderFileTree, clearProjectState as clearFileTreeState, closeFileTree, FILE_MANAGER } from './file-tree.js';
@@ -21,6 +24,8 @@ import { gitChangeCount, onChange as onGitStatusChange } from '../git-status.js'
 import { ICON_KANBAN, ICON_TEAM, ICON_OVERVIEW, ICON_SESSIONS, ICON_FILES, ICON_GIT } from '../icons.js';
 import { getLocale, onLocaleChange, t } from '../i18n.js';
 import { promptProjectSettings } from './project-settings.js';
+import { hideTabContextMenu, setActiveContextMenu, positionMenu } from './tab-bar/menu.js';
+import { rlog } from '../log.js';
 
 type ProjectPanel = 'history' | 'files' | 'git' | null;
 const projectPanelOpen = new Map<string, ProjectPanel>();
@@ -29,7 +34,6 @@ const projectPanelOpen = new Map<string, ProjectPanel>();
 let lastActiveProjectId: string | null = null;
 
 const projectListEl = document.getElementById('project-list')!;
-let activeProjectContextMenu: HTMLElement | null = null;
 let renamingProjectId: string | null = null;
 const btnAddProject = document.getElementById('btn-add-project')!;
 const btnPreferences = document.getElementById('btn-preferences')!;
@@ -63,7 +67,7 @@ export function initSidebar(): void {
   applyDiscussionsVisibility();
   sidebarDiscussionsEl.addEventListener('click', () => {
     markDiscussionsSeen();
-    window.vibeyard.app.openExternal(DISCUSSIONS_URL);
+    void openExternal(DISCUSSIONS_URL);
   });
   initDiscussionsBadge();
   onDiscussionsChange(renderDiscussions);
@@ -74,7 +78,7 @@ export function initSidebar(): void {
   initResizeHandle();
   appState.on('state-loaded', () => {
     if (appState.sidebarWidth) {
-      sidebarEl.style.width = appState.sidebarWidth + 'px';
+      sidebarEl.style.width = `${appState.sidebarWidth}px`;
     }
     applySidebarCollapsed();
     // initSidebar() runs before appState.load(), so the discussions link was
@@ -94,16 +98,37 @@ export function initSidebar(): void {
     render();
   });
   appState.on('project-changed', render);
-  appState.on('session-added', render);
-  appState.on('session-removed', render);
-  appState.on('layout-changed', render);
+  // S3-05: an add/close moves one row's count pill + status dot. The old
+  // full render() rebuilt the active project's panel — wiping an open Files
+  // tree and evicting every cached directory listing (renderFileTree →
+  // refreshFolderCache). Structural events (project-*) keep the full render
+  // above.
+  appState.on('session-added', onSessionRowsChanged);
+  appState.on('session-removed', onSessionRowsChanged);
+  // C2R-12: layout mode reaches nothing in the project list, and this render
+  // is far from free — it rebuilds the active panel, wiping the Files tree and
+  // re-reading the root. split-layout owns `layout-changed`.
   // The badge tracks the project's *current* coding tool, which moves whenever
   // the active tab changes. `session-changed` deliberately does not re-render
   // the sidebar (it fires constantly), so patch the one node instead.
   appState.on('session-changed', syncProfileBadge);
+  // CI-06: the same event is the batch closes' trailing render kick; flush the
+  // row refreshes the deferred `session-removed` events skipped.
+  appState.on('session-changed', flushDeferredRows);
   appState.on('readiness-changed', render);
 
-  onUnreadChange(render);
+  // PA-11: an unread transition only flips the project name's accent class;
+  // rebuilding the list would throw away the rename input, scroll, and panel
+  // state. Full render only when the rows no longer mirror the model.
+  onUnreadChange(() => {
+    const rows = Array.from(projectListEl.querySelectorAll<HTMLElement>('.project-item[data-project-id]'));
+    if (rows.length !== appState.projects.length) { render(); return; }
+    for (const row of rows) {
+      const name = row.querySelector<HTMLElement>('.project-name');
+      if (!name) { render(); return; }
+      name.classList.toggle('unread', hasUnreadInProject(row.dataset.projectId!));
+    }
+  });
   // Keep the active project's Git tab badge in sync. Surgical when the button is
   // already present; a full render only when repo-ness first becomes known (the
   // button needs to appear/disappear).
@@ -125,9 +150,13 @@ export function initSidebar(): void {
   });
   // Status ticks are frequent — update just the affected row's dot rather than
   // rebuilding the whole list (mirrors the tab-bar's surgical update).
+  // The ACTIVE project is patched too: excluding it left the card the operator is
+  // looking at on a stale glyph while every other project's card updated, and no
+  // other subscriber repaints it on an activity tick (this and the
+  // active-sessions-panel's own onActivityChange subscriber are the only two).
   onActivityChange((sessionId) => {
     const project = appState.projects.find((p) => p.sessions.some((s) => s.id === sessionId));
-    if (!project || project.id === appState.activeProjectId) return;
+    if (!project) return;
     const dot = projectListEl.querySelector(
       `.project-item[data-project-id="${project.id}"] .project-status`,
     );
@@ -144,8 +173,9 @@ export function initSidebar(): void {
   // visibility/label on the active card.
   appState.on('profiles-changed', render);
 
-  document.addEventListener('click', hideProjectContextMenu);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideProjectContextMenu(); });
+  // SR2-f: the document click/Escape → hideTabContextMenu pair lives in
+  // initTabBar() (tab-bar/index.ts), which the renderer always runs
+  // alongside this one; the duplicate pair registered here double-fired.
 
   render();
 }
@@ -158,7 +188,7 @@ interface RenderOpts {
 
 function render(): void {
   if (renamingProjectId) return;
-  hideProjectContextMenu();
+  hideTabContextMenu();
 
   const activeId = appState.activeProjectId;
   if (lastActiveProjectId && lastActiveProjectId !== activeId) {
@@ -186,16 +216,21 @@ function render(): void {
 }
 
 /**
- * Render plan for the project list: every project in its stored
- * (user-reorderable) order, each flagged `isActive` when it is the current
- * project. The active project is marked **in place** — it is never pinned to
- * the top, so selecting a project does not reorder the list.
+ * Render plan for the project list: favorited projects first, then every
+ * project in its stored (user-reorderable) order. The sort is stable on the
+ * favorite flag alone — the favorites group and the rest each keep their
+ * exact stored order, and the active project is marked **in place** (never
+ * pinned to the top), so selecting a project does not reorder the list and
+ * drag-and-drop indices (which address the stored array) stay valid.
  */
 export function projectRenderOrder(
   projects: ProjectRecord[],
   activeProjectId: string | null,
 ): Array<{ project: ProjectRecord; isActive: boolean }> {
-  return projects.map((project) => ({ project, isActive: project.id === activeProjectId }));
+  // Stable sort on one boolean (V8's Array#sort preserves relative order).
+  return [...projects]
+    .sort((a, b) => Number(b.favorite === true) - Number(a.favorite === true))
+    .map((project) => ({ project, isActive: project.id === activeProjectId }));
 }
 
 /**
@@ -237,16 +272,81 @@ function syncProfileBadge(): void {
   );
 }
 
+// CI-06: batch closes (removeAllSessions / Close All) mark every per-session
+// `session-removed` `deferRender` and end with one trailing `session-changed`
+// kick. The projects the batch touched are remembered here and refreshed once
+// by that kick; the old path ran the full render() once per removal.
+const deferredRowProjects = new Set<string>();
+
+/**
+ * S3-05: surgical session-row patch. Only two nodes change when a session
+ * is added or closed in a project that already has a row: the session-count
+ * pill and (for inactive rows) the aggregate status dot — the same idiom as
+ * the syncProfileBadge/onActivityChange patches. Anything the patch cannot
+ * express (unknown project, missing row, open Sessions panel whose archive
+ * list just gained a row) falls back to the full render.
+ */
+function onSessionRowsChanged(data?: unknown): void {
+  const payload = data as { projectId?: string; deferRender?: boolean } | undefined;
+  if (payload?.deferRender) {
+    if (payload.projectId) deferredRowProjects.add(payload.projectId);
+    return;
+  }
+  const project = appState.projects.find((p) => p.id === payload?.projectId);
+  const row = project
+    ? projectListEl.querySelector<HTMLElement>(`.project-item[data-project-id="${project.id}"]`)
+    : null;
+  if (!project || !row) { render(); return; }
+  if (project.id === appState.activeProjectId && projectPanelOpen.get(project.id) === 'history') {
+    render();
+    return;
+  }
+  patchSessionRow(project, row);
+}
+
+/** The batch's trailing kick repaints every project the batch touched, once. */
+function flushDeferredRows(data?: unknown): void {
+  if ((data as { deferRender?: boolean } | undefined)?.deferRender) return;
+  if (deferredRowProjects.size === 0) return;
+  const ids = [...deferredRowProjects];
+  deferredRowProjects.clear();
+  for (const projectId of ids) onSessionRowsChanged({ projectId });
+}
+
+function patchSessionRow(project: ProjectRecord, row: HTMLElement): void {
+  const count = project.sessions.length;
+  let pill = row.querySelector<HTMLElement>('.project-session-count');
+  if (count > 0) {
+    if (!pill) {
+      pill = document.createElement('span');
+      pill.className = 'project-session-count';
+      row.insertBefore(pill, row.querySelector('.project-delete'));
+    }
+    pill.textContent = String(count);
+  } else if (pill) {
+    pill.remove();
+  }
+  // The active row leads with the avatar (no dot); inactive rows carry the
+  // aggregate dot — mirroring the onActivityChange patch's write shape.
+  const dot = row.querySelector<HTMLElement>('.project-status');
+  if (dot) {
+    const status = getProjectStatus(project);
+    dot.className = `project-status ${status}`;
+    dot.textContent = STATUS_GLYPH[status];
+  }
+}
+
 function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: RenderOpts): HTMLElement {
   const { fileTreeEnabled, historyEnabled, gitEnabled } = opts;
 
   const wrapper = document.createElement('div');
   // The wrapper carries `.active` so CSS can style the whole row (header + tabs
   // + panel) as one card without a `:has()` selector.
-  wrapper.className = 'project-row' + (isActive ? ' active' : '');
+  wrapper.className = `project-row${isActive ? ' active' : ''}`;
 
   const el = document.createElement('div');
-  el.className = 'project-item' + (isActive ? ' active' : '');
+  el.className = `project-item${isActive ? ' active' : ''}`;
+  el.setAttribute('role', 'listitem');
   el.dataset.projectId = project.id;
   el.draggable = true;
   // Leading glyph: the active project shows an avatar initial; others show a
@@ -257,11 +357,20 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
   const countPill = project.sessions.length
     ? `<span class="project-session-count">${project.sessions.length}</span>`
     : '';
+  // Favorite toggle, immediately left of the count. Star glyph + fill swap
+  // follow the session-bookmark idiom (sessions-widget); aria-pressed carries
+  // the state for assistive tech since the glyph is decorative.
+  const favLabel = t(project.favorite ? 'sidebar.removeFavoriteTooltip' : 'sidebar.addFavoriteTooltip');
+  const favoriteBtn =
+    `<button type="button" class="project-favorite${project.favorite ? ' on' : ''}"` +
+    ` aria-pressed="${project.favorite ? 'true' : 'false'}"` +
+    ` title="${esc(favLabel)}" aria-label="${esc(favLabel)}">${project.favorite ? '★' : '☆'}</button>`;
   // The badge node is rendered on every row, empty ones hidden by `:empty`, so
   // activating a project without a list rebuild still leaves a node to repaint.
   // Content is filled in below from DOM nodes, never interpolated here.
   const profileBadge =
     `<span class="project-profile-badge" title="${esc(t('sidebar.profileTooltip'))}"></span>`;
+  // pi-lens-ignore: xss-innerhtml, no-inner-html
   el.innerHTML = `
     ${lead}
     <div class="project-main">
@@ -269,6 +378,7 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
       <div class="project-path">${esc(project.path)}</div>
     </div>
     ${profileBadge}
+    ${favoriteBtn}
     ${countPill}
     <span class="project-delete" title="${esc(t('sidebar.removeProjectTooltip'))}">&times;</span>
   `;
@@ -288,10 +398,29 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
     confirmRemoveProject(project);
   });
 
+  // stopPropagation like the neighbouring action buttons: favoriting a row
+  // must not activate it (the full re-render from project-changed repaints
+  // the star and the new list order).
+  el.querySelector('.project-favorite')!.addEventListener('click', (e) => {
+    e.stopPropagation();
+    appState.toggleProjectFavorite(project.id);
+  });
+
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     showProjectContextMenu(e.clientX, e.clientY, project);
   });
+
+  // Reorder stays inside one favorite group (OPEN-15): the render order pins favorited
+  // projects above the rest, so a row from the other group has no position the stored
+  // array could be reordered into — the drop would be a no-op or a mutation with no
+  // visual result. DataTransfer payloads are not readable during dragover, so the
+  // dragged row is taken from the .dragging element dragstart marks.
+  const crossesFavoriteGroup = (draggedId: string | undefined): boolean => {
+    if (!draggedId) return false;
+    const dragged = appState.projects.find((p) => p.id === draggedId);
+    return dragged !== undefined && (dragged.favorite === true) !== (project.favorite === true);
+  };
 
   el.addEventListener('dragstart', (e) => {
     if (renamingProjectId === project.id) {
@@ -305,6 +434,9 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
 
   el.addEventListener('dragover', (e) => {
     if (el.classList.contains('dragging')) return;
+    if (crossesFavoriteGroup(
+      projectListEl.querySelector<HTMLElement>('.project-item.dragging')?.dataset.projectId,
+    )) return;
     e.preventDefault();
     e.dataTransfer!.dropEffect = 'move';
     const rect = el.getBoundingClientRect();
@@ -326,6 +458,7 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
     el.classList.remove('drag-over-top', 'drag-over-bottom');
     const draggedId = e.dataTransfer!.getData('text/plain');
     if (!draggedId || draggedId === project.id) return;
+    if (crossesFavoriteGroup(draggedId)) return;
 
     const fromIndex = appState.projects.findIndex(p => p.id === draggedId);
     if (fromIndex === -1) return;
@@ -341,9 +474,9 @@ function buildProjectRow(project: ProjectRecord, isActive: boolean, opts: Render
   });
 
   el.addEventListener('dragend', () => {
-    projectListEl.querySelectorAll('.project-item.dragging, .project-item.drag-over-top, .project-item.drag-over-bottom').forEach(node => {
+    for (const node of Array.from(projectListEl.querySelectorAll('.project-item.dragging, .project-item.drag-over-top, .project-item.drag-over-bottom'))) {
       node.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
-    });
+    }
   });
 
   wrapper.appendChild(el);
@@ -434,7 +567,7 @@ function buildProjectActions(
     const gitBtn = makeActionButton(t('sidebar.git'), ICON_GIT, openPanel === 'git');
     gitBtn.classList.add('panel-toggle', 'git-toggle');
     const badge = document.createElement('span');
-    badge.className = 'project-action-badge' + (gitCount === 0 ? ' hidden' : '');
+    badge.className = `project-action-badge${gitCount === 0 ? ' hidden' : ''}`;
     badge.textContent = String(gitCount);
     gitBtn.appendChild(badge);
     gitBtn.addEventListener('click', (e) => {
@@ -450,7 +583,8 @@ function buildProjectActions(
 function makeActionButton(label: string, iconSvg: string, active: boolean, hint?: string): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
-  btn.className = 'project-action-btn' + (active ? ' active' : '');
+  btn.className = `project-action-btn${active ? ' active' : ''}`;
+  // pi-lens-ignore: xss-innerhtml, no-inner-html
   btn.innerHTML = `<span class="action-icon" aria-hidden="true">${iconSvg}</span><span class="action-label">${esc(label)}</span>`;
   attachHoverCard(btn, hint ?? label);
   return btn;
@@ -483,16 +617,31 @@ export function promptNewProject(): void {
   // A new project has no sessions yet, so its coding tool is the global
   // default — scope the profile picker to that tool.
   const profileOptions = providerProfileOptions(appState.preferences.defaultProvider ?? 'claude');
+
+  // Live-read so a General-section change while the modal is open is honored
+  // on confirm; the pre-fill/sync uses the folder as it was at open.
+  const currentFolder = () => appState.preferences.defaultProjectsFolder?.trim() ?? '';
+  const initialFolder = currentFolder();
+  let pathManuallyEdited = false;
+  let cloning = false;
+  // The probe gate: fs:isDirectory is a consent-gated stat in main, so no
+  // probe may start unless this modal is actually on screen. Armed right
+  // after showModal renders, closed by the modal-cleanup funnel below.
+  let modalOpen = false;
   const fields: FieldDef[] = [
     { label: t('sidebar.newProject.nameLabel'), id: 'project-name', placeholder: t('sidebar.newProject.namePlaceholder') },
     {
-      label: t('sidebar.newProject.pathLabel'), id: 'project-path', placeholder: t('sidebar.newProject.pathPlaceholder'),
+      label: t('sidebar.newProject.pathLabel'), id: 'project-path',
+      placeholder: t('sidebar.newProject.urlPlaceholder'),
+      defaultValue: initialFolder || undefined,
       buttonLabel: t('sidebar.newProject.browseButton'),
       onButtonClick: async (input) => {
-        const dir = await window.vibeyard.fs.browseDirectory();
+        const dir = await window.finevibe.fs.browseDirectory();
         if (!dir) return;
         input.value = dir;
+        pathManuallyEdited = true;
         autoFillName(dir);
+        probeDirExists(dir);
       },
     },
   ];
@@ -509,29 +658,168 @@ export function promptNewProject(): void {
     });
   }
   showModal(t('sidebar.newProject.title'), fields, async (values) => {
+    // SR2-b: the modal's Enter keydown fires the confirm handler even with
+    // the button disabled, so a re-trigger can land between ANY of this
+    // handler's awaits (expandPath, browseDirectory, cloneRepo). The guard
+    // arms synchronously at entry — the one point before any await — and
+    // disarms in the handler's finally, covering the plain path too.
+    if (cloning) return;
+    cloning = true;
+    try {
     const name = values['project-name']?.trim();
     const rawPath = values['project-path']?.trim();
-    if (!name || !rawPath) return;
+    if (!rawPath) return;
 
-    const projectPath = await window.vibeyard.fs.expandPath(rawPath);
-    const isDir = await window.vibeyard.fs.isDirectory(projectPath);
-    if (!isDir) {
-      setModalError('project-path', t('sidebar.newProject.directoryNotExist'));
+    const checkout = detectGitCheckoutUrl(rawPath);
+    if (!checkout) {
+      if (!name) return;
+      // Create means create. Main resolves the raw path (`~`, relative),
+      // applies its own consent gate and makes the directory when it is
+      // missing. Gating on `fs:isDirectory` here was the bug: outside the
+      // allowlisted roots that stat is a confirm-gated call (P2-38), so a
+      // cancelled dialog answered "Directory does not exist" for a folder
+      // that exists — and the Create verb created nothing.
+      const ensured = await window.finevibe.fs.ensureDirectory(rawPath);
+      if (!ensured.ok) {
+        setModalError('project-path', t('sidebar.newProject.directoryNotCreated') + (ensured.error ? `: ${ensured.error}` : ''));
+        return;
+      }
+      closeModal();
+      // Main's resolved/canonical spelling, never the typed string: the
+      // project record must carry the path main itself answers for.
+      appState.addProject(name, ensured.path!, values['profile'] || undefined);
       return;
     }
 
-    closeModal();
-    appState.addProject(name, projectPath, values['profile'] || undefined);
+    // "Checkout and create": target <folder>/<repo> — the default projects
+    // folder, browsed for when unset (plan item 2's friendlier fallback; a
+    // cancelled browse leaves the modal open with the URL in place).
+    const projectName = name || checkout.repoName;
+    let parent = currentFolder();
+    if (!parent) {
+      const picked = await window.finevibe.fs.browseDirectory();
+      if (!picked) return;
+      parent = picked;
+    }
+    const targetPath = await window.finevibe.fs.expandPath(joinChildPath(parent, checkout.repoName));
+
+    // Clone is the slow step: the confirm button carries the progress state
+    // while it runs (the busy guard armed at entry swallows re-triggers).
+    const confirmBtn = document.getElementById('modal-confirm') as HTMLButtonElement | null;
+    let res: { ok: boolean; error?: string } | undefined;
+    try {
+      if (confirmBtn) {
+        confirmBtn.textContent = t('sidebar.newProject.cloning');
+        confirmBtn.disabled = true;
+      }
+      res = await window.finevibe.fs.cloneRepo(checkout.url, targetPath);
+    } finally {
+      if (confirmBtn) {
+        confirmBtn.disabled = false;
+        updateConfirmLabel();
+      }
+    }
+    if (!res?.ok) {
+      setModalError('project-path', t('sidebar.newProject.cloneFailed') + (res?.error ? `: ${res.error}` : ''));
+      return;
+    }
+      closeModal();
+      appState.addProject(projectName, targetPath, values['profile'] || undefined);
+    } finally {
+      cloning = false;
+    }
   });
+
+  modalOpen = true;
+
+  // The confirm label is a three-state machine owned by updateConfirmLabel:
+  // a git URL owns the path field → "Checkout and create"; the field points
+  // at an existing directory → "Select"; else showModal's fixed label.
+  const confirmBtnEl = document.getElementById('modal-confirm');
+  const baseConfirmLabel = confirmBtnEl?.textContent ?? '';
+  let isCheckoutLabel = false;
+  let dirExists = false;
+  const updateConfirmLabel = () => {
+    if (!confirmBtnEl) return;
+    if (isCheckoutLabel) {
+      confirmBtnEl.textContent = t('sidebar.newProject.checkoutAndCreate');
+    } else if (dirExists) {
+      confirmBtnEl.textContent = t('sidebar.newProject.selectButton');
+    } else {
+      confirmBtnEl.textContent = baseConfirmLabel;
+    }
+  };
+
+  // The directory probe runs at open for the prefill only, then on blur,
+  // Browse, autocomplete selection and the name→path rewrite — never on the
+  // keystroke path (S4-04 precedent: a probe behind a consent-style gate
+  // must not fire per keystroke on an arbitrary typed path).
+  // Generation counter as in the suggest burst: a stale reply must never
+  // paint over the state the current value already earned.
+  let dirProbeSeq = 0;
+  const probeDirExists = async (value: string) => {
+    if (!modalOpen) return;
+    const seq = ++dirProbeSeq;
+    const apply = (exists: boolean) => {
+      if (seq !== dirProbeSeq) return;
+      dirExists = exists;
+      updateConfirmLabel();
+    };
+    const trimmed = value.trim();
+    if (!trimmed || detectGitCheckoutUrl(trimmed)) {
+      apply(false);
+      return;
+    }
+    const probeChain = async (value: string): Promise<boolean> => {
+      const expanded = await window.finevibe.fs.expandPath(value);
+      return window.finevibe.fs.isDirectory(expanded);
+    };
+    try {
+      apply(await probeChain(trimmed));
+    } catch {
+      apply(false);
+    }
+  };
+  // Mirror of the suggest-debounce teardown: a probe in flight when the modal
+  // closes must not paint the label of an already-closed modal, and the gate
+  // closes with it — Esc/Cancel/Create all funnel through here.
+  registerModalCleanup(() => {
+    modalOpen = false;
+    dirProbeSeq++;
+  });
+
+  // The prefill is the one value this modal can answer for without a
+  // dialog: the default projects folder is an allowlisted root in main, so
+  // probing it can never raise the native confirm. It is what makes the
+  // label right for a folder the user never tabbed through.
+  probeDirExists(initialFolder);
 
   const nameInput = document.getElementById('modal-project-name') as HTMLInputElement | null;
   let nameManuallyEdited = false;
-  nameInput?.addEventListener('input', () => { nameManuallyEdited = true; });
+  nameInput?.addEventListener('input', () => {
+    nameManuallyEdited = true;
+    syncPathFromName();
+  });
 
   const autoFillName = (path: string) => {
-    if (nameInput && !nameManuallyEdited) {
+    if (nameInput && !nameManuallyEdited && !detectGitCheckoutUrl(path)) {
       nameInput.value = deriveProjectName(path);
     }
+  };
+
+  // Name → path sync under the default folder (plan item 1): the same
+  // manual-edit guard style, applied to both fields — a hand-typed path is
+  // left alone, and a URL owns the field (its target is computed on confirm).
+  const syncPathFromName = () => {
+    const pathEl = document.getElementById('modal-project-path') as HTMLInputElement | null;
+    if (!initialFolder || !pathEl || pathManuallyEdited) return;
+    if (detectGitCheckoutUrl(pathEl.value)) return;
+    pathEl.value = joinChildPath(initialFolder, nameInput?.value.trim() ?? '');
+    // The field was rewritten programmatically, so probe the new value: it
+    // is `<default projects folder>/<name>`, a child of an allowlisted
+    // root, so the probe is dialog-free too. The generation guard inside
+    // drops any reply a probe for the old value has in flight.
+    probeDirExists(pathEl.value);
   };
 
   // Attach path autocomplete to the rendered input
@@ -566,23 +854,67 @@ export function promptNewProject(): void {
           pathInput.value = item.textContent!;
           hideDropdown();
           autoFillName(pathInput.value);
+          probeDirExists(pathInput.value);
         });
         dropdown.appendChild(item);
       }
       dropdown.classList.add('visible');
     };
 
-    pathInput.addEventListener('input', async () => {
+    // SR2-c: one fs.listDirs burst per ~100ms of typing, and a generation
+    // counter so a slow reply for an old prefix can never overwrite the
+    // suggestions (or the dropdown) the current prefix already earned.
+    let suggestSeq = 0;
+    let suggestTimer: ReturnType<typeof setTimeout> | null = null;
+    pathInput.addEventListener('input', () => {
+      pathManuallyEdited = true;
       const value = pathInput.value;
+      const checkout = detectGitCheckoutUrl(value);
+      isCheckoutLabel = Boolean(checkout);
+      updateConfirmLabel();
+      if (checkout) {
+        // The URL owns the field: name from the repo, and no path
+        // autocomplete — a URL's dirPart is not a filesystem path to enumerate.
+        if (nameInput && !nameManuallyEdited) nameInput.value = checkout.repoName;
+        suggestSeq++;
+        if (suggestTimer !== null) { clearTimeout(suggestTimer); suggestTimer = null; }
+        hideDropdown();
+        return;
+      }
+      // Keystroke rewrite: same invalidation as the programmatic one. The
+      // keystroke path itself never probes — the label stays plain until the
+      // next blur/Browse/autocomplete probe earns Select again.
+      dirExists = false;
+      dirProbeSeq++;
+      updateConfirmLabel();
       autoFillName(value);
       const lastSlash = lastSeparatorIndex(value);
-      if (lastSlash === -1) { hideDropdown(); return; }
+      if (lastSlash === -1) {
+        suggestSeq++;
+        if (suggestTimer !== null) { clearTimeout(suggestTimer); suggestTimer = null; }
+        hideDropdown();
+        return;
+      }
 
       const dirPart = value.substring(0, lastSlash + 1);
       const namePart = value.substring(lastSlash + 1).toLowerCase();
+      const seq = ++suggestSeq;
+      if (suggestTimer !== null) clearTimeout(suggestTimer);
+      suggestTimer = setTimeout(() => {
+        suggestTimer = null;
+        const listed = window.finevibe.fs.listDirs(dirPart, namePart || undefined);
+        listed
+          .then((dirs) => { if (seq === suggestSeq) showSuggestions(dirs, dirPart); })
+          .catch(() => {});
+      }, 100);
+    });
 
-      const dirs = await window.vibeyard.fs.listDirs(dirPart, namePart || undefined);
-      showSuggestions(dirs, dirPart);
+    // C2R-11: the 100 ms debounce outlives the modal otherwise, and one stale
+    // fs.listDirs reply paints a dropdown on a detached field.
+    // registerModalCleanup runs on every close funnel (Esc, Cancel, Create).
+    registerModalCleanup(() => {
+      suggestSeq++;
+      if (suggestTimer !== null) { clearTimeout(suggestTimer); suggestTimer = null; }
     });
 
     pathInput.addEventListener('keydown', (e) => {
@@ -607,14 +939,22 @@ export function promptNewProject(): void {
         pathInput.value = items[activeIndex].textContent!;
         hideDropdown();
         autoFillName(pathInput.value);
+        probeDirExists(pathInput.value);
       } else if (e.key === 'Escape') {
         hideDropdown();
       }
     });
 
-    pathInput.addEventListener('blur', () => {
+    pathInput.addEventListener('blur', (e) => {
       setTimeout(hideDropdown, 100);
       autoFillName(pathInput.value);
+      // Probe only on a real focus move. A null relatedTarget is the overlay
+      // being hidden (Esc/Cancel dismissal) or plain focus loss, and a move
+      // into the modal footer is Cancel/Confirm — Cancel must never probe, and
+      // the confirm handler re-checks the directory on its own.
+      const to = e.relatedTarget as HTMLElement | null;
+      if (!to || to.closest('#modal-actions')) return;
+      probeDirExists(pathInput.value);
     });
   }
 }
@@ -644,7 +984,7 @@ function initResizeHandle(): void {
       return;
     }
     const width = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, e.clientX));
-    sidebarEl.style.width = width + 'px';
+    sidebarEl.style.width = `${width}px`;
   });
 
   document.addEventListener('mouseup', () => {
@@ -734,7 +1074,7 @@ function startProjectRename(project: ProjectRecord): void {
 }
 
 function showProjectContextMenu(x: number, y: number, project: ProjectRecord): void {
-  hideProjectContextMenu();
+  hideTabContextMenu();
 
   const menu = document.createElement('div');
   menu.className = 'tab-context-menu';
@@ -746,19 +1086,19 @@ function showProjectContextMenu(x: number, y: number, project: ProjectRecord): v
   renameItem.textContent = t('contextMenu.project.rename');
   renameItem.addEventListener('click', (e) => {
     e.stopPropagation();
-    hideProjectContextMenu();
+    hideTabContextMenu();
     startProjectRename(project);
   });
 
   const hasSessions = project.sessions.length > 0;
 
   const closeAllItem = document.createElement('div');
-  closeAllItem.className = 'tab-context-menu-item' + (!hasSessions ? ' disabled' : '');
+  closeAllItem.className = `tab-context-menu-item${hasSessions ? '' : ' disabled'}`;
   closeAllItem.textContent = t('contextMenu.project.closeAllSessions');
   if (hasSessions) {
     closeAllItem.addEventListener('click', (e) => {
       e.stopPropagation();
-      hideProjectContextMenu();
+      hideTabContextMenu();
       appState.removeAllSessions(project.id);
     });
   }
@@ -768,12 +1108,12 @@ function showProjectContextMenu(x: number, y: number, project: ProjectRecord): v
   openInFolderItem.textContent = t('contextMenu.project.openInFileManager', { fileManager: FILE_MANAGER });
   openInFolderItem.addEventListener('click', (e) => {
     e.stopPropagation();
-    hideProjectContextMenu();
-    void window.vibeyard.fs.showInFolder(project.path)
+    hideTabContextMenu();
+    void window.finevibe.fs.showInFolder(project.path)
       .then((result) => {
-        if (!result.ok) console.warn(`Failed to open ${project.path} in ${FILE_MANAGER}: ${result.error ?? 'unknown error'}`);
+        if (!result.ok) rlog('warn', `Failed to open ${project.path} in ${FILE_MANAGER}: ${result.error ?? 'unknown error'}`);
       })
-      .catch((err) => console.warn(`Failed to open ${project.path} in ${FILE_MANAGER}:`, err));
+      .catch((err) => rlog('warn', `Failed to open ${project.path} in ${FILE_MANAGER}:`, err));
   });
 
   const copyPathItem = document.createElement('div');
@@ -781,8 +1121,8 @@ function showProjectContextMenu(x: number, y: number, project: ProjectRecord): v
   copyPathItem.textContent = t('contextMenu.project.copyPath');
   copyPathItem.addEventListener('click', (e) => {
     e.stopPropagation();
-    hideProjectContextMenu();
-    navigator.clipboard.writeText(project.path).catch((err) => console.warn('clipboard write failed', err));
+    hideTabContextMenu();
+    navigator.clipboard.writeText(project.path).catch((err) => rlog('warn', 'clipboard write failed', err));
   });
 
   const separator = document.createElement('div');
@@ -794,7 +1134,7 @@ function showProjectContextMenu(x: number, y: number, project: ProjectRecord): v
   settingsItem.textContent = t('contextMenu.project.settings');
   settingsItem.addEventListener('click', (e) => {
     e.stopPropagation();
-    hideProjectContextMenu();
+    hideTabContextMenu();
     promptProjectSettings(project);
   });
 
@@ -803,7 +1143,7 @@ function showProjectContextMenu(x: number, y: number, project: ProjectRecord): v
   removeItem.textContent = t('contextMenu.project.removeProject');
   removeItem.addEventListener('click', (e) => {
     e.stopPropagation();
-    hideProjectContextMenu();
+    hideTabContextMenu();
     confirmRemoveProject(project);
   });
 
@@ -815,18 +1155,8 @@ function showProjectContextMenu(x: number, y: number, project: ProjectRecord): v
   menu.appendChild(separator);
   menu.appendChild(removeItem);
   document.body.appendChild(menu);
-  activeProjectContextMenu = menu;
-
-  const rect = menu.getBoundingClientRect();
-  if (rect.right > window.innerWidth) menu.style.left = `${window.innerWidth - rect.width - 4}px`;
-  if (rect.bottom > window.innerHeight) menu.style.top = `${window.innerHeight - rect.height - 4}px`;
-}
-
-function hideProjectContextMenu(): void {
-  if (activeProjectContextMenu) {
-    activeProjectContextMenu.remove();
-    activeProjectContextMenu = null;
-  }
+  setActiveContextMenu(menu);
+  positionMenu(menu);
 }
 
 let lastDiscussionsCount = -1;
@@ -843,6 +1173,7 @@ function renderDiscussions(): void {
   const dot = count > 0 ? '<span class="discussions-icon-dot"></span>' : '';
   const inlineBadge = count > 0 ? ` <span class="discussions-badge">${count}</span>` : '';
   sidebarDiscussionsEl.title = t('sidebar.discussions.tooltip');
+  // pi-lens-ignore: xss-innerhtml, no-inner-html
   sidebarDiscussionsEl.innerHTML =
     `<span class="action-icon" aria-hidden="true">${ICON_DISCUSSIONS}${dot}</span>` +
     `<div class="discussions-text">` +

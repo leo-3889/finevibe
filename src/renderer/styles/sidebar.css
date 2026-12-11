@@ -68,6 +68,13 @@
   outline: none;
 }
 
+/* Import-from-Vibeyard: markup ships hidden and the startup scan reveals it
+   only when the legacy state lists projects. Repo convention: `.hidden` needs
+   a per-selector rule, there is no global utility. */
+#btn-import-vibeyard.hidden {
+  display: none;
+}
+
 /* Collapsed rail — a 58px vertical strip: expand button, divider, active
    project avatar, nav icons, then Discussions pinned to the bottom. */
 #sidebar.collapsed {
@@ -81,6 +88,7 @@
 #sidebar.collapsed .project-row:not(.active),
 #sidebar.collapsed .project-main,
 #sidebar.collapsed .project-session-count,
+#sidebar.collapsed .project-favorite,
 #sidebar.collapsed .project-profile-badge,
 #sidebar.collapsed .project-delete,
 #sidebar.collapsed .project-panel,
@@ -449,6 +457,12 @@
   color: var(--status-completed);
 }
 
+/* Never started in this run (restored, pane never opened) - neutral like idle,
+   but a different glyph, so a dead tab is not mistaken for an exited one. */
+.project-status.stopped {
+  color: var(--text-muted);
+}
+
 .project-main {
   flex: 1;
   min-width: 0;
@@ -502,6 +516,36 @@
   font-size: 11px;
   font-weight: 600;
   text-align: center;
+}
+
+/* Favorite toggle left of the count. Star glyph idiom from the session
+   bookmark (★/☆); hidden until hover/focus like .project-delete, but a set
+   favorite stays visible; --bookmark is the existing gold favorite state. */
+.project-item .project-favorite {
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: color 0.15s, opacity 0.15s;
+}
+
+.project-item:hover .project-favorite,
+.project-item .project-favorite:focus-visible,
+.project-item .project-favorite.on {
+  opacity: 1;
+}
+
+.project-item .project-favorite.on {
+  color: var(--bookmark);
+}
+
+.project-item .project-favorite:hover {
+  color: var(--accent);
 }
 
 .project-item.active .project-session-count {
@@ -723,3 +767,6 @@
 .update-banner-btn.hidden {
   display: none;
 }
+
+/* Host identity colour on project cards and the Active Sessions host separator were
+   removed with the multi-host extraction; no rule of theirs survives here. */

@@ -1,5 +1,8 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 
+// The P4 copy itself is covered in legacy-transcript-copy.test; here a copy
+// "fails", so a resume names the launch-dir file it found.
+vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null }));
 vi.mock('fs', () => ({
   existsSync: vi.fn(),
   mkdirSync: vi.fn(),
@@ -8,7 +11,7 @@ vi.mock('fs', () => ({
 }));
 vi.mock('os', () => ({ homedir: () => '/mock/home', tmpdir: () => '/mock/tmp' }));
 vi.mock('../pty-manager', () => ({ getFullPath: () => '/usr/local/bin:/usr/bin' }));
-vi.mock('./resolve-binary', () => ({ resolveBinary: vi.fn(), validateBinaryExists: vi.fn() }));
+vi.mock('./resolve-binary', () => ({ resolveBinary: vi.fn(), validateBinaryExists: vi.fn(), validateBinaryExistsAsync: vi.fn(async () => true) }));
 vi.mock('../pi-session-watcher', () => ({
   startPiSessionWatcher: vi.fn(),
   registerPendingPiSession: vi.fn(),
@@ -26,6 +29,8 @@ vi.mock('./pi-compatible-transcripts', () => ({
   indexCompatibleTranscript: vi.fn(),
   readTranscriptStatusSync: vi.fn(),
   readSessionExitReasonSync: vi.fn(),
+  readTranscriptTitleWithSessionInfoSync: vi.fn(),
+  sessionDirOverride: vi.fn(() => undefined),
 }));
 
 import * as fs from 'fs';
@@ -33,7 +38,7 @@ import * as path from 'path';
 import { resolveBinary, validateBinaryExists } from './resolve-binary';
 import { startPiSessionWatcher, registerPendingPiSession, unregisterPiSession } from '../pi-session-watcher';
 import { PiProvider, _resetCachedPath } from './pi-provider';
-import { findTranscriptPathSync, findTranscriptPathInFlatDir, readTranscriptStatusSync, readSessionExitReasonSync } from './pi-compatible-transcripts';
+import { findTranscriptPathSync, findTranscriptPathInFlatDir, readTranscriptStatusSync, readSessionExitReasonSync, readTranscriptTitleWithSessionInfoSync } from './pi-compatible-transcripts';
 const mockReadFile = vi.mocked(fs.promises.readFile);
 const mockResolveBinary = vi.mocked(resolveBinary);
 const mockValidateBinaryExists = vi.mocked(validateBinaryExists);
@@ -43,6 +48,8 @@ const mockUnregisterPiSession = vi.mocked(unregisterPiSession);
 
 /** userData served by test/electron-stub.ts — 'electron' is aliased to it in vitest.config.ts. */
 const MOCK_USER_DATA = '/mock/app-path';
+/** The session-report extension path every launch passes with `-e`. */
+const EXT = path.join(MOCK_USER_DATA, 'cli-extensions', 'finevibe-session-report.ts');
 /** The exclusive per-launch session dir a UI session id maps to (launch-session-dir.ts). */
 const sessionDirFor = (uiSessionId: string) => path.join(MOCK_USER_DATA, 'pi-sessions', uiSessionId);
 
@@ -71,6 +78,8 @@ describe('meta', () => {
     expect(caps.shiftEnterNewline).toBe(false);
     expect(caps.pendingPromptTrigger).toBe('startup-arg');
     expect(caps.systemPromptInjection).toBe(true);
+    // Permanent non-goal: the Pi author explicitly rejects a built-in plan mode
+    // (pi-mono blog + README) — the UI shows a disabled checkbox with a tooltip.
     expect(caps.planModeArg).toBeUndefined();
   });
 
@@ -96,6 +105,9 @@ describe('buildEnv', () => {
     expect(env.PATH).toBe('/usr/local/bin:/usr/bin');
     expect(env.FOO).toBe('bar');
     expect(env.PI_CODING_AGENT_DIR).toBeUndefined();
+    // T2: the on-host hook block reads the session id from this var (inert
+    // locally; forwarded into the remote command by remoteEnvPrefix).
+    expect(env.FINEVIBE_SESSION_ID).toBe('sess-1');
   });
 
   it('sets PI_CODING_AGENT_DIR when a configDir is given', () => {
@@ -114,7 +126,11 @@ describe('buildEnv', () => {
     expect(env.Pi_Config_Dir).toBeUndefined();
     expect(env.PI_PROFILE).toBeUndefined();
     expect(env.pi_profile).toBeUndefined();
-    expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
+    // The user's own session-folder choice is kept: the CLI honours it and
+    // FineVibe's lookups follow it (owner decision, 2026-12-09).
+    expect(env.PI_CODING_AGENT_SESSION_DIR).toBe('/sessions');
+    // The per-tab report file the session-report extension appends to.
+    expect(env.FINEVIBE_SESSION_REPORT).toBe(path.join(sessionDirFor('sess-1'), 'session-report.ndjson'));
     expect(env.SAFE).toBe('yes');
   });
 
@@ -128,69 +144,69 @@ describe('buildArgs', () => {
   const dir = sessionDirFor('sess-1');
   it('always starts with the exclusive per-launch --session-dir', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '' }))
-      .toEqual(['--session-dir', dir]);
+      .toEqual(['-e', EXT]);
   });
 
   it('returns ["--session", id] after the session dir when resuming', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: 'sid-1', isResume: true, extraArgs: '' }))
-      .toEqual(['--session-dir', dir, '--session', 'sid-1']);
+      .toEqual(['-e', EXT, '--session', 'sid-1']);
   });
 
   it('omits --session when isResume=false', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: 'sid-1', isResume: false, extraArgs: '' }))
-      .toEqual(['--session-dir', dir]);
+      .toEqual(['-e', EXT]);
   });
 
   it('splits extraArgs on whitespace and appends', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '--provider olla  --model thinking' }))
-      .toEqual(['--session-dir', dir, '--provider', 'olla', '--model', 'thinking']);
+      .toEqual(['-e', EXT, '--provider', 'olla', '--model', 'thinking']);
   });
 
   it('appends --append-system-prompt when systemPrompt is provided', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', systemPrompt: 'You are the CMO.' }))
-      .toEqual(['--session-dir', dir, '--append-system-prompt', 'You are the CMO.']);
+      .toEqual(['-e', EXT, '--append-system-prompt', 'You are the CMO.']);
   });
 
   it('appends initialPrompt as a positional message arg', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', initialPrompt: 'Fix the bug' }))
-      .toEqual(['--session-dir', dir, 'Fix the bug']);
+      .toEqual(['-e', EXT, 'Fix the bug']);
   });
 
   it('combines resume, extraArgs, systemPrompt, and initialPrompt', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: 'sid-1', isResume: true, extraArgs: '--model x', systemPrompt: 'sp', initialPrompt: 'go' }))
-      .toEqual(['--session-dir', dir, '--session', 'sid-1', '--model', 'x', '--append-system-prompt', 'sp', 'go']);
+      .toEqual(['-e', EXT, '--session', 'sid-1', '--model', 'x', '--append-system-prompt', 'sp', 'go']);
   });
 
   it('tokenizes quoted extra args (spaces stay inside one argument)', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '--append-system-prompt "Use concise replies"' }))
-      .toEqual(['--session-dir', dir, '--append-system-prompt', 'Use concise replies']);
+      .toEqual(['-e', EXT, '--append-system-prompt', 'Use concise replies']);
   });
 
   it('preserves empty quoted extra args', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '--flag ""' }))
-      .toEqual(['--session-dir', dir, '--flag', '']);
+      .toEqual(['-e', EXT, '--flag', '']);
   });
 
   it('keeps a system prompt starting with option characters as one argument', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', systemPrompt: '--foo bar' }))
-      .toEqual(['--session-dir', dir, '--append-system-prompt', '--foo bar']);
+      .toEqual(['-e', EXT, '--append-system-prompt', '--foo bar']);
   });
 
   it('keeps an initial prompt starting with option characters as one argument', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', initialPrompt: '--foo' }))
-      .toEqual(['--session-dir', dir, '--foo']);
+      .toEqual(['-e', EXT, '--foo']);
   });
 
-  it('pins the --session-id established by onSessionStarted', () => {
+  it('a fresh launch pins no id and passes no --session-dir: the CLI store and the report own it', () => {
     provider.onSessionStarted!('ui-9', '/proj', {} as any);
     expect(provider.buildArgs({ sessionId: 'ui-9', cliSessionId: null, isResume: false, extraArgs: '' }))
-      .toEqual(['--session-dir', sessionDirFor('ui-9'), '--session-id', expect.any(String)]);
+      .toEqual(['-e', EXT]);
   });
 
   it('resumes the target established by onSessionResumed', () => {
     provider.onSessionResumed!('ui-10', '/proj', {} as any, undefined, 'cli-10');
     expect(provider.buildArgs({ sessionId: 'ui-10', cliSessionId: 'cli-10', isResume: true, extraArgs: '' }))
-      .toEqual(['--session-dir', sessionDirFor('ui-10'), '--session', 'cli-10']);
+      .toEqual(['-e', EXT, '--session', 'cli-10']);
   });
 });
 
@@ -206,7 +222,7 @@ describe('no-op lifecycle methods', () => {
   });
 
   it('validateSettings reports complete (Pi has no hooks or status line)', () => {
-    expect(provider.validateSettings()).toEqual({ statusLine: 'vibeyard', hooks: 'complete', hookDetails: {} });
+    expect(provider.validateSettings()).toEqual({ statusLine: 'finevibe', hooks: 'complete', hookDetails: {} });
   });
 
   it('getShiftEnterSequence returns null', () => {
@@ -216,11 +232,12 @@ describe('no-op lifecycle methods', () => {
 
 describe('session id discovery hooks', () => {
   it('onSessionStarted starts the watcher and registers the pending session', () => {
+    // No seed and no pinned id: the CLI writes its own store and the
+    // session-report extension names the transcript.
     provider.onSessionStarted!('ui-1', '/proj', {} as any, '/profiles/work');
     expect(mockStartPiSessionWatcher).toHaveBeenCalled();
     expect(mockRegisterPendingPiSession).toHaveBeenCalledWith('ui-1', '/proj', '/profiles/work', {
       sessionDir: sessionDirFor('ui-1'),
-      knownCliId: expect.any(String),
     });
   });
 
@@ -272,6 +289,25 @@ describe('getConfig', () => {
   });
 });
 
+describe('readSessionTitle', () => {
+  it('adopts the newest session_info name from the given transcript path', () => {
+    vi.mocked(readTranscriptTitleWithSessionInfoSync).mockReturnValue('Refactor auth module');
+
+    expect(provider.readSessionTitle!('/sessions/dir-a/2026.jsonl')).toBe('Refactor auth module');
+    expect(readTranscriptTitleWithSessionInfoSync).toHaveBeenCalledWith('/sessions/dir-a/2026.jsonl');
+  });
+
+  it('returns null when the transcript carries no session name', () => {
+    vi.mocked(readTranscriptTitleWithSessionInfoSync).mockReturnValue(null);
+
+    expect(provider.readSessionTitle!('/sessions/dir-a/2026.jsonl')).toBeNull();
+  });
+
+  it('declares selfTitles so transcript-sync mirrors the title', () => {
+    expect(provider.meta.capabilities.selfTitles).toBe(true);
+  });
+});
+
 describe('readSessionStatus', () => {
   it('derives status from the given transcript tail', () => {
     vi.mocked(readTranscriptStatusSync).mockReturnValue('completed');
@@ -309,4 +345,5 @@ describe('getTranscriptPath', () => {
     expect(provider.getTranscriptPath!('cli-9', '/proj', '/profiles/work')).toBe('/sessions/dir-a/2026.jsonl');
     expect(findTranscriptPathSync).toHaveBeenCalledWith(expect.any(Function), 'cli-9', '/proj', '/profiles/work');
   });
+
 });

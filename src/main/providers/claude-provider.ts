@@ -3,17 +3,17 @@ import * as readline from 'readline';
 import * as path from 'path';
 import * as os from 'os';
 import type { BrowserWindow } from 'electron';
-import type { CliProvider, TranscriptDescriptor } from './provider';
+import type { CliProvider, TranscriptDescriptor, TranscriptDiscovery } from './provider';
 import type { CliProviderMeta, ProviderConfig, SettingsValidationResult } from '../../shared/types';
 import { removeEnvKey } from '../../shared/env-vars';
 import { tokenizeArgs } from '../../shared/launch-args';
 import { getFullPath } from '../pty-manager';
 import { installStatusLineScript, cleanupAll as cleanupHookStatus } from '../hook-status';
 import { startConfigWatcher as startConfigWatch, stopConfigWatcher as stopConfigWatch } from '../config-watcher';
-import { getClaudeConfig } from '../claude-cli';
+import { getClaudeConfig, isManagedMcpConfigDir } from '../claude-cli';
 import { guardedInstall, validateSettings, reinstallSettings } from '../settings-guard';
-import { resolveBinary, validateBinaryExists } from './resolve-binary';
-import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, UUID_RE, collectProfileRoots } from './transcript-utils';
+import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
+import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, UUID_RE, claudeProjectSlug, collectProfileRoots, TranscriptDiscoveryScan, readdirForDiscovery } from './transcript-utils';
 import { writeAgentFile, deleteAgentFile } from './agent-files';
 
 /**
@@ -27,26 +27,21 @@ const TRANSCRIPT_ID_RE = /^(?!\.)[A-Za-z0-9._-]{1,128}$/;
 
 const binaryCache = { path: null as string | null };
 
-/** Enumerate every on-disk transcript under one `.../projects` root, tagged with its profile. */
+/**
+ * Enumerate every on-disk transcript under one `.../projects` root, tagged
+ * with its profile. A readdir failure on an existing dir (EIO/EPERM on a
+ * mounted tree) propagates: the caller marks the pass incomplete so the
+ * derived index is not pruned off a partial scan (P2-70).
+ */
 async function scanProjectsRoot(root: string, profileId?: string, signal?: AbortSignal): Promise<TranscriptDescriptor[]> {
-  let entries: fs.Dirent[];
-  try {
-    entries = await fs.promises.readdir(root, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+  const entries = await readdirForDiscovery(root, true);
   const out: TranscriptDescriptor[] = [];
   for (const slugEntry of entries) {
     if (signal?.aborted) return out;
     if (!slugEntry.isDirectory()) continue;
     const slug = slugEntry.name;
     const slugPath = path.join(root, slug);
-    let files: string[];
-    try {
-      files = await fs.promises.readdir(slugPath);
-    } catch {
-      continue;
-    }
+    const files = await readdirForDiscovery(slugPath);
     for (const file of files) {
       if (!file.endsWith('.jsonl')) continue;
       const cliSessionId = file.slice(0, -6);
@@ -83,15 +78,26 @@ export class ClaudeProvider implements CliProvider {
     return resolveBinary('claude', binaryCache);
   }
 
+  // Row 17: spawn-lane twin — the cold path spawns `which` (and `npm prefix -g`
+  // on Windows); sync that blocked main in front of every first spawn.
+  resolveBinaryPathAsync(): Promise<string> {
+    return resolveBinaryAsync('claude', binaryCache);
+  }
+
   validatePrerequisites(): boolean {
     return validateBinaryExists('claude');
   }
 
-  buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string }): Record<string, string> {
+  // PA-01: async twin so boot can probe every provider concurrently.
+  validatePrerequisitesAsync(): Promise<boolean> {
+    return validateBinaryExistsAsync('claude');
+  }
+
+  buildEnv(sessionId: string, baseEnv: Record<string, string>, opts?: { configDir?: string; pathEnv?: string }): Record<string, string> {
     const env = { ...baseEnv };
     delete env.CLAUDE_CODE; // avoid subprocess detection conflicts
     env.CLAUDE_IDE_SESSION_ID = sessionId;
-    env.PATH = getFullPath();
+    env.PATH = opts?.pathEnv ?? getFullPath();
     // Profile support: point Claude Code at an isolated config dir (separate
     // credentials/license, settings, hooks, transcripts). Absent = default ~/.claude.
     removeEnvKey(env, 'CLAUDE_CONFIG_DIR');
@@ -153,8 +159,10 @@ export class ClaudeProvider implements CliProvider {
     return validateSettings(configDir);
   }
 
-  reinstallSettings(): void {
-    reinstallSettings();
+  reinstallSettings(configDir?: string): void {
+    // P2-127: repair the dir the warning banner was computed from — for a
+    // profiled session that is the profile dir, the tree the CLI reads.
+    reinstallSettings(configDir);
     installStatusLineScript();
   }
 
@@ -170,25 +178,36 @@ export class ClaudeProvider implements CliProvider {
     // are named `<uuid>.jsonl`; anything else is not an id. Same shape as
     // hook-status' UI_SESSION_ID_RE: [A-Za-z0-9._-], no leading dot, capped.
     if (!TRANSCRIPT_ID_RE.test(cliSessionId)) return null;
+    // P2-113: `root` below is a renderer-supplied configDir, and this
+    // existsSync answer travels back verbatim (transcriptExists /
+    // exportArchive / resume), so a foreign dir is an existence oracle over
+    // its whole tree. Reads take the same canonical allowlist mcp:addServer
+    // enforces on its write target; undefined = the default ~/.claude tree,
+    // which the app owns. Decline as the provider's no-match shape.
+    if (configDir && !isManagedMcpConfigDir(configDir)) return null;
     // Claude encodes the project path by replacing any non-alphanumeric char with '-'
-    const slug = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+    const slug = claudeProjectSlug(projectPath);
     const root = configDir ?? path.join(os.homedir(), '.claude');
     const filePath = path.join(root, 'projects', slug, `${cliSessionId}.jsonl`);
     return fs.existsSync(filePath) ? filePath : null;
   }
 
-  async discoverTranscripts(signal?: AbortSignal): Promise<TranscriptDescriptor[]> {
+  async discoverTranscripts(signal?: AbortSignal): Promise<TranscriptDiscovery> {
     // Search the default config dir plus every claude profile's config dir, so
     // global session search surfaces transcripts created under an isolated profile.
     // Each root carries its profileId (undefined = default ~/.claude) so resume
-    // can reopen against the right config dir.
+    // can reopen against the right config dir. A root whose scan throws (other
+    // than "root missing") is reported incomplete: the caller must not prune
+    // the derived index off this partial corpus (P2-70).
     const roots = collectProfileRoots('claude', path.join(os.homedir(), '.claude', 'projects'), 'projects');
-    const out: TranscriptDescriptor[] = [];
+    const scan = new TranscriptDiscoveryScan();
     for (const [root, profileId] of roots) {
-      if (signal?.aborted) return out;
-      out.push(...await scanProjectsRoot(root, profileId, signal));
+      if (signal?.aborted) break;
+      await scan.collect(root, async () => {
+        scan.descriptors.push(...await scanProjectsRoot(root, profileId, signal));
+      });
     }
-    return out;
+    return scan.result();
   }
 
   async indexTranscript(transcriptPath: string): Promise<{ text: string; cwd: string }> {
@@ -207,7 +226,10 @@ export class ClaudeProvider implements CliProvider {
     const lines = readline.createInterface({ input, crlfDelay: Infinity });
     try {
       for await (const line of lines) {
-        if (!line.trim() || budget.full) continue;
+        if (!line.trim()) continue;
+        // C3M-07: terminate the read once the budget is spent — `continue`
+        // kept streaming (and reading) to the byte end for nothing.
+        if (budget.full) break;
         try {
           const entry = JSON.parse(line);
           if (!cwd && entry.cwd) cwd = entry.cwd;
@@ -217,8 +239,13 @@ export class ClaudeProvider implements CliProvider {
           if (typeof c === 'string') {
             text = c;
           } else if (Array.isArray(c)) {
+            // S2-01: only text blocks carry text. Claude records tool
+            // results as user messages whose content arrays hold
+            // tool_result blocks; indexing `${block.text}` unguarded wrote
+            // the literal "undefined" into the persistent search index on
+            // virtually every turn (and burned the 50 KiB budget on it).
             for (const block of c) {
-              if (block.type === 'text') text += block.text + '\n';
+              if (block?.type === 'text' && typeof block.text === 'string') text += `${block.text}\n`;
             }
           }
           if (text) budget.push(text);
@@ -235,24 +262,31 @@ export class ClaudeProvider implements CliProvider {
     return { text: budget.join(), cwd };
   }
 
-  agentsDir(): string {
-    return path.join(os.homedir(), '.claude', 'agents');
+  /**
+   * P2-116: a profile-pinned launch runs with CLAUDE_CONFIG_DIR=<profileDir>
+   * and reads its agents from `<profileDir>/agents` — writing
+   * ~/.claude/agents would report success into a tree that CLI never reads.
+   * Mirrors addMcpServer's configDir threading (claude-cli.ts).
+   */
+  agentsDir(configDir?: string): string {
+    return path.join(configDir ?? path.join(os.homedir(), '.claude'), 'agents');
   }
 
-  async installAgent(slug: string, content: string): Promise<{ filePath: string }> {
-    return writeAgentFile(this.agentsDir(), slug, content);
+  async installAgent(slug: string, content: string, configDir?: string): Promise<{ filePath: string }> {
+    return writeAgentFile(this.agentsDir(configDir), slug, content);
   }
 
-  async removeAgent(slug: string): Promise<void> {
-    return deleteAgentFile(this.agentsDir(), slug);
+  async removeAgent(slug: string, configDir?: string): Promise<void> {
+    return deleteAgentFile(this.agentsDir(configDir), slug);
   }
 
   parseCostFromOutput(rawText: string): { totalCostUsd: number } | null {
     const COST_RE = /\$(\d+\.\d{2,})/g;
-    let match: RegExpExecArray | null;
+    let match: RegExpExecArray | null = COST_RE.exec(rawText);
     let lastCost: string | null = null;
-    while ((match = COST_RE.exec(rawText)) !== null) {
+    while (match !== null) {
       lastCost = match[0];
+      match = COST_RE.exec(rawText);
     }
     if (lastCost) {
       return { totalCostUsd: parseFloat(lastCost.replace('$', '')) };

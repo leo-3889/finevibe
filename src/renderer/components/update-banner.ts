@@ -1,3 +1,5 @@
+import { t } from '../i18n.js';
+
 export function initUpdateBanner(): void {
   const mainArea = document.getElementById('main-area');
   if (!mainArea) return;
@@ -15,7 +17,12 @@ export function initUpdateBanner(): void {
   actionBtn.className = 'update-banner-btn hidden';
   banner.appendChild(actionBtn);
 
+  // OPEN-64: one banner, one auto-hide timer; a newer message must not be
+  // hidden by the timer of an older one.
+  let hideTimer: ReturnType<typeof setTimeout> | undefined;
   function show(msg: string, btn?: { label: string; action: () => void }, autoHideMs?: number): void {
+    clearTimeout(hideTimer);
+    hideTimer = undefined;
     messageSpan.textContent = msg;
     banner.classList.remove('hidden');
 
@@ -28,30 +35,40 @@ export function initUpdateBanner(): void {
     }
 
     if (autoHideMs) {
-      setTimeout(() => banner.classList.add('hidden'), autoHideMs);
+      hideTimer = setTimeout(() => banner.classList.add('hidden'), autoHideMs);
     }
   }
 
   let latestVersion = '';
+  // C4S-05: a mid-download `update:error` must surface — without this the
+  // banner sits on the last "Downloading… 42%" forever.
+  let downloading = false;
 
-  window.vibeyard.update.onAvailable((info) => {
+  window.finevibe.update.onAvailable((info) => {
     latestVersion = info.version;
+    downloading = true;
     show(`Downloading update v${info.version}...`);
   });
 
-  window.vibeyard.update.onDownloadProgress((info) => {
+  window.finevibe.update.onDownloadProgress((info) => {
     const label = latestVersion ? `v${latestVersion}` : 'update';
     show(`Downloading ${label}... ${info.percent}%`);
   });
 
-  window.vibeyard.update.onDownloaded((info) => {
+  window.finevibe.update.onDownloaded((info) => {
+    downloading = false;
     show(`Update v${info.version} ready.`, {
       label: 'Restart',
-      action: () => window.vibeyard.update.install(),
+      action: () => window.finevibe.update.install(),
     });
   });
 
-  window.vibeyard.update.onError(() => {
-    // Silently ignore update failures
+  window.finevibe.update.onError(() => {
+    // Check failures stay silent (the About pane reports them); a failure
+    // DURING a download replaces the stalled progress banner, then clears.
+    if (!downloading) return;
+    downloading = false;
+    latestVersion = '';
+    show(t('update.downloadFailed'), undefined, 5000);
   });
 }

@@ -37,6 +37,11 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
   let lastAvailableKey: string | null = null;
   let unsubConfigChanged: (() => void) | null = null;
   let destroyed = false;
+  // UI2-10: per-instance generation token (top-files-widget.ts pattern). The
+  // availability load and the config IPC can resolve out of order — provider
+  // switch, config-changed event, tab re-render — and a stale response must
+  // not overwrite the newer DOM.
+  let renderToken = 0;
 
   const getActiveProviderId = (): ProviderId => {
     const available = getAvailableProviderMetas().map(p => p.id);
@@ -92,7 +97,7 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
     removeBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (!confirm(`Remove MCP server "${server.name}"?`)) return;
-      await window.vibeyard.mcp.removeServer(server.name, server.filePath, server.scope, projectPath, getEffectiveConfigDir('claude'));
+      await window.finevibe.mcp.removeServer(server.name, server.filePath, server.scope, projectPath, getEffectiveConfigDir('claude'));
       void refresh();
     });
     el.appendChild(removeBtn);
@@ -157,7 +162,7 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
       empty.textContent = 'None configured';
       sectionBody.appendChild(empty);
     } else {
-      items.forEach(el => sectionBody.appendChild(el));
+      for (const el of items) sectionBody.appendChild(el);
     }
 
     section.appendChild(sectionHeader);
@@ -176,7 +181,7 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
   const watchActiveProvider = () => {
     const projectPath = getProjectPath();
     if (!projectPath) return;
-    window.vibeyard.provider.watchProject(getActiveProviderId(), projectPath);
+    window.finevibe.provider.watchProject(getActiveProviderId(), projectPath);
   };
 
   const buildToolbarSelect = () => {
@@ -205,11 +210,12 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
 
   const refresh = async () => {
     if (destroyed) return;
+    const token = ++renderToken;
 
     if (!getProviderAvailabilitySnapshot()) {
       await loadProviderAvailability();
     }
-    if (destroyed) return;
+    if (destroyed || token !== renderToken) return;
 
     buildToolbarSelect();
 
@@ -222,16 +228,20 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
 
     let config: ProviderConfig;
     try {
-      config = await window.vibeyard.provider.getConfig(
+      config = await window.finevibe.provider.getConfig(
         providerId,
         projectPath,
         getEffectiveConfigDir(providerId)
       );
     } catch {
+      // CI-12: a rejection that arrives after this refresh was superseded
+      // (provider switched mid-await, widget destroyed) belongs to a dead
+      // generation — wiping `body` here blanked the live widget's sections.
+      if (destroyed || token !== renderToken) return;
       body.innerHTML = '';
       return;
     }
-    if (destroyed) return;
+    if (destroyed || token !== renderToken) return;
 
     body.innerHTML = '';
 
@@ -266,7 +276,7 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
   watchActiveProvider();
   void refresh();
 
-  unsubConfigChanged = window.vibeyard.provider.onConfigChanged(() => {
+  unsubConfigChanged = window.finevibe.provider.onConfigChanged(() => {
     void refresh();
   });
 
@@ -274,6 +284,7 @@ export const createProviderToolsWidget: WidgetFactory = (host: WidgetHost): Widg
     element: root,
     destroy() {
       destroyed = true;
+      renderToken++;
       destroyProviderSelect();
       unsubConfigChanged?.();
       unsubConfigChanged = null;

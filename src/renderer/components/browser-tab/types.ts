@@ -4,7 +4,7 @@ export interface SelectorOption {
   value: string;
 }
 
-export type ActiveSelector = SelectorOption;
+type ActiveSelector = SelectorOption;
 
 export interface ElementInfo {
   tagName: string;
@@ -66,6 +66,9 @@ export interface WebviewElement extends HTMLElement {
 
 export interface BrowserTabInstance {
   sessionId: string;
+  // P2-68: async setup continuations (getPreloadPath) must not arm the guest
+  // after destroy; destroyBrowserTabPane sets this before tearing down.
+  destroyed: boolean;
   element: HTMLDivElement;
   webview: WebviewElement;
   viewportContainer: HTMLDivElement;
@@ -77,7 +80,6 @@ export interface BrowserTabInstance {
   inspectPanel: HTMLDivElement;
   instructionInput: HTMLTextAreaElement;
   inspectAttachDimsCheckbox: HTMLInputElement;
-  inspectPlanModeCheckbox: HTMLInputElement;
   elementInfoEl: HTMLDivElement;
   inspectMode: boolean;
   selectedElement: ElementInfo | null;
@@ -89,8 +91,6 @@ export interface BrowserTabInstance {
   flowStepsList: HTMLDivElement;
   flowInputRow: HTMLDivElement;
   flowInstructionInput: HTMLTextAreaElement;
-  flowPlanModeRow: HTMLLabelElement;
-  flowPlanModeCheckbox: HTMLInputElement;
   flowMode: boolean;
   flowSteps: FlowStep[];
   flowPickerOverlay: HTMLDivElement;
@@ -100,8 +100,9 @@ export interface BrowserTabInstance {
   drawPanel: HTMLDivElement;
   drawInstructionInput: HTMLTextAreaElement;
   drawAttachDimsCheckbox: HTMLInputElement;
-  drawPlanModeCheckbox: HTMLInputElement;
   drawErrorEl: HTMLDivElement;
+  /** OPEN-64: the error's auto-hide timer, cleared on re-show and on destroy. */
+  drawErrorTimer?: ReturnType<typeof setTimeout>;
   drawMode: boolean;
   sendMenuOverlay: HTMLDivElement;
   sendMenuEl: HTMLDivElement;

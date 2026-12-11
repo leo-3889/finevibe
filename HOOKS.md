@@ -1,15 +1,31 @@
 # Hooks & Session State Map
 
+> **Read this when** installing, changing, or debugging Claude Code hook integrations, session status mapping, Stop resolution, or the inspector event timeline.
+>
+> **Key facts**
+> - Treat this file as the payload contract: field names come from the Claude hooks reference, and an invented field name renders a blank timeline row forever; recheck against CLI docs on every hook change.
+> - Hook installation is version-gated (`claude-hook-versions.ts`): events older than the installed binary are dropped, and an undetectable version installs nothing.
+> - `PostToolUse` fires only on success; failed tools fire `PostToolUseFailure`, and calls rejected before execution fire neither.
+> - A `Stop` is not always a completion: `stop_status_writer.py` holds `working` for in-flight `subagent`/`teammate`/`workflow` background tasks, and an empty `background_tasks` array is not proof of idle; the renderer's 10-min `STOP_FALLBACK_MS` backstop is the only guarantee of eventual completion.
+> - Smart transitions in `session-activity.ts`: completed is sticky, stale `working` hooks are ignored while the `interrupted` latch is set, and any non-`working` hook clears it.
+> - Generated hook commands carry the `# finevibe-hook` marker so reinstallation is idempotent and never touches user hooks; every Python hook reads stdin as UTF-8 (`-X utf8`, `sys.stdin.reconfigure` guard).
+> - Delivery timing constants live in `src/main/hook-status.ts`: 150 ms push debounce, 30 s safety-net sweep, 2 s dead-watcher poll, 15 s remote sidecar lane; the status path pins no tighter ceiling.
+> - Never install `WorktreeCreate` or `UserPromptExpansion` — they replace CLI behavior (path replacement / prompt rewriting) rather than observing it.
+> - `INSPECTOR_FIELDS` in `claude-cli.ts` is compile-error-checked against `InspectorEvent` so the copied field list can't drift; strings are truncated at 2000 chars.
+> - StatusLine consent binds to the exact foreign command, not the dir; `recordDirConsent` is the only write site for `statusLineConsentByDir`, and consent is main-owned state the renderer persist load must graft rather than erase.
+
 The Claude payload and installation details below were verified against Claude Code **2.1.238**. Recheck them for newer CLI versions. The cross-provider lifecycle contract lives in [session lifecycle](docs/session-lifecycle.md). The per-event payload schemas below come
 from the [hooks reference](https://code.claude.com/docs/en/hooks); every field name
-Vibeyard reads is in that reference. An invented field name costs nothing at write
+FineVibe reads is in that reference. An invented field name costs nothing at write
 time and renders a blank timeline row forever, so treat this file as the contract
 and re-check it against the docs whenever a hook changes.
 
 ## Scope
 
-This document covers the **Claude Code** hook integration, which is the only
-provider with a push-based hook system. The other backends reach the same session
+This document covers the **Claude Code** hook integration. Claude Code has the
+richest push-based hook system (the full event set below); Codex CLI, GitHub
+Copilot and Gemini CLI ship a push-based hook subset, and the remaining
+backends reach the same session
 state by different means:
 
 | Provider | Status source |
@@ -21,7 +37,7 @@ state by different means:
 The polled path deliberately mirrors the status convention described here, so a
 finished turn looks the same in the UI regardless of which mechanism produced it.
 
-## 25 Hook Events (7 core + 18 inspector-only)
+## 25 Hook Events (9 core + 16 inspector-only)
 
 Installation is **version-gated**: `claude-hook-versions.ts` maps each event to the
 CLI version that introduced it, and `getSupportedHookEvents()` drops anything the
@@ -39,6 +55,9 @@ unrecognized key can never land in a user's `settings.json`.
 | `Stop` | `completed` *or* `working` | See [Stop resolution](#stop-resolution) — a Stop is not always a completion |
 | `StopFailure` | `waiting` | Response stopped with an API error, back to waiting |
 | `PermissionRequest` | `input` | CLI is waiting for user input (permission, plan acceptance, etc.) |
+| `Elicitation` | `input` | An MCP server opened a form or URL prompt; the turn waits on the user |
+| `ElicitationResult` | `working` | The user answered the elicitation; the tool call resumes |
+| `PreToolUse` (matcher `AskUserQuestion\|ExitPlanMode`) | `input` | See [Tools that always wait on the user](#tools-that-always-wait-on-the-user) |
 
 `PostToolUse` fires **only on success**; a tool that ran and failed fires
 `PostToolUseFailure` instead. Tool calls rejected before execution — unknown tool,
@@ -47,6 +66,20 @@ schema/tool-specific validation failure, permission denial — fire neither.
 `PostToolUseFailure`'s status writer is `statusCmd`, a plain `sh -c echo` that
 cannot read stdin, so it writes `working` even for an `is_interrupt` (user-abort)
 failure. The renderer's `interrupted` latch (`session-activity.ts`) swallows that.
+
+### Tools that always wait on the user
+
+`AskUserQuestion` and `ExitPlanMode` stop for the user in every permission mode,
+but the docs do not promise a `PermissionRequest` for them, and in
+`bypassPermissions`/`auto` mode nothing else would flip the session to `input`.
+A second `PreToolUse` entry, scoped by `USER_INTERACTION_TOOLS_MATCHER`
+(`claude-cli.ts`), writes `PreToolUse:input` with the stdin-free `statusCmd`;
+the unmatched `PreToolUse` entry stays inspector-only so ordinary tool calls pay
+no status write. When `PermissionRequest` fires too, both write `input`. The
+answer arrives as that tool's `PostToolUse`, which flips back to `working`.
+
+Known gap: no hook fires when the user *approves* a permission prompt, so a long
+approved tool (a 5-minute Bash) stays `input` until its `PostToolUse`.
 
 ## Session State Machine
 
@@ -57,12 +90,14 @@ idle (default/no activity)
 waiting ◄──── StopFailure
   │
   ▼  UserPromptSubmit
-working ◄──── PostToolUse / PostToolUseFailure
+working ◄──── PostToolUse / PostToolUseFailure / ElicitationResult
+  │  ▲
+  │  └── input ◄── PermissionRequest / Elicitation / PreToolUse(AskUserQuestion|ExitPlanMode)
   │
   ▼  Stop (with nothing in flight)
 completed
   │
-  ▼  new prompt
+  ▼  (new prompt or PTY exit)
 waiting
 ```
 
@@ -87,7 +122,28 @@ output in this turn*:
 | unknown | no | Fail toward `completed` — a missed notification beats a stuck session |
 
 An entry in a terminal `status` (`completed`, `failed`, `cancelled`, …) is not in
-flight. `session_crons` is deliberately **never** consulted: a `/loop` session
+flight.
+
+**Background work is shown, not held.** Running entries of the types that die
+with the tab, `shell` (a `run_in_background` script), `monitor` and `MCP task`, are
+written to `<sid>.background` as `{"tasks": [{type, description}]}` (`description`
+falls back to `command`, capped at 120 chars). Every other type is ignored,
+mirroring Claude Code's own internal-task filter (verified in the 2.1.330 binary:
+`cloud session`, `dream`, `auto-mode scan`, `memory save`), and so is a type added
+later: a ring that never clears also blocks close and quit. Claude Code's ambient
+artifact watcher ("live updates for artifact …", re-armed on every resume) is
+reported as a `monitor` too; it is told apart by shape, since a user's monitor
+always carries a `command` (a shell monitor) or a `server` (an MCP monitor) and the
+ambient one carries neither. The tab keeps its `completed` status and draws a spinning ring
+around the dot, with the list in its tooltip. The file is rewritten only when the
+list changes, only from a main-agent Stop that carries `background_tasks`, never
+created for an empty list, written atomically (temp file + `os.replace`), and
+reset by a `SessionStart` with `source` `clear` (a fresh process finds no file,
+since PTY exit deletes it; a resume or fork may keep the process's tasks). The renderer shows it only while the tab is
+`completed` (a new turn makes the list stale until its own Stop) and drops it when
+the PTY exits. Since that work dies with the PTY, closing such a tab (or quitting) asks for confirmation like a working one. It only refreshes on a `Stop`: it clears when the turn that a
+finished script wakes up ends, and a task that ends without waking a turn (killed
+from `/tasks`) leaves the ring up until the next Stop. `session_crons` is deliberately **never** consulted: a `/loop` session
 always has a pending cron and would otherwise never report completed.
 
 **Only a non-empty array is authoritative.** An empty `background_tasks` is *not*
@@ -96,16 +152,31 @@ that Task-spawned subagents acquire only after an optional auto-background timer
 so a spurious Stop fired the instant the main agent pauses on freshly-dispatched
 foreground subagents can report `[]` with several still running — the exact false
 completion this writer exists to prevent. So an empty (or absent) array falls
-through to the counter below, and the two signals are OR'd. Erring this way costs
+through to the registry below, and the two signals are OR'd. Erring this way costs
 at most a late notification, bounded by the renderer backstop; erring the other
 way fires a completion mid-orchestration.
 
 **Fallback — `<sid>.subagents`.** When `background_tasks` is empty or absent, the
-writer falls back to a per-session counter that `captureEventCmd` maintains: `SubagentStart` increments,
-`SubagentStop` decrements, `PostToolUse` with an `agent_id` refreshes its
-timestamp, `SessionStart` resets it unless `source == "compact"`. The
-read-modify-write is unlocked and can race, which is why it is a fallback and why
-`STOP_STALE_MS` (10 min) ages it out.
+writer falls back to a per-session **registry of in-flight agent ids**,
+`{"ids": {agent_id: last_seen_ms}}`, that `captureEventCmd` maintains:
+`SubagentStart` adds its `agent_id`, `SubagentStop` removes it (only if present),
+`PostToolUse` with a registered `agent_id` refreshes its time, and `SessionStart`
+clears it unless `source == "compact"` (`startup`/`resume`/`clear`/`fork` all
+reset). Each entry ages out on its own after `STOP_STALE_MS` (10 min).
+
+It is a set, not a counter, because the two events stopped pairing up:
+
+- `SubagentStart` also fires when a subagent is **resumed** and **each time an
+  in-process teammate handles a new message** — a counter over-counts, delaying
+  completion until the stale timeout.
+- `SubagentStop` also fires for Claude Code's **own internal agents** (prompt
+  suggestions, `/btw`), with an empty `agent_type` and no matching start — a
+  counter under-counts, firing a completion mid-orchestration.
+
+Keyed by id, a repeated start is idempotent and an unknown stop is a no-op. A
+pre-registry `{n, t}` file is still honoured by the Stop writer so an upgrade
+mid-orchestration cannot fire a false completion. The read-modify-write is
+unlocked and can race, which is why it is a fallback.
 
 `force_working` keys on **`agent_id` only**, never `agent_type`: `agent_type` is
 also set on the *main thread* of a session started with `--agent` (reachable
@@ -129,10 +200,23 @@ guarantee of eventual completion. Any later hook event cancels it.
 1. **Hook installation** (`claude-cli.ts`) — each event gets a status writer, and
    `SessionStart`/`UserPromptSubmit` also get a session-id capture,
    `PostToolUseFailure` a failure capture, and every event an inspector event
-   capture. Commands carry the `# vibeyard-hook` marker so reinstallation is
+   capture. Commands carry the `# finevibe-hook` marker so reinstallation is
    idempotent and never touches a user's own hooks.
 2. **File watching** (`hook-status.ts`) — the main process watches `STATUS_DIR`
-   (`<tmpdir>/vibeyard`) via `fs.watch()` plus a 2s polling fallback.
+   (`getStatusDir()`: `<tmpdir>/finevibe-<uid>` on POSIX — the uid suffix gives
+   each user a private directory on the shared `/tmp`, mode `0700`; bare
+   `<tmpdir>\finevibe` on Windows, where `%TEMP%` is already per-user) with a
+   **push-first lane**: a non-recursive chokidar watch over the directory
+   forwards every change through the per-file processor, coalesced per filename
+   over `PUSH_DEBOUNCE_MS` (150 ms). A slow `SAFETY_NET_POLL_MS` (30 s) sweep is
+   the backstop for events the OS never delivered, and the sweep drops to
+   `WATCHER_DOWN_POLL_MS` (2 s) while the watch is dead. See
+   [Delivery timing](#delivery-timing-contract).
+   Every generated Python script reads stdin as UTF-8: the body carries a
+   `sys.stdin.reconfigure(encoding="utf-8")` guard and every Windows
+   invocation passes `-X utf8` — Python <3.15 decodes stdin with the ANSI
+   code page, so a non-ASCII payload would otherwise raise
+   `UnicodeDecodeError` and silently drop the capture.
 3. **IPC broadcast** — main sends `session:hookStatus`, `session:costData`,
    `session:sessionName`, `session:toolFailure`, `session:inspectorEvents`, …
 4. **State update** (`session-activity.ts`) — the renderer applies the rules above.
@@ -143,11 +227,32 @@ guarantee of eventual completion. Any later hook event cancels it.
 |---|---|---|
 | `.status` | Status-writer hooks | `"<HookEvent>:<status>"` |
 | `.sessionid` | `SessionStart` + `UserPromptSubmit` hooks, and the statusLine | CLI session ID, for resume |
-| `.cost` | `statusline.py` (via the `statusLine` setting) | Cost, tokens, context window, model |
+| `.cost` | `statusline.py` (via the `statusLine` setting) | Cost, tokens, context window, model, and `rate_limits` when Claude sends them |
 | `.name` | `statusline.py` | `session_name` for tab auto-titling |
 | `.toolfailure` | `PostToolUseFailure`, plus a token-capped `Read` (see below) | `tool_name`, `tool_input`, `error` |
-| `.events` | Every event's capture script | Bounded recent JSONL inspector timeline; see [event retention](docs/performance.md#inspector-event-retention) |
-| `.subagents` | `SubagentStart`/`SubagentStop`/`PostToolUse`/`SessionStart` | `{n, t}` in-flight counter (Stop fallback only; never forwarded to the renderer) |
+| `.events` | Every event's capture script | Append-only JSONL inspector timeline — no on-disk cap (the 64 KiB bound is the reader's per-turn budget; retention is enforced renderer-side); see [event retention](docs/performance.md#inspector-event-retention) |
+| `.subagents` | `SubagentStart`/`SubagentStop`/`PostToolUse`/`SessionStart` | `{ids: {agent_id: ms}}` in-flight registry (Stop fallback only; never forwarded to the renderer) |
+| `.background` | `Stop`/`SessionStart` | `{tasks: [{type, description}]}` work outliving the turn → `session:backgroundTasks` → tab ring |
+
+### Delivery timing (contract)
+
+Numbers owned by `src/main/hook-status.ts` (exported constants) and pinned by
+`src/main/hook-status-push.test.ts`:
+
+| Path | Number | Meaning |
+|---|---|---|
+| Push lane | `PUSH_DEBOUNCE_MS` = 150 ms | Normal case: fs-notification latency (ms) + one coalescing window per filename. One logical write is several raw events (the atomic `.status.tmp` + `mv`, the statusLine's truncate-then-write), and the window turns them into ONE delivery of the final content. |
+| Safety-net sweep | `SAFETY_NET_POLL_MS` = 30 s | Worst case ONLY on the paths a push lane structurally cannot see: dropped inotify handles (`EMFILE`), the up-to-5 s gap while a dead watcher is rebuilt, a `STATUS_DIR` on a network mount whose notifications stop reporting, and a write whose mtime shares the previous write's tick on a coarse-mtime filesystem (1 s tmpfs, HFS+) — the case the sweep's `mtimeMs !==` gate documents. |
+| Watcher dead | `WATCHER_DOWN_POLL_MS` = 2 s | With no push lane at all the sweep runs at the old fast cadence until the watch restarts (5 s after the error). |
+| Remote sidecar | `REMOTE_SIDECAR_POLL_MS` = 15 s | Remote-session status files are NOT in the local `STATUS_DIR` — their sftp sweep rides its own 15 s lane (audit T2 #2 per-host cooldown unchanged). The 30 s local safety net does not pace it (row 18 review: 30 s there was a silent 2x remote regression). |
+
+The arithmetic the rest of the status contract may rely on: a hook write
+reaches the renderer in ~150 ms normally and in **≤30 s** in the documented
+worst case. Nothing on the status path pins a tighter number; the only latency
+ceiling downstream is the renderer's 10 min `STOP_FALLBACK_MS` completion
+backstop, keyed on renderer silence, which 30 s clears by two orders of
+magnitude. The sweep is a no-op while no session is registered (PA-09), so an
+idle app touches `STATUS_DIR` zero times.
 
 ### The token-capped `Read` case
 
@@ -165,13 +270,13 @@ constant from `TOKEN_TRUNCATION_SENTINEL` (our message prefix, owned by us). One
 constant doing both jobs meant rewording the message silently broke the payload
 lookup, with every test still green because both sides moved together.
 
-## Inspector-Only Hook Events (18 additional)
+## Inspector-Only Hook Events (16 additional)
 
 These write only to the `.events` log — they do NOT change session status.
 
 | Hook Event | Inspector Event Type | Description |
 |---|---|---|
-| `PreToolUse` | `pre_tool_use` | Before a tool executes |
+| `PreToolUse` | `pre_tool_use` | Before a tool executes (plus the matcher-scoped `input` writer above) |
 | `PermissionDenied` | `permission_denied` | Tool call denied by Claude auto permissions |
 | `SubagentStart` | `subagent_start` | Subagent spawned |
 | `SubagentStop` | `subagent_stop` | Subagent finished |
@@ -185,8 +290,6 @@ These write only to the `.events` log — they do NOT change session status.
 | `CwdChanged` | `cwd_changed` | Working directory changed |
 | `FileChanged` | `file_changed` | Watched file modified on disk |
 | `ConfigChange` | `config_change` | Configuration changed |
-| `Elicitation` | `elicitation` | MCP server requests user input |
-| `ElicitationResult` | `elicitation_result` | User answered elicitation |
 | `InstructionsLoaded` | `instructions_loaded` | CLAUDE.md / rules loaded |
 | `TeammateIdle` | `teammate_idle` | Teammate agent became idle |
 
@@ -236,3 +339,30 @@ on arrival. Elicitation's real discriminator is `mode` (`'form' | 'url'`).
 On each PTY creation the app validates that the core hooks are installed and the
 statusLine is configured, returning `'missing'`, `'partial'`, or `'complete'` and
 showing a warning banner if incomplete. Inspector-only hooks are not validated.
+
+## StatusLine consent (`settings-guard.ts`)
+
+Hooks are additive and install without asking. The **statusLine** is not: overwriting a
+foreign (non-FineVibe) statusLine command requires the user's consent, recorded per config
+dir. Every code path that writes a statusLine into a dir it does not own must go through
+this gate — new providers included.
+
+- **Record**: `Preferences.statusLineConsent` (`'granted' | 'declined' | null`) +
+  `statusLineConsentCommand`, the foreign command the decision was about. The default
+  Claude dir uses these global fields; every profile dir gets its own record in
+  `statusLineConsentByDir[consentDirKey(dir)]` (P1-14) — a Keep/Replace decided for one
+  dir never governs another, in either direction.
+- **Key**: `consentDirKey` = canonical path, `/`-joined, case-folded only on
+  case-insensitive filesystems. A dir reached through a symlink resolves to a new key, so
+  its old record is not found and the dir is asked about once more — consent re-prompt is
+  the safe direction.
+- **Consent binds to the command, not the dir**: `granted` installs only while the current
+  foreign command equals the recorded one; any other (or unknown) foreign command is a new
+  conflict and re-prompts. `declined` with no recorded command (legacy) freezes the
+  current foreign as the kept command. A `declined` decision makes the Setup badge and the
+  Fix Settings CTA leave that provider alone (SA-P2-1) — repair paths must honor Keep.
+- **Writes**: `recordDirConsent` is the map's only write site; it prunes records whose dir
+  no longer exists and caps the map FIFO at 200 (C3M-05).
+- **Persistence**: consent is main-owned state. The renderer's root-change persist
+  load-then-grafts it (SA-P1-1, `4c9e429f`), so a B2 root change can never erase granted
+  or declined decisions.

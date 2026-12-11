@@ -1,4 +1,4 @@
-import { vi } from 'vitest';
+import { vi, type Mock } from 'vitest';
 
 vi.mock('fs', () => ({
   readFileSync: vi.fn(),
@@ -14,6 +14,11 @@ vi.mock('fs', () => ({
   fsyncSync: vi.fn(),
   closeSync: vi.fn(),
   renameSync: vi.fn(),
+  // OPEN-54: the tmp inherits the target's permission bits (stat -> fchmod)
+  // and is unlinked when the write fails. Default: the target is new.
+  statSync: vi.fn(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); }),
+  fchmodSync: vi.fn(),
+  unlinkSync: vi.fn(),
   // The MCP write allowlist compares canonical paths.
   realpathSync: vi.fn((p: string) => p),
 }));
@@ -36,11 +41,26 @@ vi.mock('./hook-commands', () => ({
   installHookScripts: vi.fn(),
   installEventScript: vi.fn(),
   statusCmd: vi.fn((e: string, s: string, _v: string, marker: string) => `echo ${e}:${s} > .status ${marker}`),
-  stopStatusCmd: vi.fn((_v: string, marker: string) => `stop_status_writer .subagents > .status ${marker}`),
+  // P2-73: the stub renders its arguments verbatim and contains none of the
+  // real generator's output tokens (`stop_status_writer`, `.subagents`,
+  // `.status`) — assertions below can only pass when claude-cli.ts feeds the
+  // real session-var/marker arguments through to stopStatusCmd.
+  stopStatusCmd: vi.fn((v: string, marker: string) => `stop-writer ${v} ${marker}`),
   captureSessionIdCmd: vi.fn((_v: string, marker: string) => `capture-sessionid .sessionid ${marker}`),
-  captureToolFailureCmd: vi.fn((_v: string, marker: string) => `capture-toolfailure .toolfailure ${marker}`),
+  // P2-72: the stub renders its arguments verbatim and contains none of the
+  // real generator's output tokens — assertions below pass only when
+  // claude-cli.ts feeds the real session-var/marker arguments through, so a
+  // dropped argument breaks the suite (the old stub baked in '.toolfailure'
+  // and the assertions checked for that baked-in literal).
+  captureToolFailureCmd: vi.fn((v: string, marker: string) => `capture-toolfailure ${v} ${marker}`),
   wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event .events ${marker}`),
+  STOP_STALE_MS: 600000,
+  // installStatusLine shells the script path with the real shQuote; the
+  // quoting test below asserts its exact output, so stub the real logic.
+  shQuote: (word: string) => `'${word.replace(/'/g, `'\\''`)}'`,
 }));
+
+import { isWin } from './platform';
 
 // The MCP config-dir allowlist asks the store which config dirs the app
 // handed out (profiles) and which projects it knows; both are state the
@@ -55,19 +75,25 @@ vi.mock('./store', () => ({
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { addMcpServer, getClaudeConfig, installHooks, installHooksOnly, installStatusLine, removeMcpServer } from './claude-cli';
-import { installEventScript } from './hook-commands';
+import { invalidateCanonicalPathCache } from './fs-utils';
+import { addMcpServer, getClaudeConfig, getSupportedHookEvents, installHooks, installHooksOnly, installStatusLine, removeMcpServer, USER_INTERACTION_TOOLS_MATCHER } from './claude-cli';
+import { isFineVibeStatusLine } from './settings-guard';
+import { installEventScript, stopStatusCmd } from './hook-commands';
 import { getClaudeVersion } from './providers/claude-version';
 
-const mockReadFileSync = vi.mocked(fs.readFileSync);
-const mockReaddirSync = vi.mocked(fs.readdirSync);
+const mockStopStatusCmd = vi.mocked(stopStatusCmd);
+
+// fs.readFileSync/readdirSync are overloaded; vi.mocked binds one overload
+// (the buffer-flavored one), so pin the call shape these tests mock.
+const mockReadFileSync = vi.mocked(fs.readFileSync) as unknown as Mock<(p: fs.PathLike, options?: unknown) => string>;
+const mockReaddirSync = vi.mocked(fs.readdirSync) as unknown as Mock<(dirPath: fs.PathLike) => fs.Dirent<string>[]>;
 const mockWriteFileSync = vi.mocked(fs.writeFileSync);
 const mockMkdirSync = vi.mocked(fs.mkdirSync);
 const mockOpenSync = vi.mocked(fs.openSync);
 const mockWriteSync = vi.mocked(fs.writeSync);
 const mockFsyncSync = vi.mocked(fs.fsyncSync);
 const mockCloseSync = vi.mocked(fs.closeSync);
-const mockRenameSync = vi.mocked(fs.renameSync);
+const mockRenameSync = vi.mocked(fs.renameSync) as unknown as Mock<(from: string, to: string) => void>;
 
 // writeSettings() lands payloads through openSync/writeSync/renameSync, not
 // writeFileSync. Settings payloads in write order — each settings.json write
@@ -76,16 +102,53 @@ function settingsWrites(): string[] {
   return mockWriteSync.mock.calls.map((c) => String(c[1]));
 }
 
+// writeJsonAtomically lands payloads through openSync/writeSync on a sibling
+// .tmp, then renameSync onto the target (P2-18): final-target path -> payload.
+// Temp writes with no rename (an aborted install) are intentionally invisible
+// here — the target file is what the user's CLI reads.
+function atomicWrites(): Map<string, string> {
+  const openTmps = mockOpenSync.mock.calls.map((c) => String(c[0]));
+  const payloads = mockWriteSync.mock.calls.map((c) => String(c[1]));
+  const payloadByTmp = new Map<string, string>();
+  for (const [i, tmp] of openTmps.entries()) {
+    payloadByTmp.set(tmp.replaceAll('\\', '/'), (payloadByTmp.get(tmp.replaceAll('\\', '/')) ?? '') + (payloads[i] ?? ''));
+  }
+  const out = new Map<string, string>();
+  for (const [, dest] of mockRenameSync.mock.calls) {
+    const target = String(dest);
+    out.set(n(target), payloadByTmp.get(n(target + '.tmp')) ?? '');
+  }
+  return out;
+}
+
 // Normalize paths for cross-platform comparison
 const n = (p: string) => p.replace(/\\/g, '/');
 
+// Real fs throws ENOENT as `Error` with `.code === 'ENOENT'`; the strict
+// config reader (P1-18) tells a missing file (code check) from a corrupt one,
+// so every mock "missing file" throw must carry the code like the platform.
+const enoent = () => Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+
 beforeEach(() => {
   vi.clearAllMocks();
+  // Order-independence (coherence pass): clearAllMocks clears CALLS but keeps
+  // IMPLEMENTATIONS - a shuffled predecessor's fs mocks (realpathSync casing
+  // fixtures at the tree tests, write-capture stubs) answered this case.
+  // Reset the whole surface to factory defaults, then set the baseline.
+  for (const m of [mockReadFileSync, mockReaddirSync, mockWriteFileSync, mockMkdirSync, mockOpenSync, mockWriteSync, mockFsyncSync, mockCloseSync, mockRenameSync, vi.mocked(fs.realpathSync), vi.mocked(getClaudeVersion)]) m.mockReset();
+  // mockReset strips even the vi.fn(impl) constructor implementation (Vitest>=1),
+  // so re-establish the factory default the whole suite assumes: identity realpath.
+  vi.mocked(fs.realpathSync).mockImplementation((p) => p as string);
+  // The fs-utils canonical caches (root: process-lifetime; target: 5s TTL)
+  // persist across cases: a predecessor's canonical form - computed under a
+  // DIFFERENT realpath mock (identity vs case-folded) - served this case and
+  // broke the allowlist compare. Every case starts with empty caches.
+  invalidateCanonicalPathCache();
   storeProfiles.length = 0;
   storeProjects.length = 0;
   // Default: all reads/dirs fail (empty state)
-  mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
-  mockReaddirSync.mockImplementation(() => { throw new Error('ENOENT'); });
+  mockReadFileSync.mockImplementation(() => { throw enoent(); });
+  mockReaddirSync.mockImplementation(() => { throw enoent(); });
 });
 
 describe('getClaudeConfig', () => {
@@ -101,7 +164,7 @@ describe('getClaudeConfig', () => {
           mcpServers: { myServer: { url: 'http://localhost:3000' } },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -117,7 +180,7 @@ describe('getClaudeConfig', () => {
           mcpServers: { projServer: { command: 'npx server' } },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -135,7 +198,7 @@ describe('getClaudeConfig', () => {
       if (p === '/project/.claude/settings.json') {
         return JSON.stringify({ mcpServers: { shared: { url: 'project-url' } } });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -149,13 +212,13 @@ describe('getClaudeConfig', () => {
       if (n(String(dirPath)) === '/mock/home/.claude/agents') {
         return ['my-agent.md'] as unknown as fs.Dirent[];
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     mockReadFileSync.mockImplementation((filePath) => {
       if (n(String(filePath)) === '/mock/home/.claude/agents/my-agent.md') {
         return '---\nname: MyAgent\nmodel: opus\n---\nContent';
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -170,14 +233,14 @@ describe('getClaudeConfig', () => {
       if (p === '/mock/home/.claude/agents' || p === '/project/.claude/agents') {
         return ['agent.md'] as unknown as fs.Dirent[];
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     mockReadFileSync.mockImplementation((filePath) => {
       const p = n(String(filePath));
       if (p.endsWith('agent.md')) {
         return '---\nname: SameAgent\nmodel: sonnet\n---\n';
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -189,7 +252,7 @@ describe('getClaudeConfig', () => {
       if (n(String(dirPath)) === '/mock/home/.claude/commands') {
         return ['commit.md', 'review.md'] as unknown as fs.Dirent[];
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     mockReadFileSync.mockImplementation((filePath) => {
       if (n(String(filePath)) === '/mock/home/.claude/commands/commit.md') {
@@ -198,7 +261,7 @@ describe('getClaudeConfig', () => {
       if (n(String(filePath)) === '/mock/home/.claude/commands/review.md') {
         return 'No frontmatter here';
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -213,13 +276,13 @@ describe('getClaudeConfig', () => {
       if (n(String(dirPath)) === '/project/.claude/commands') {
         return ['deploy.md'] as unknown as fs.Dirent[];
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     mockReadFileSync.mockImplementation((filePath) => {
       if (n(String(filePath)) === '/project/.claude/commands/deploy.md') {
         return '---\ndescription: Deploy the app\n---\n';
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -237,7 +300,7 @@ describe('getClaudeConfig', () => {
       if (p === '/project/.claude/commands') {
         return ['shared.md'] as unknown as fs.Dirent[];
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     mockReadFileSync.mockImplementation((filePath) => {
       const p = n(String(filePath));
@@ -247,7 +310,7 @@ describe('getClaudeConfig', () => {
       if (p === '/project/.claude/commands/shared.md') {
         return '---\ndescription: Project version\n---\n';
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -263,7 +326,7 @@ describe('getClaudeConfig', () => {
           mcpServers: { globalServer: { url: 'http://global:3000' } },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -283,7 +346,7 @@ describe('getClaudeConfig', () => {
           },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -300,13 +363,30 @@ describe('getClaudeConfig', () => {
           mcpServers: { managedServer: { url: 'http://managed:3000' } },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
     expect(config.mcpServers).toContainEqual(
       expect.objectContaining({ name: 'managedServer', url: 'http://managed:3000', scope: 'user' })
     );
+  });
+
+  it('skips a null managed MCP entry instead of dropping the whole list (OPEN-54)', async () => {
+    mockReadFileSync.mockImplementation((filePath) => {
+      if (String(filePath).includes('managed-mcp.json')) {
+        return JSON.stringify({
+          mcpServers: { broken: null, managedServer: { url: 'http://managed:3000' } },
+        });
+      }
+      throw enoent();
+    });
+
+    const config = await getClaudeConfig('/project');
+    expect(config.mcpServers).toContainEqual(
+      expect.objectContaining({ name: 'managedServer', url: 'http://managed:3000', scope: 'user' })
+    );
+    expect(config.mcpServers.some((s) => s.name === 'broken')).toBe(false);
   });
 
   it('reads plugin agents when enabled', async () => {
@@ -325,13 +405,13 @@ describe('getClaudeConfig', () => {
       if (p === '/mock/plugins/my-plugin/agents/agent.md') {
         return '---\nname: PluginAgent\nmodel: sonnet\n---\n';
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     mockReaddirSync.mockImplementation((dirPath) => {
       if (n(String(dirPath)) === '/mock/plugins/my-plugin/agents') {
         return ['agent.md'] as unknown as fs.Dirent[];
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -353,7 +433,7 @@ describe('getClaudeConfig', () => {
           },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -373,7 +453,7 @@ describe('getClaudeConfig', () => {
           },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -385,13 +465,13 @@ describe('getClaudeConfig', () => {
       if (n(String(dirPath)) === '/mock/home/.claude/skills') {
         return ['my-skill'] as unknown as fs.Dirent[];
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     mockReadFileSync.mockImplementation((filePath) => {
       if (n(String(filePath)) === '/mock/home/.claude/skills/my-skill/SKILL.md') {
         return '---\nname: MySkill\ndescription: Does stuff\n---\n';
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project');
@@ -402,7 +482,7 @@ describe('getClaudeConfig', () => {
 });
 
 describe('install into a profile config dir', () => {
-  const profileDir = path.join('/mock/home', '.vibeyard', 'profiles', 'work');
+  const profileDir = path.join('/mock/home', '.finevibe', 'profiles', 'work');
 
   it('installHooksOnly writes to the given config dir, not ~/.claude', () => {
     installHooksOnly(profileDir);
@@ -423,9 +503,86 @@ describe('install into a profile config dir', () => {
     expect(written.statusLine.type).toBe('command');
   });
 
+  it('installStatusLine quotes the script path for the shell', () => {
+    // Claude Code runs the statusLine command through a shell: the raw path
+    // broke on the first space (`/Users/John Smith/.finevibe/...`, spaced
+    // Windows profiles), silently killing cost/context/title. POSIX:
+    // shQuote single quotes; cmd.exe: double quotes.
+    installStatusLine(profileDir);
+    const written = JSON.parse(settingsWrites()[0]);
+    const p = path.join('/mock/home', '.finevibe', 'run', isWin ? 'statusline.cmd' : 'statusline.sh');
+    expect(written.statusLine.command).toBe(isWin ? `"${p}"` : `'${p}'`);
+  });
+
+  it('installStatusLine output reads back as FineVibe\'s own statusLine', () => {
+    // Writer/reader round trip: `installStatusLine` shells the path, and
+    // settings-guard's validator must classify that exact payload as
+    // FineVibe's. A raw-string compare made every healthy install grade as
+    // `foreign` (checklist: "Overwritten by another tool"; consent gate about
+    // FineVibe's own command; a `Fix` that could never clear).
+    installStatusLine(profileDir);
+    const written = JSON.parse(settingsWrites()[0]!);
+    expect(isFineVibeStatusLine(written.statusLine)).toBe(true);
+  });
+
   it('defaults to ~/.claude when no config dir is given', () => {
     installHooksOnly();
     expect(n(String(mockRenameSync.mock.calls[0][1]))).toBe('/mock/home/.claude/settings.json');
+  });
+});
+
+// P1-13: an undetectable CLI version — `claude --version` exceeds its 3 s
+// budget during a heavy launch, or the build prints no semver — yields the
+// empty supported-event set. Pre-fix, installHooksOnly wrote that empty set:
+// prepareSettings had already stripped every '# finevibe-hook' command out of
+// settings.json and the event loops added none back, so one slow probe
+// silently deleted the user's installed hooks. Fail closed: with no event
+// known to be supported, settings.json is not touched at all.
+describe('install with an undetectable CLI version (P1-13)', () => {
+  const EXISTING_HOOKS = {
+    Stop: [{ matcher: '', hooks: [{ type: 'command', command: 'echo Stop:completed # finevibe-hook' }] }],
+  };
+
+  beforeEach(() => {
+    vi.mocked(getClaudeVersion).mockReturnValue(null);
+    mockReadFileSync.mockImplementation((filePath) => {
+      if (n(String(filePath)) === '/mock/home/.claude/settings.json') {
+        return JSON.stringify({ hooks: EXISTING_HOOKS });
+      }
+      throw enoent();
+    });
+  });
+
+  afterEach(() => {
+    // The suite-wide default answers every probe with a newest-version build.
+    vi.mocked(getClaudeVersion).mockReturnValue('999.999.999');
+  });
+
+  it('supports no hook event when the version is null (gate contract)', () => {
+    // The empty set is claude-hook-versions.ts's documented safe baseline for
+    // an undetectable CLI. It is what makes the write path destructive, so the
+    // installers must never write hooks from it.
+    expect(getSupportedHookEvents().size).toBe(0);
+  });
+
+  it('installHooksOnly leaves settings.json completely untouched', () => {
+    installHooksOnly();
+
+    // Fail-before: the write landed with `hooks: {}` — the user's markers
+    // stripped, nothing installed to replace them.
+    expect(mockWriteSync).not.toHaveBeenCalled();
+    expect(mockRenameSync).not.toHaveBeenCalled();
+  });
+
+  it('installHooks preserves the existing hooks verbatim; only statusLine lands', () => {
+    installHooks();
+
+    // installHooksOnly wrote nothing, so installStatusLine's write is the only
+    // payload — and it re-read the file, keeping the hooks key byte-equal.
+    expect(settingsWrites()).toHaveLength(1);
+    const written = JSON.parse(settingsWrites()[0]!);
+    expect(written.hooks).toEqual(EXISTING_HOOKS);
+    expect(written.statusLine.type).toBe('command');
   });
 });
 
@@ -435,7 +592,7 @@ describe('writeSettings atomic write', () => {
 
     const tmpPath = path.join('/mock/home', '.claude', 'settings.json.tmp');
     const targetPath = path.join('/mock/home', '.claude', 'settings.json');
-    expect(mockOpenSync).toHaveBeenCalledWith(tmpPath, 'w');
+    expect(mockOpenSync).toHaveBeenCalledWith(tmpPath, 'w', 0o600);
     expect(mockRenameSync).toHaveBeenCalledWith(tmpPath, targetPath);
     // No direct writeFileSync against settings.json — the payload must go
     // through the temp file, never the live path.
@@ -457,6 +614,25 @@ describe('writeSettings atomic write', () => {
     expect(closeOrder).toBeLessThan(renameOrder);
     // The payload that lands on disk is the settings JSON.
     expect(JSON.parse(settingsWrites()[0]).hooks).toBeDefined();
+  });
+
+  it("keeps an existing target's permission bits on the replacement (OPEN-54)", () => {
+    // A private 0600 file must not come back 0644 through the rename.
+    vi.mocked(fs.statSync).mockReturnValueOnce({ mode: 0o100600 } as fs.Stats);
+    installHooksOnly();
+    const tmpPath = path.join('/mock/home', '.claude', 'settings.json.tmp');
+    expect(mockOpenSync).toHaveBeenCalledWith(tmpPath, 'w', 0o600);
+    // openSync's mode is umask-masked; fchmod sets the exact bits.
+    expect(vi.mocked(fs.fchmodSync)).toHaveBeenCalledWith(7, 0o600);
+  });
+
+  it('removes the .tmp and leaves the target alone when the write fails (OPEN-54)', () => {
+    mockWriteSync.mockImplementationOnce(() => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); });
+    const tmpPath = path.join('/mock/home', '.claude', 'settings.json.tmp');
+    expect(() => installHooksOnly()).toThrow('ENOSPC');
+    expect(vi.mocked(fs.unlinkSync)).toHaveBeenCalledWith(tmpPath);
+    expect(mockCloseSync).toHaveBeenCalledWith(7);
+    expect(mockRenameSync).not.toHaveBeenCalled();
   });
 });
 
@@ -480,7 +656,7 @@ function hookCommandsFor(written: any, event: string): string[] {
 
 describe('installHooks', () => {
   it('writes hooks to settings.json', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -502,7 +678,7 @@ describe('installHooks', () => {
     expect(withStatusLine.statusLine.type).toBe('command');
   });
 
-  it('preserves existing non-vibeyard hooks', () => {
+  it('preserves existing non-finevibe hooks', () => {
     mockReadFileSync.mockImplementation((filePath) => {
       if (n(String(filePath)) === '/mock/home/.claude/settings.json') {
         return JSON.stringify({
@@ -514,14 +690,14 @@ describe('installHooks', () => {
           },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     installHooks();
 
     const written = JSON.parse(settingsWrites()[0]);
     const promptHooks = written.hooks.UserPromptSubmit;
-    // Should have the existing user hook matcher + the new vibeyard matcher
+    // Should have the existing user hook matcher + the new finevibe matcher
     expect(promptHooks.length).toBe(2);
     const userHook = promptHooks.find((m: { hooks: Array<{ command: string }> }) =>
       m.hooks.some((h: { command: string }) => h.command === 'echo user-hook')
@@ -529,35 +705,35 @@ describe('installHooks', () => {
     expect(userHook).toBeDefined();
   });
 
-  it('removes old vibeyard hooks before installing new ones', () => {
+  it('removes old finevibe hooks before installing new ones', () => {
     mockReadFileSync.mockImplementation((filePath) => {
       if (n(String(filePath)) === '/mock/home/.claude/settings.json') {
         return JSON.stringify({
           hooks: {
             Stop: [{
               matcher: '',
-              hooks: [{ type: 'command', command: 'echo waiting # vibeyard-hook' }],
+              hooks: [{ type: 'command', command: 'echo waiting # finevibe-hook' }],
             }],
           },
         });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     installHooks();
 
     const written = JSON.parse(settingsWrites()[0]);
-    // The old vibeyard hook should be replaced, not duplicated
+    // The old finevibe hook should be replaced, not duplicated
     const stopHooks = written.hooks.Stop;
-    const vibeyardHookCount = stopHooks.reduce((count: number, m: { hooks: Array<{ command: string }> }) =>
-      count + m.hooks.filter((h: { command: string }) => h.command.includes('# vibeyard-hook')).length, 0
+    const fineVibeHookCount = stopHooks.reduce((count: number, m: { hooks: Array<{ command: string }> }) =>
+      count + m.hooks.filter((h: { command: string }) => h.command.includes('# finevibe-hook')).length, 0
     );
-    // Should have exactly 2 vibeyard hooks (status hook + inspector event capture hook)
-    expect(vibeyardHookCount).toBe(2);
+    // Should have exactly 2 finevibe hooks (status hook + inspector event capture hook)
+    expect(fineVibeHookCount).toBe(2);
   });
 
   it('installs all 25 hook events (7 core + 18 inspector-only)', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -566,30 +742,38 @@ describe('installHooks', () => {
 
     const coreEvents = [
       'SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure',
-      'Stop', 'StopFailure', 'PermissionRequest',
+      'Stop', 'StopFailure', 'PermissionRequest', 'Elicitation', 'ElicitationResult',
     ];
     for (const event of coreEvents) {
       expect(hookEvents).toContain(event);
     }
 
     const inspectorEvents = [
-      'PreToolUse', 'PermissionDenied', 'SubagentStart', 'SubagentStop', 'Notification',
+      'PermissionDenied', 'SubagentStart', 'SubagentStop', 'Notification',
       'PreCompact', 'PostCompact', 'SessionEnd', 'TaskCreated', 'TaskCompleted',
       'WorktreeRemove', 'CwdChanged', 'FileChanged',
-      'ConfigChange', 'Elicitation', 'ElicitationResult', 'InstructionsLoaded',
+      'ConfigChange', 'InstructionsLoaded',
       'TeammateIdle',
     ];
     for (const event of inspectorEvents) {
       expect(hookEvents).toContain(event);
     }
 
+    // PreToolUse: an unmatched inspector capture plus a matcher-scoped status writer.
+    expect(hookEvents).toContain('PreToolUse');
     expect(hookEvents).toHaveLength(25);
 
     // Core hooks should have status writer + event logger (at least 2 hooks)
     for (const event of coreEvents) {
       const matchers = written.hooks[event];
       const allHooks = matchers.flatMap((m: { hooks: Array<{ command: string }> }) => m.hooks);
-      expect(allHooks.some((h: { command: string }) => h.command.includes('.status'))).toBe(true);
+      // Stop's status writer is stop_status_writer.py — its command line
+      // carries no `.status` literal (the writer resolves the file itself),
+      // so key its hook on the writer stub token. P2-73: the old stub echoed
+      // `.status` verbatim, making this check stub-supplied for Stop.
+      expect(allHooks.some((h: { command: string }) =>
+        event === 'Stop' ? h.command.includes('stop-writer') : h.command.includes('.status')
+      )).toBe(true);
       expect(allHooks.some((h: { command: string }) => h.command.includes('.events'))).toBe(true);
     }
 
@@ -613,7 +797,7 @@ describe('installHooks', () => {
   // subagents. When SubagentStart is supported we route Stop through the
   // subagent-aware writer instead of the naive echo-Stop:completed command.
   it('uses the subagent-aware Stop writer when SubagentStart is supported', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -621,17 +805,23 @@ describe('installHooks', () => {
     const stopCommands = written.hooks.Stop
       .flatMap((m: { hooks: Array<{ command: string }> }) => m.hooks)
       .map((h: { command: string }) => h.command);
-    expect(stopCommands.some((c: string) => c.includes('stop_status_writer'))).toBe(true);
+    // Command must carry the arguments the generator supplied — a dropped
+    // in-flight-subagent session var (the counter file the writer reads is
+    // keyed by it) fails here, not silently.
+    expect(stopCommands.some((c: string) =>
+      c.includes('stop-writer CLAUDE_IDE_SESSION_ID # finevibe-hook')
+    )).toBe(true);
+    expect(mockStopStatusCmd).toHaveBeenCalledWith('CLAUDE_IDE_SESSION_ID', '# finevibe-hook');
     expect(stopCommands.some((c: string) => c.includes('echo Stop:completed'))).toBe(false);
     // Still exactly the status writer + the inspector event capture hook.
-    const vibeyardHookCount = stopCommands.filter((c: string) => c.includes('# vibeyard-hook')).length;
-    expect(vibeyardHookCount).toBe(2);
+    const fineVibeHookCount = stopCommands.filter((c: string) => c.includes('# finevibe-hook')).length;
+    expect(fineVibeHookCount).toBe(2);
   });
 
   it('falls back to the echo Stop writer when SubagentStart is unsupported', () => {
     // 2.0.42 supports Stop (min 1.0.38) but not SubagentStart (min 2.0.43).
     vi.mocked(getClaudeVersion).mockReturnValueOnce('2.0.42');
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -640,11 +830,11 @@ describe('installHooks', () => {
       .flatMap((m: { hooks: Array<{ command: string }> }) => m.hooks)
       .map((h: { command: string }) => h.command);
     expect(stopCommands.some((c: string) => c.includes('echo Stop:completed'))).toBe(true);
-    expect(stopCommands.some((c: string) => c.includes('stop_status_writer'))).toBe(false);
+    expect(mockStopStatusCmd).not.toHaveBeenCalled();
   });
 
   it('injects the in-flight subagent counter only into the relevant event scripts', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -656,39 +846,59 @@ describe('installHooks', () => {
     // reports nothing holding (empty *or* absent), so it must still be
     // maintained on every CLI version.
     expect(bodyOf('SubagentStart')).toContain('.subagents');
-    expect(bodyOf('SubagentStart')).toContain('n=n+1');
-    expect(bodyOf('SubagentStop')).toContain('n=max(0,n-1)');
-    // SessionStart resets the counter but skips mid-turn auto-compaction.
-    expect(bodyOf('SessionStart')).toContain('"n":0');
+    expect(bodyOf('SubagentStop')).toContain('.subagents');
+    // SessionStart resets the registry but skips mid-turn compaction.
+    expect(bodyOf('SessionStart')).toContain('{"ids":{}}');
     expect(bodyOf('SessionStart')).toContain('!="compact"');
-    // PostToolUse only refreshes the timestamp for subagent tool activity.
+    // PostToolUse only refreshes an entry for subagent tool activity.
     expect(bodyOf('PostToolUse')).toContain('.subagents');
-    expect(bodyOf('PostToolUse')).toContain('if d.get("agent_id")');
-    expect(bodyOf('PostToolUse')).not.toContain('n=n+1');
+    expect(bodyOf('PostToolUse')).toContain('_dirty=_a in _ids');
     // Unrelated event scripts stay counter-free.
     expect(bodyOf('PreToolUse')).not.toContain('.subagents');
     expect(bodyOf('UserPromptSubmit')).not.toContain('.subagents');
   });
 
+  it('flags AskUserQuestion / ExitPlanMode as input via a matcher-scoped PreToolUse writer', () => {
+    installHooks();
+
+    const written = JSON.parse(settingsWrites()[0]);
+    const entries = written.hooks.PreToolUse as Array<{ matcher: string; hooks: Array<{ command: string }> }>;
+    const scoped = entries.find((m) => m.matcher === USER_INTERACTION_TOOLS_MATCHER);
+    expect(scoped?.hooks.map((h) => h.command)).toEqual([expect.stringContaining('PreToolUse:input')]);
+    // The unmatched entry stays inspector-only: no status write on every tool call.
+    const unmatched = entries.find((m) => m.matcher === '');
+    expect(unmatched?.hooks.some((h) => h.command.includes('.status'))).toBe(false);
+  });
+
+  it('writes input/working status for MCP elicitations', () => {
+    installHooks();
+
+    const written = JSON.parse(settingsWrites()[0]);
+    expect(hookCommandsFor(written, 'Elicitation')).toEqual(expect.arrayContaining([expect.stringContaining('Elicitation:input')]));
+    expect(hookCommandsFor(written, 'ElicitationResult')).toEqual(expect.arrayContaining([expect.stringContaining('ElicitationResult:working')]));
+  });
+
   it('wires tool-failure capture onto PostToolUseFailure and nowhere else', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
     const written = JSON.parse(settingsWrites()[0]);
     const commandsFor = (event: string) => hookCommandsFor(written, event);
 
-    expect(commandsFor('PostToolUseFailure').some((c: string) => c.includes('.toolfailure'))).toBe(true);
+    // The exact emitted command: session-var + marker, as the cleanup and
+    // the hook runtime key off them.
+    expect(commandsFor('PostToolUseFailure')).toContain('capture-toolfailure CLAUDE_IDE_SESSION_ID # finevibe-hook');
     for (const event of Object.keys(written.hooks)) {
       if (event === 'PostToolUseFailure') continue;
-      expect(commandsFor(event).some((c: string) => c.includes('.toolfailure'))).toBe(false);
+      expect(commandsFor(event).some((c: string) => c.includes('capture-toolfailure'))).toBe(false);
     }
   });
 
   it('omits PostToolUseFailure on a CLI older than its minimum version', () => {
     // 2.1.118 supports PermissionDenied (2.1.89) but not PostToolUseFailure (2.1.119).
     vi.mocked(getClaudeVersion).mockReturnValueOnce('2.1.118');
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -698,7 +908,7 @@ describe('installHooks', () => {
   });
 
   it('requests a longer timeout only for SessionEnd, whose default budget is 1.5s', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -713,7 +923,7 @@ describe('installHooks', () => {
   });
 
   it('captures only real hook-payload fields into inspector events', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -746,7 +956,7 @@ describe('installHooks', () => {
   // successful tool call. The only PostToolUse-derived signal left is a Read
   // truncated by the token cap, which is a success, not a failure.
   it('derives a .toolfailure from PostToolUse only for a token-capped Read', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -763,7 +973,7 @@ describe('installHooks', () => {
   // create the worktree itself and print the path. Installing an observer hook
   // breaks worktree creation. See issue #110.
   it('does not install a WorktreeCreate hook', () => {
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     installHooks();
 
@@ -786,14 +996,13 @@ describe('removeMcpServer writable-path allowlist', () => {
       if (n(String(p)).toLowerCase().endsWith('/.claude.json')) {
         return JSON.stringify({ mcpServers: { leak: { command: 'x' } } });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     removeMcpServer('leak', '/Mock/Home/.claude.json', 'user');
 
-    expect(mockWriteFileSync).toHaveBeenCalledOnce();
-    expect(n(String(mockWriteFileSync.mock.calls[0][0]))).toBe('/Mock/Home/.claude.json');
-    expect(JSON.parse(String(mockWriteFileSync.mock.calls[0][1])).mcpServers).toEqual({});
+    expect([...atomicWrites().keys()]).toEqual(['/Mock/Home/.claude.json']);
+    expect(JSON.parse(atomicWrites().get('/Mock/Home/.claude.json')!).mcpServers).toEqual({});
   });
 
   it('refuses a write target that is not a known MCP config file', () => {
@@ -801,7 +1010,7 @@ describe('removeMcpServer writable-path allowlist', () => {
 
     expect(() => removeMcpServer('x', '/mock/home/.ssh/authorized_keys', 'user'))
       .toThrow(/Not a writable MCP config path/);
-    expect(mockWriteFileSync).not.toHaveBeenCalled();
+    expect(atomicWrites().size).toBe(0);
   });
 });
 
@@ -812,12 +1021,12 @@ describe('removeMcpServer writable-path allowlist', () => {
 // showed a config the launched CLI never reads; removeMcpServer's allowlist had
 // no configDir entries, so deleting a profile server threw.
 describe('profile-scoped MCP config', () => {
-  const profileDir = path.join('/mock/home', '.vibeyard', 'profiles', 'work');
+  const profileDir = path.join('/mock/home', '.finevibe', 'profiles', 'work');
   const profileClaudeJson = path.join(profileDir, '.claude.json');
   const profileConfig = (servers: Record<string, unknown>) => {
     mockReadFileSync.mockImplementation((p: fs.PathLike) => {
       if (n(String(p)) === n(profileClaudeJson)) return JSON.stringify({ mcpServers: servers });
-      throw new Error('ENOENT');
+      throw enoent();
     });
   };
 
@@ -829,9 +1038,8 @@ describe('profile-scoped MCP config', () => {
   it('addMcpServer with a config dir writes the profile store, not ~/.claude.json', () => {
     addMcpServer('github', { command: 'npx', args: ['-y', 'srv'] }, 'user', undefined, profileDir);
 
-    expect(mockWriteFileSync).toHaveBeenCalledOnce();
-    expect(n(String(mockWriteFileSync.mock.calls[0][0]))).toBe(n(profileClaudeJson));
-    expect(JSON.parse(String(mockWriteFileSync.mock.calls[0][1])).mcpServers).toEqual({
+    expect([...atomicWrites().keys()]).toEqual([n(profileClaudeJson)]);
+    expect(JSON.parse(atomicWrites().get(n(profileClaudeJson))!).mcpServers).toEqual({
       github: { command: 'npx', args: ['-y', 'srv'] },
     });
   });
@@ -839,8 +1047,7 @@ describe('profile-scoped MCP config', () => {
   it('addMcpServer without a config dir keeps writing ~/.claude.json', () => {
     addMcpServer('github', { url: 'http://x' }, 'user');
 
-    expect(mockWriteFileSync).toHaveBeenCalledOnce();
-    expect(n(String(mockWriteFileSync.mock.calls[0][0]))).toBe('/mock/home/.claude.json');
+    expect([...atomicWrites().keys()]).toEqual(['/mock/home/.claude.json']);
   });
 
   it('addMcpServer refuses a config dir the store never handed out', () => {
@@ -849,21 +1056,19 @@ describe('profile-scoped MCP config', () => {
     // the one directory whose contents other daemons act on.
     expect(() => addMcpServer('x', { url: 'http://x' }, 'user', undefined, path.join('/mock/home', '.ssh')))
       .toThrow(/Not a writable MCP config path/);
-    expect(mockWriteFileSync).not.toHaveBeenCalled();
+    expect(atomicWrites().size).toBe(0);
   });
 
   it('addMcpServer accepts a config dir below a known project', () => {
     // Custom profile paths live anywhere the user picked, including inside a
     // project; the gate is the store's dir list, not the managed root.
     storeProjects.push('/project');
-    const insideProject = path.join('/project', '.vibeyard-config');
-    mockReadFileSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    const insideProject = path.join('/project', '.finevibe-config');
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
 
     addMcpServer('github', { url: 'http://x' }, 'user', undefined, insideProject);
 
-    expect(mockWriteFileSync).toHaveBeenCalledOnce();
-    expect(n(String(mockWriteFileSync.mock.calls[0][0])))
-      .toBe(n(path.join(insideProject, '.claude.json')));
+    expect([...atomicWrites().keys()]).toEqual([n(path.join(insideProject, '.claude.json'))]);
   });
 
   it('addMcpServer accepts the profile dir spelled with other casing', () => {
@@ -873,9 +1078,7 @@ describe('profile-scoped MCP config', () => {
 
     addMcpServer('github', { url: 'http://x' }, 'user', undefined, n(profileDir).toUpperCase());
 
-    expect(mockWriteFileSync).toHaveBeenCalledOnce();
-    expect(n(String(mockWriteFileSync.mock.calls[0][0])).toLowerCase())
-      .toBe(n(profileClaudeJson).toLowerCase());
+    expect([...atomicWrites().keys()].map((k) => k.toLowerCase())).toEqual([n(profileClaudeJson).toLowerCase()]);
   });
 
   it('getClaudeConfig lists the profile store and not the default account\'s', async () => {
@@ -883,7 +1086,7 @@ describe('profile-scoped MCP config', () => {
       const key = n(String(p));
       if (key === n(profileClaudeJson)) return JSON.stringify({ mcpServers: { profileServer: { url: 'profile-url' } } });
       if (key === '/mock/home/.claude.json') return JSON.stringify({ mcpServers: { defaultServer: { url: 'default-url' } } });
-      throw new Error('ENOENT');
+      throw enoent();
     });
 
     const config = await getClaudeConfig('/project', profileDir);
@@ -897,9 +1100,8 @@ describe('profile-scoped MCP config', () => {
 
     removeMcpServer('zap', profileClaudeJson, 'user', undefined, profileDir);
 
-    expect(mockWriteFileSync).toHaveBeenCalledOnce();
-    expect(n(String(mockWriteFileSync.mock.calls[0][0]))).toBe(n(profileClaudeJson));
-    expect(JSON.parse(String(mockWriteFileSync.mock.calls[0][1])).mcpServers).toEqual({
+    expect([...atomicWrites().keys()]).toEqual([n(profileClaudeJson)]);
+    expect(JSON.parse(atomicWrites().get(n(profileClaudeJson))!).mcpServers).toEqual({
       keep: { command: 'k' },
     });
   });
@@ -917,15 +1119,14 @@ describe('profile-scoped MCP config', () => {
       if (n(String(p)).toLowerCase() === n(profileClaudeJson).toLowerCase()) {
         return JSON.stringify({ mcpServers: { keep: { command: 'k' }, zap: { command: 'z' } } });
       }
-      throw new Error('ENOENT');
+      throw enoent();
     });
     const echoed = n(profileClaudeJson).toUpperCase();
 
     removeMcpServer('zap', echoed, 'user', undefined, profileDir);
 
-    expect(mockWriteFileSync).toHaveBeenCalledOnce();
-    expect(String(mockWriteFileSync.mock.calls[0][0])).toBe(echoed);
-    expect(JSON.parse(String(mockWriteFileSync.mock.calls[0][1])).mcpServers).toEqual({
+    expect([...atomicWrites().keys()].map((k) => k.toLowerCase())).toEqual([n(echoed).toLowerCase()]);
+    expect(JSON.parse([...atomicWrites().values()][0]).mcpServers).toEqual({
       keep: { command: 'k' },
     });
   });
@@ -937,6 +1138,99 @@ describe('profile-scoped MCP config', () => {
 
     expect(() => removeMcpServer('zap', profileClaudeJson, 'user'))
       .toThrow(/Not a writable MCP config path/);
-    expect(mockWriteFileSync).not.toHaveBeenCalled();
+    expect(atomicWrites().size).toBe(0);
+  });
+});
+
+// The in-flight subagent registry is executed for real: a counter used to
+// drift because SubagentStart/SubagentStop no longer pair up (a resumed
+// subagent or an in-process teammate re-fires Start; Claude Code's internal
+// agents fire a Stop with no Start). These run the generated Python.
+const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+const realOs = await vi.importActual<typeof import('node:os')>('node:os');
+const { spawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+const { pythonBin } = await import('./platform');
+const pythonAvailable = spawnSync(pythonBin, ['-c', 'pass']).status === 0;
+
+describe.runIf(pythonAvailable)('subagent registry scripts', () => {
+  const SID = 'vibeyard-registry-test';
+  let dir: string;
+
+  beforeAll(() => { dir = realFs.mkdtempSync(path.join(realOs.tmpdir(), 'vibeyard-reg-')); });
+  afterAll(() => { if (dir) realFs.rmSync(dir, { recursive: true, force: true }); });
+  beforeEach(() => { realFs.rmSync(path.join(dir, `${SID}.subagents`), { force: true }); });
+
+  function fire(event: string, payload: Record<string, unknown>): void {
+    installHooks();
+    // Point the script's embedded STATUS_DIR at the temp dir.
+    const body = eventScriptBody(event).replace(/^status_dir=.*$/m, `status_dir=${JSON.stringify(dir)}`);
+    const res = spawnSync(pythonBin, ['-c', body], {
+      input: JSON.stringify({ hook_event_name: event, ...payload }),
+      env: { ...process.env, CLAUDE_IDE_SESSION_ID: SID },
+      encoding: 'utf8',
+    });
+    expect(res.status, res.stderr).toBe(0);
+  }
+
+  function ids(): string[] | null {
+    const p = path.join(dir, `${SID}.subagents`);
+    if (!realFs.existsSync(p)) return null;
+    return Object.keys(JSON.parse(realFs.readFileSync(p, 'utf8')).ids).sort();
+  }
+
+  it('registers each agent once, however often SubagentStart fires for it', () => {
+    fire('SubagentStart', { agent_id: 'a1' });
+    fire('SubagentStart', { agent_id: 'a1' });
+    fire('SubagentStart', { agent_id: 'a2' });
+    expect(ids()).toEqual(['a1', 'a2']);
+    fire('SubagentStop', { agent_id: 'a1' });
+    expect(ids()).toEqual(['a2']);
+  });
+
+  it('ignores a SubagentStop from an agent that never started (prompt suggestions, /btw)', () => {
+    fire('SubagentStart', { agent_id: 'a1' });
+    fire('SubagentStop', { agent_id: 'internal', agent_type: '' });
+    expect(ids()).toEqual(['a1']);
+  });
+
+  it('never creates the registry from PostToolUse of an unknown agent', () => {
+    fire('PostToolUse', { agent_id: 'a1', tool_name: 'Bash' });
+    expect(ids()).toBeNull();
+  });
+
+  it('carries a pre-registry {n,t} count over as placeholder ids on upgrade', () => {
+    realFs.writeFileSync(path.join(dir, `${SID}.subagents`), JSON.stringify({ n: 2, t: Date.now() }));
+    fire('SubagentStart', { agent_id: 'a1' });
+    expect(ids()).toEqual(['a1', 'legacy-0', 'legacy-1']);
+  });
+
+  it('prunes entries past the stale window when it writes', () => {
+    const old = Date.now() - 600000 - 1000;
+    realFs.writeFileSync(path.join(dir, `${SID}.subagents`), JSON.stringify({ ids: { lost: old } }));
+    fire('SubagentStart', { agent_id: 'a1' });
+    expect(ids()).toEqual(['a1']);
+  });
+
+  it('keeps entries across compaction but resets them on a new session', () => {
+    fire('SubagentStart', { agent_id: 'a1' });
+    fire('SessionStart', { source: 'compact' });
+    expect(ids()).toEqual(['a1']);
+    fire('SessionStart', { source: 'fork' });
+    expect(ids()).toEqual([]);
+  });
+
+  it('clears a background-task marker on /clear only, and never creates one', () => {
+    const bg = path.join(dir, `${SID}.background`);
+    realFs.rmSync(bg, { force: true });
+    fire('SessionStart', { source: 'clear' });
+    expect(realFs.existsSync(bg)).toBe(false);
+
+    realFs.writeFileSync(bg, JSON.stringify({ tasks: [{ type: 'shell', description: 'x' }] }));
+    for (const source of ['compact', 'startup', 'resume', 'fork']) {
+      fire('SessionStart', { source });
+      expect(JSON.parse(realFs.readFileSync(bg, 'utf8')).tasks).toHaveLength(1);
+    }
+    fire('SessionStart', { source: 'clear' });
+    expect(JSON.parse(realFs.readFileSync(bg, 'utf8'))).toEqual({ tasks: [] });
   });
 });

@@ -7,6 +7,7 @@ function sessionConfigDir(session: { profileId?: string }, providerId: ProviderI
   if (!session.profileId) return undefined;
   return appState.profiles.find((p) => p.id === session.profileId && p.providerId === providerId)?.configDir;
 }
+
 import {
   createTerminalPane,
   attachToContainer,
@@ -19,6 +20,7 @@ import {
   setPendingSystemPrompt,
   destroyTerminal,
   getTerminalInstance,
+  scheduleFitAllVisible,
 } from './terminal-pane.js';
 import {
   createInspectorPane,
@@ -145,8 +147,9 @@ let lastFocusedPane: PaneFocusMemo | null = null;
 
 /** Move DOM focus into a pane, if this render is one that has any business doing so. */
 function focusPane(project: ProjectRecord, sessionId: string): void {
-  // Don't steal focus from an active tab rename input
-  if (document.querySelector('#tab-list .tab-name input')) return;
+  // Don't steal focus from an active tab- or group-rename input; the group
+  // label deliberately has no .tab-name, so it needs its own clause.
+  if (document.querySelector('#tab-list .tab-name input, #tab-list .tab-group-name input')) return;
 
   const activeEl = document.activeElement;
   const target: PaneFocusMemo = { projectId: project.id, sessionId };
@@ -161,7 +164,17 @@ export function initSplitLayout(): void {
   appState.on('project-changed', renderLayout);
   appState.on('session-added', onSessionAdded);
   appState.on('session-removed', onSessionRemoved);
-  appState.on('session-changed', renderLayout);
+  // PA-13: metadata-only session-changed (title / CLI-id adoption) changes no
+  // layout — a full pass costs the session loop + 9 hideAll sweeps + fitAllVisible
+  // for nothing, N times per resume storm. Payload-less stays on the full path.
+  appState.on('session-changed', (data?: unknown) => {
+    const payload = data as { kind?: string; deferRender?: boolean } | undefined;
+    if (payload?.kind === 'metadata') return;
+    // S3-06: batch closes (removeAllSessions et al.) mark every per-session
+    // event `deferRender`; the batch's trailing kick renders the layout once.
+    if (payload?.deferRender) return;
+    renderLayout();
+  });
   appState.on('layout-changed', renderLayout);
 
   onUnreadChange(() => {
@@ -169,10 +182,15 @@ export function initSplitLayout(): void {
     if (project?.layout.mode === 'swarm') updateSwarmPaneStyles(project);
   });
 
-  // Refit on window resize
-  window.addEventListener('resize', () => {
-    requestAnimationFrame(fitAllVisible);
-  });
+  // Refit on window resize (row 121): COALESCED, not one fit per frame. A window
+  // drag (restore-from-maximize, Aero Snap, monitor/DPI change) fires `resize`
+  // at frame rate and the pane geometry changes every frame, so the old
+  // `requestAnimationFrame(fitAllVisible)` put ~60 SIGWINCH/s into every visible
+  // PTY — mid-write, which is what makes a TUI redraw its chrome into the grid
+  // it computed before the resize (spaced-out glyphs + a blank band). Leading
+  // edge keeps the first resize of a gesture immediate; one trailing fit lands
+  // the settled size.
+  window.addEventListener('resize', scheduleFitAllVisible);
 
   // Click delegation for swarm mode: clicking a dimmed pane makes it active
   container.addEventListener('mousedown', (e) => {
@@ -190,8 +208,15 @@ export function initSplitLayout(): void {
 }
 
 function onSessionAdded(data: unknown): void {
-  const { projectId, session } = data as { projectId: string; session: { id: string; type?: string; cliSessionId: string | null; providerId?: string; args?: string; envVars?: string; profileId?: string; cwd?: string; diffFilePath?: string; diffArea?: string; worktreePath?: string; fileReaderPath?: string; fileReaderLine?: number; browserTabUrl?: string } };
-  const project = appState.activeProject;
+  const { projectId, session } = data as { projectId: string; session: { id: string; type?: string; cliSessionId: string | null; providerId?: string; args?: string; envVars?: string; profileId?: string; cwd?: string; diffFilePath?: string; diffArea?: string; worktreePath?: string; fileReaderPath?: string; fileReaderLine?: number; browserTabUrl?: string; resumeSourceSessionId?: string } };
+  // C2R-09: every branch below builds from `project` (path, id, config dir),
+  // so reading it off appState.activeProject put a background add — board
+  // run-task, team, plan sessions — on the WRONG cwd. The payload project owns
+  // the session: the pane is created for it and stays unattached until
+  // renderLayout shows that project (the lazy loop skips sessions that already
+  // carry an instance), which keeps the eager spawn + the pending-prompt
+  // hand-off this handler also performs.
+  const project = appState.projects.find((p) => p.id === projectId) ?? appState.activeProject;
   if (!project) return;
 
   if (session.type === 'file-reader') {
@@ -222,7 +247,7 @@ function onSessionAdded(data: unknown): void {
     // Create and spawn immediately
     const cliProviderId = (session.providerId as ProviderId) || 'claude';
     const configDir = sessionConfigDir(session, cliProviderId);
-    createTerminalPane(session.id, project.path, session.cliSessionId, !!session.cliSessionId, session.args || '', cliProviderId, project.id, session.envVars || '', configDir);
+    createTerminalPane(session.id, project.path, session.cliSessionId, !!session.cliSessionId, session.args || '', cliProviderId, project.id, session.envVars || '', configDir, session.resumeSourceSessionId);
     const pending = appState.consumePendingInitialPrompt(project.id, session.id);
     if (pending) {
       setPendingPrompt(session.id, pending);
@@ -242,7 +267,7 @@ function onSessionAdded(data: unknown): void {
 }
 
 function onSessionRemoved(data: unknown): void {
-  const { sessionId } = data as { projectId: string; sessionId: string };
+  const { sessionId, deferRender } = data as { projectId: string; sessionId: string; deferRender?: boolean };
   if (getFileReaderInstance(sessionId)) {
     destroyFileReaderPane(sessionId);
   } else if (getFileViewerInstance(sessionId)) {
@@ -263,7 +288,9 @@ function onSessionRemoved(data: unknown): void {
   } else {
     destroyTerminal(sessionId);
   }
-  renderLayout();
+  // Project removal (state.removeProject) emits `deferRender` per session; the layout
+  // renders once for the batch on the following `project-changed`.
+  if (!deferRender) renderLayout();
 }
 
 export function renderLayout(): void {
@@ -326,7 +353,7 @@ export function renderLayout(): void {
       if (!getTerminalInstance(session.id)) {
         const cliProviderId = session.providerId || 'claude';
         const configDir = sessionConfigDir(session, cliProviderId);
-        createTerminalPane(session.id, project.path, session.cliSessionId, !!session.cliSessionId, session.args || '', cliProviderId, project.id, session.envVars || '', configDir);
+        createTerminalPane(session.id, project.path, session.cliSessionId, !!session.cliSessionId, session.args || '', cliProviderId, project.id, session.envVars || '', configDir, session.resumeSourceSessionId);
       }
     }
   }
@@ -570,6 +597,7 @@ function showEmptyState(project: ProjectRecord | undefined): void {
 
     const cta = document.createElement('button');
     cta.className = 'btn-primary empty-state-cta';
+    // pi-lens-ignore: no-inner-html
     cta.innerHTML = `${plusIcon}<span>Start a session</span>`;
     cta.addEventListener('click', () => quickNewSession());
 

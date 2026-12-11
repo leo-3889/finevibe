@@ -33,10 +33,77 @@ interface GuestPeer {
   mode: ShareMode | null;
   connected: boolean;
   authenticated: boolean;
+  authTimeout: ReturnType<typeof setTimeout> | null;
+  // C5R-02: grace window after a transient ICE 'disconnected' (see ICE_GRACE).
+  iceGraceTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/** Terminal geometry a host may ask for; anything outside is dropped. */
+export const MAX_REMOTE_COLS = 1000;
+export const MAX_REMOTE_ROWS = 500;
+/** Display cap on the host-chosen session name. */
+export const MAX_REMOTE_SESSION_NAME = 200;
+
+const isDim = (v: unknown, max: number): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= max;
+
+/**
+ * OPEN-57: the host is a remote peer, so every frame it sends is untrusted
+ * input (the host already validates its own inbound leg, peer-host.ts). Shape-
+ * check one parsed message and return it typed, or null to drop it: a bad
+ * `cols`/`rows` reached `terminal.resize`, a non-string `challenge` threw in
+ * `hexToBytes` outside any try, and a non-string payload reached xterm.
+ */
+export function parseHostMessage(raw: unknown): ShareMessage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  switch (m.type) {
+    case 'auth-challenge':
+      return typeof m.challenge === 'string' && /^(?:[0-9a-fA-F]{2}){1,128}$/.test(m.challenge)
+        ? { type: 'auth-challenge', challenge: m.challenge }
+        : null;
+    case 'auth-result':
+      if (typeof m.ok !== 'boolean') return null;
+      return { type: 'auth-result', ok: m.ok, reason: typeof m.reason === 'string' ? m.reason.slice(0, 200) : undefined };
+    case 'init':
+      if (typeof m.scrollback !== 'string' || (m.mode !== 'readonly' && m.mode !== 'readwrite')) return null;
+      if (!isDim(m.cols, MAX_REMOTE_COLS) || !isDim(m.rows, MAX_REMOTE_ROWS)) return null;
+      return {
+        type: 'init',
+        scrollback: m.scrollback,
+        mode: m.mode,
+        cols: m.cols,
+        rows: m.rows,
+        sessionName: typeof m.sessionName === 'string' ? m.sessionName.slice(0, MAX_REMOTE_SESSION_NAME) : '',
+      };
+    case 'data':
+      return typeof m.payload === 'string' ? { type: 'data', payload: m.payload } : null;
+    case 'resize':
+      return isDim(m.cols, MAX_REMOTE_COLS) && isDim(m.rows, MAX_REMOTE_ROWS)
+        ? { type: 'resize', cols: m.cols, rows: m.rows }
+        : null;
+    case 'end':
+    case 'ping':
+      return { type: m.type };
+    default:
+      return null;
+  }
 }
 
 const guestPeers = new Map<string, GuestPeer>();
 let guestIdCounter = 0;
+
+// Host parity (peer-host.ts AUTH_TIMEOUT): a join whose handshake stalls
+// after the data channel opens — auth-challenge/auth-result never arrive
+// because the host abandoned it — has no ICE `disconnected` to reclaim it,
+// so an abandoned join would keep a live RTCPeerConnection and a
+// pendingJoinHandles entry until app quit.
+const AUTH_TIMEOUT = 10_000;
+// Host parity (peer-host.ts ICE_GRACE): a bare ICE 'disconnected' is
+// transient in Chromium and self-recovers in seconds; tearing down on the
+// first one permanently killed live authenticated joins. 'failed' is
+// terminal and tears down immediately.
+const ICE_GRACE = 15_000;
 
 export function joinShare(offer: string, passphrase: string): { guestId: string; handle: JoinHandle } {
   const keyError = validateShareKey(passphrase);
@@ -59,6 +126,8 @@ export function joinShare(offer: string, passphrase: string): { guestId: string;
     mode: null,
     connected: false,
     authenticated: false,
+    authTimeout: null,
+    iceGraceTimer: null,
   };
 
   guestPeers.set(guestId, guestPeer);
@@ -69,26 +138,47 @@ export function joinShare(offer: string, passphrase: string): { guestId: string;
 
     dc.onopen = () => {
       guestPeer.connected = true;
+      // Handshake deadline: the channel opened, so the host accepted our
+      // answer — if no valid auth-result ever arrives the join is abandoned;
+      // tear it down (closes the RTCPeerConnection and fires disconnectedCbs,
+      // which reclaims the share-manager pendingJoinHandles entry).
+      guestPeer.authTimeout = setTimeout(() => {
+        guestPeer.authTimeout = null;
+        if (!guestPeer.authenticated) {
+          authFailedCb?.('Authentication timed out');
+          handleDisconnect();
+        }
+      }, AUTH_TIMEOUT);
     };
 
     dc.onmessage = (msgEvent: MessageEvent) => {
-      let msg: ShareMessage;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(msgEvent.data);
+        parsed = typeof msgEvent.data === 'string' ? JSON.parse(msgEvent.data) : null;
       } catch {
         return;
       }
+      const msg = parseHostMessage(parsed);
+      if (!msg) return;
 
       // Auth handshake messages
       if (msg.type === 'auth-challenge') {
         const challengeBytes = hexToBytes(msg.challenge);
-        computeChallengeResponse(challengeBytes, passphrase).then((response) => {
-          sendMessage(dc, { type: 'auth-response', response });
-        });
+        computeChallengeResponse(challengeBytes, passphrase)
+          .then((response) => {
+            sendMessage(dc, { type: 'auth-response', response });
+          })
+          // A failed digest or a closed channel ends the join instead of an
+          // unhandled rejection; the auth timeout would only fire 10 s later.
+          .catch(() => handleDisconnect());
         return;
       }
 
       if (msg.type === 'auth-result') {
+        if (guestPeer.authTimeout) {
+          clearTimeout(guestPeer.authTimeout);
+          guestPeer.authTimeout = null;
+        }
         if (msg.ok) {
           guestPeer.authenticated = true;
         } else {
@@ -146,8 +236,22 @@ export function joinShare(offer: string, passphrase: string): { guestId: string;
   };
 
   pc.oniceconnectionstatechange = () => {
-    if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+    if (pc.iceConnectionState === 'failed') {
       handleDisconnect();
+    } else if (pc.iceConnectionState === 'disconnected') {
+      // C5R-02: give Chromium's ICE self-recovery the grace window; if no
+      // 'connected'/'completed' arrives before it expires, the host is gone.
+      if (!guestPeer.iceGraceTimer) {
+        guestPeer.iceGraceTimer = setTimeout(() => {
+          guestPeer.iceGraceTimer = null;
+          handleDisconnect();
+        }, ICE_GRACE);
+      }
+    } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      if (guestPeer.iceGraceTimer) {
+        clearTimeout(guestPeer.iceGraceTimer);
+        guestPeer.iceGraceTimer = null;
+      }
     }
   };
 
@@ -194,6 +298,14 @@ export function joinShare(offer: string, passphrase: string): { guestId: string;
 function disconnectGuest(guestId: string): void {
   const guestPeer = guestPeers.get(guestId);
   if (!guestPeer) return;
+  if (guestPeer.authTimeout) {
+    clearTimeout(guestPeer.authTimeout);
+    guestPeer.authTimeout = null;
+  }
+  if (guestPeer.iceGraceTimer) {
+    clearTimeout(guestPeer.iceGraceTimer);
+    guestPeer.iceGraceTimer = null;
+  }
   if (guestPeer.dc) guestPeer.dc.close();
   guestPeer.pc.close();
   cleanupGuest(guestId);

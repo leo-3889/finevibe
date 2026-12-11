@@ -4,13 +4,14 @@ import { homedir } from 'os';
 import { STATUS_DIR, getStatusLineScriptPath } from './hook-status';
 import { canonicalPath, readJsonSafe, readDirSafe } from './fs-utils';
 import { getKnownProjectPaths, loadState } from './store';
-import { statusCmd as mkStatusCmd, stopStatusCmd as mkStopStatusCmd, captureSessionIdCmd as mkCaptureSessionIdCmd, captureToolFailureCmd as mkCaptureToolFailureCmd, installEventScript, wrapPythonHookCmd, installHookScripts } from './hook-commands';
+import { statusCmd as mkStatusCmd, stopStatusCmd as mkStopStatusCmd, captureSessionIdCmd as mkCaptureSessionIdCmd, captureToolFailureCmd as mkCaptureToolFailureCmd, installEventScript, wrapPythonHookCmd, installHookScripts, shQuote, STOP_STALE_MS } from './hook-commands';
 import { parseFrontmatter } from './frontmatter';
 import { getSupportedHookEvents as computeSupportedHookEvents } from './claude-hook-versions';
 import { getClaudeVersion } from './providers/claude-version';
 import { resolveBinary } from './providers/resolve-binary';
 import { TOKEN_TRUNCATION_KEY, TOKEN_TRUNCATION_SENTINEL } from '../shared/constants';
-import { pyLiteral } from '../shared/python';
+import { pyLiteral, STDIN_UTF8_GUARD } from '../shared/python';
+import { isWin } from './platform';
 import type { McpServer, Agent, Skill, Command, ClaudeConfig, InspectorEvent, InspectorEventType } from '../shared/types';
 
 export type { McpServer, Agent, Skill, Command, ClaudeConfig } from '../shared/types';
@@ -208,7 +209,10 @@ const INSPECTOR_FIELD_MAX_CHARS = 2000;
 /** Per-hook timeout (seconds) requested for SessionEnd. See its use site. */
 const SESSION_END_TIMEOUT_SEC = 5;
 
-export const HOOK_MARKER = '# vibeyard-hook';
+/** Built-in tools that always wait on the user; see the PreToolUse status hook in installHooksOnly. */
+export const USER_INTERACTION_TOOLS_MATCHER = 'AskUserQuestion|ExitPlanMode';
+
+export const HOOK_MARKER = '# finevibe-hook';
 
 /** The default Claude config dir (~/.claude). Profiles override this via CLAUDE_CONFIG_DIR. */
 export function defaultClaudeDir(): string {
@@ -250,20 +254,55 @@ function isIdeHook(h: HookHandler): boolean {
 }
 
 /**
+ * Read a JSON config file the caller is about to rewrite, and tell the two
+ * very different states apart: `null` means the file is missing (legitimate —
+ * the caller starts fresh), a throw means the file exists and cannot be
+ * understood.
+ *
+ * P1-18: `readJsonSafe` answers `null` for a missing file, a syntax-broken
+ * file and an unreadable file alike, and every installer here persists what it
+ * read (`{ ...settings, hooks }` -> writeSettings). Collapsing a truncation, a
+ * disk-full partial write or a hand-edit typo into "empty" rewrote the user's
+ * settings.json as hooks + statusLine only — `model`, `env`, `mcpServers`,
+ * `enabledPlugins` gone, no warning, nothing to recover them. So only ENOENT
+ * starts fresh; every other failure aborts the install and leaves the file
+ * untouched, the guard gemini-hooks.ts already carries.
+ */
+function readJsonForRewrite(filePath: string): Record<string, unknown> | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw new Error(`${filePath} could not be read; refusing to overwrite it`, { cause: err });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`${filePath} is not valid JSON; refusing to overwrite a corrupt config`, { cause: err });
+  }
+  // `[1,2]`, `"x"`, `null`: every caller spreads this value into an object,
+  // which turns an array into indexed keys and a scalar into `{}` — the same
+  // silent loss, so treat it as corrupt.
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${filePath} is not a JSON object; refusing to overwrite it`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
  * Read and clean Claude settings, returning the settings object and cleaned hooks.
+ * Throws when settings.json exists but cannot be understood: callers persist
+ * what this returns, so a corrupt file must stop the install (P1-18).
  */
 function prepareSettings(configDir: string = defaultClaudeDir()): { settings: Record<string, unknown>; cleaned: HooksConfig } {
   const settingsPath = path.join(configDir, 'settings.json');
-  let settings: Record<string, unknown> = {};
-  try {
-    settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-  } catch {
-    // File may not exist yet
-  }
+  const settings = readJsonForRewrite(settingsPath) ?? {};
 
   const existingHooks: HooksConfig = (settings.hooks ?? {}) as HooksConfig;
 
-  // Remove any previously-installed vibeyard hooks from all event types
+  // Remove any previously-installed finevibe hooks from all event types
   const cleaned: HooksConfig = {};
   for (const [event, matchers] of Object.entries(existingHooks)) {
     const filteredMatchers = matchers
@@ -281,43 +320,62 @@ function prepareSettings(configDir: string = defaultClaudeDir()): { settings: Re
 }
 
 /**
- * Write settings.json atomically, mirroring store.ts writeStateAtomically:
+ * Write a user config file (settings.json, .claude.json) atomically,
+ * mirroring store.ts writeStateAtomically:
  * payload -> sibling .tmp -> fsync -> rename. A plain writeFileSync can die
  * mid-write (crash, power loss) and leave a truncated settings.json; Claude
  * Code would then read - and rewrite - a half-written config, silently
  * losing the user's hooks. fsync before the rename matters: renaming an
  * unflushed temp file re-creates the same truncation window on crash.
+ * P2-18: the MCP config writers route through here too — a crash mid-write
+ * used to leave a .claude.json holding only the server being added, and the
+ * next read collapsed it into every other server's definition.
  */
-function writeSettingsAtomically(settingsPath: string, payload: string): void {
+function writeJsonAtomically(targetPath: string, payload: string): void {
   // The temp file sits next to the target so the rename stays on one
   // filesystem (the atomicity guarantee).
-  const tmpFile = settingsPath + '.tmp';
+  const tmpFile = targetPath + '.tmp';
   const buf = Buffer.from(payload, 'utf-8');
-  const fd = fs.openSync(tmpFile, 'w');
+  // OPEN-54: the rename replaces the target's inode, so the tmp's mode is the
+  // file's mode afterwards. Opened with the default 0o666 & umask, a private
+  // 0600 `.claude.json` (MCP env values, tokens) came back group/world
+  // readable on POSIX. Keep the target's permission bits; a new file starts
+  // private. (Windows ignores all but the read-only bit.)
+  let mode = 0o600;
+  try { mode = fs.statSync(targetPath).mode & 0o777; } catch { /* new file */ }
+  const fd = fs.openSync(tmpFile, 'w', mode);
   try {
-    // fs.writeSync reports how many bytes it wrote and a single call is
-    // allowed to stop short; keep writing from the offset it stopped at.
-    // A descriptor that stops making progress aborts the write, so a
-    // partial payload never reaches the rename.
-    let offset = 0;
-    while (offset < buf.length) {
-      const written = fs.writeSync(fd, buf, offset);
-      if (written <= 0) {
-        throw new Error(`settings write stalled at ${offset}/${buf.length} bytes`);
+    try {
+      // openSync's mode is masked by the umask; set the exact bits.
+      fs.fchmodSync(fd, mode);
+      // fs.writeSync reports how many bytes it wrote and a single call is
+      // allowed to stop short; keep writing from the offset it stopped at.
+      // A descriptor that stops making progress aborts the write, so a
+      // partial payload never reaches the rename.
+      let offset = 0;
+      while (offset < buf.length) {
+        const written = fs.writeSync(fd, buf, offset);
+        if (written <= 0) {
+          throw new Error(`settings write stalled at ${offset}/${buf.length} bytes`);
+        }
+        offset += written;
       }
-      offset += written;
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
     }
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    fs.renameSync(tmpFile, targetPath);
+  } catch (err) {
+    // A failed write must not leave a half-written `<target>.tmp` behind.
+    try { fs.unlinkSync(tmpFile); } catch { /* never created or already renamed */ }
+    throw err;
   }
-  fs.renameSync(tmpFile, settingsPath);
 }
 
 function writeSettings(settings: Record<string, unknown>, configDir: string = defaultClaudeDir()): void {
   const settingsPath = path.join(configDir, 'settings.json');
   fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-  writeSettingsAtomically(settingsPath, JSON.stringify(settings, null, 2) + '\n');
+  writeJsonAtomically(settingsPath, JSON.stringify(settings, null, 2) + '\n');
 }
 
 /**
@@ -328,6 +386,17 @@ export function installHooksOnly(configDir: string = defaultClaudeDir()): void {
   const { settings, cleaned } = prepareSettings(configDir);
 
   const supportedEvents = getSupportedHookEvents();
+
+  // P1-13 fail-closed: an empty supported set is the version probe's
+  // "undetectable" signal (a 3 s timeout on `claude --version`, an
+  // unrecognized build) — NOT a CLI that supports no hook events. Writing in
+  // that state is destructive: prepareSettings above already stripped every
+  // FineVibe command from `cleaned` and the loops below add none back, so one
+  // slow probe silently deletes the user's installed hooks and every Claude
+  // session runs with zero status events. Leave settings.json untouched: the
+  // settings guard reports the hooks 'missing', and the next install retries
+  // the probe (P2-53 makes a failed probe retryable).
+  if (supportedEvents.size === 0) return;
 
   installHookScripts();
 
@@ -350,62 +419,94 @@ export function installHooksOnly(configDir: string = defaultClaudeDir()): void {
   // Hook to capture inspector events (tool names, cost snapshots, timestamps) into a JSONL log.
   // Each hook event appends one JSON line to STATUS_DIR/{sessionId}.events
   const captureEventCmd = (hookEvent: string, eventType: string) => {
-    // In-flight subagent counter mutation, injected ONLY into the scripts for
-    // the four events that affect it. All subagents share the parent's
+    // In-flight subagent registry, injected ONLY into the scripts for the four
+    // events that affect it. All subagents share the parent's
     // CLAUDE_IDE_SESSION_ID, so a single <sid>.subagents file tracks the whole
     // session.
     //
     // FALLBACK. Claude Code now reports in-flight work directly on the Stop
     // payload as `background_tasks`, and stop_status_writer.py prefers it — but
-    // consults this counter whenever that payload reports nothing holding, i.e.
+    // consults this registry whenever that payload reports nothing holding, i.e.
     // an empty *or* absent `background_tasks`. An empty array is not proof of an
     // idle session (see the stop_status_writer.py comment in hook-commands.ts),
-    // so the counter still has to be maintained on every CLI version.
+    // so the registry still has to be maintained on every CLI version.
+    //
+    // A SET of agent ids, not a counter. SubagentStart/SubagentStop stopped
+    // pairing up: SubagentStart also fires when a subagent is resumed and each
+    // time an in-process teammate handles a new message (a counter over-counts
+    // → late completion), and SubagentStop also fires for Claude Code's own
+    // internal agents — prompt suggestions, /btw — that never fired a start (a
+    // counter under-counts → completion mid-orchestration). Keyed by agent_id, a
+    // repeated start is idempotent and an unknown stop is a no-op. Each id
+    // carries its own last-seen time so one hung entry ages out alone.
     //
     // The read-modify-write is NOT locked: parallel subagent lifecycle hooks
-    // are separate processes and can race, so the counter may transiently
-    // drift. That is tolerated by design — the renderer arms a completion
+    // are separate processes and can race, so an entry may transiently be lost
+    // or linger. That is tolerated by design — the renderer arms a completion
     // backstop whenever a Stop resolves to 'working' (see session-activity.ts),
-    // so an over-count can never wedge the session and an under-count degrades
-    // to at worst a single stale over-notification.
-    let counterSnippet = '';
-    if (hookEvent === 'SubagentStart' || hookEvent === 'SubagentStop') {
-      const op = hookEvent === 'SubagentStart' ? 'n=n+1' : 'n=max(0,n-1)';
-      counterSnippet = `
-_sf=os.path.join(status_dir,sid+".subagents")
-n=0
-try:
- with open(_sf) as _f:
-  n=int(json.load(_f).get("n",0))
-except:
- pass
-${op}
-with open(_sf,"w") as _f:
- json.dump({"n":n,"t":int(time.time()*1000)},_f)`;
-    } else if (hookEvent === 'SessionStart') {
-      // Reset the counter for a genuinely new/resumed session. Skip auto-compact
-      // (source=="compact"), which fires SessionStart mid-turn and would drop a
-      // live in-flight count, causing a premature completion.
-      counterSnippet = `
-if d.get("source")!="compact":
+    // and a lingering entry ages out after STOP_STALE_MS.
+    // One shape for the three per-agent mutations: load the registry, run a
+    // one-line `body` that sets `_dirty` when it changed something, and save.
+    // A pre-registry {"n":count,"t":ms} file (written by the previous version)
+    // is carried over as placeholder ids, so an upgrade mid-orchestration cannot
+    // drop a live count; no SubagentStop matches them, so they simply age out.
+    // Entries past STOP_STALE_MS are pruned on every write — the Stop writer
+    // already ignores them, and a lost SubagentStop must not grow the file for
+    // the rest of the session.
+    const withRegistry = (body: string) => `
+_a=d.get("agent_id")
+if _a:
+ _a=str(_a)
  _sf=os.path.join(status_dir,sid+".subagents")
- with open(_sf,"w") as _f:
-  json.dump({"n":0,"t":int(time.time()*1000)},_f)`;
-    } else if (hookEvent === 'PostToolUse') {
-      // A subagent's tool activity keeps the counter timestamp fresh so a
-      // slow-but-active subagent never trips the Stop writer's staleness guard.
-      // Never create a counter file for a plain (non-subagent) session.
-      counterSnippet = `
-if d.get("agent_id"):
- _sf=os.path.join(status_dir,sid+".subagents")
+ _now=int(time.time()*1000)
  try:
   with open(_sf) as _f:
    _c=json.load(_f)
-  _c["t"]=int(time.time()*1000)
-  with open(_sf,"w") as _f:
-   json.dump(_c,_f)
+  _ids=_c.get("ids")
+  if not isinstance(_ids,dict):
+   _ids={"legacy-%d"%_i:int(_c.get("t",0)) for _i in range(int(_c.get("n",0)))}
  except:
-  pass`;
+  _ids={}
+ _dirty=False
+ ${body}
+ if _dirty:
+  _ids={_k:_v for _k,_v in _ids.items() if _now-int(_v)<${STOP_STALE_MS}}
+  with open(_sf,"w") as _f:
+   json.dump({"ids":_ids},_f)`;
+    let counterSnippet = '';
+    if (hookEvent === 'SubagentStart') {
+      counterSnippet = withRegistry('_ids[_a]=_now;_dirty=True');
+    } else if (hookEvent === 'SubagentStop') {
+      // Pop only an id we saw start; an internal agent's stop is a no-op.
+      counterSnippet = withRegistry('_dirty=_ids.pop(_a,None) is not None');
+    } else if (hookEvent === 'PostToolUse') {
+      // A subagent's tool activity keeps its entry fresh so a slow-but-active
+      // subagent never trips the Stop writer's staleness guard. Only refreshes
+      // an id already registered — never creates the file for a plain session.
+      counterSnippet = withRegistry('_dirty=_a in _ids\n if _dirty: _ids[_a]=_now');
+    } else if (hookEvent === 'SessionStart') {
+      // Reset the registry for a genuinely new/resumed/forked session. Skip
+      // compaction (source=="compact"), which fires SessionStart mid-turn and
+      // would drop live in-flight entries, causing a premature completion.
+      // /clear starts over, so it also empties the background-task marker. A
+      // fresh process needs nothing (cleanupSessionStatus deletes the file on
+      // PTY exit), and a resume or fork may keep the process's tasks, so those
+      // wait for the next Stop. Atomic and change-only, like the Stop writer.
+      counterSnippet = `
+if d.get("source")!="compact":
+ with open(os.path.join(status_dir,sid+".subagents"),"w") as _f:
+  json.dump({"ids":{}},_f)
+if d.get("source")=="clear":
+ _bp=os.path.join(status_dir,sid+".background")
+ try:
+  with open(_bp) as _f:
+   _stale=_f.read()!=json.dumps({"tasks":[]})
+ except:
+  _stale=False
+ if _stale:
+  with open(_bp+".tmp","w") as _f:
+   json.dump({"tasks":[]},_f)
+  os.replace(_bp+".tmp",_bp)`;
     }
     // An oversized Read no longer fails: Claude Code truncates it and returns a
     // successful PostToolUse flagged with TOKEN_TRUNCATION_KEY. Detect that one
@@ -426,7 +527,7 @@ if tn=="Read":
   json.dump({"tool_name":tn,"tool_input":d.get("tool_input",{}),"error":_msg},open(os.path.join(status_dir,sid+"-"+sfx+".toolfailure"),"w"))` : '';
 
     const pyCode = `import sys,json,os,time
-try:
+${STDIN_UTF8_GUARD}try:
  d=json.load(sys.stdin)
 except:
  sys.exit(0)
@@ -485,6 +586,10 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
     Stop: 'completed',
     StopFailure: 'waiting',
     PermissionRequest: 'input',
+    // An MCP server's form or URL prompt blocks the turn on the user exactly
+    // like a permission prompt does, but fires no PermissionRequest.
+    Elicitation: 'input',
+    ElicitationResult: 'working',
   };
 
   const eventTypeMap: Record<string, InspectorEventType> = {
@@ -495,6 +600,8 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
     Stop: 'stop',
     StopFailure: 'stop_failure',
     PermissionRequest: 'permission_request',
+    Elicitation: 'elicitation',
+    ElicitationResult: 'elicitation_result',
   };
 
   for (const [event, status] of Object.entries(ideEvents)) {
@@ -523,6 +630,19 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
     cleaned[event] = existing;
   }
 
+  // AskUserQuestion and ExitPlanMode always stop for the user, in every
+  // permission mode, but the docs don't promise a PermissionRequest for them
+  // (in bypassPermissions/auto mode nothing else would flip the session to
+  // 'input'). A matcher-scoped status writer on PreToolUse covers that without
+  // reading stdin; when PermissionRequest does fire too, both write 'input'.
+  // The answer lands as the tool's PostToolUse, which flips back to 'working'.
+  if (supportedEvents.has('PreToolUse')) {
+    (cleaned.PreToolUse ??= []).push({
+      matcher: USER_INTERACTION_TOOLS_MATCHER,
+      hooks: [{ type: 'command', command: statusCmd('PreToolUse', 'input') }],
+    });
+  }
+
   // Inspector-only hooks: log to .events file without changing session status
   const inspectorOnlyEvents: Record<string, InspectorEventType> = {
     PreToolUse: 'pre_tool_use',
@@ -542,8 +662,6 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
     CwdChanged: 'cwd_changed',
     FileChanged: 'file_changed',
     ConfigChange: 'config_change',
-    Elicitation: 'elicitation',
-    ElicitationResult: 'elicitation_result',
     InstructionsLoaded: 'instructions_loaded',
     TeammateIdle: 'teammate_idle',
   };
@@ -572,16 +690,21 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
  */
 export function installStatusLine(configDir: string = defaultClaudeDir()): void {
   const settingsPath = path.join(configDir, 'settings.json');
-  let settings: Record<string, unknown> = {};
-  try {
-    settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-  } catch {
-    // File may not exist yet
-  }
+  // P1-18: a corrupt settings.json aborts here. The write below persists
+  // this object, so collapsing the read failure would replace the user's
+  // whole config with a statusLine-only file.
+  const settings = readJsonForRewrite(settingsPath) ?? {};
 
+  // Claude Code runs the statusLine command through a shell, so the raw
+  // path broke on the first space — `/Users/John Smith/.finevibe/...` and
+  // every `C:\Users\...`-style install under a spaced profile name failed
+  // to launch the script at all (cost/context/title silently dead). Same
+  // quoting conventions as hook commands: POSIX single-quote escaping via
+  // shQuote, cmd.exe double quotes.
+  const scriptPath = getStatusLineScriptPath();
   settings.statusLine = {
     type: 'command',
-    command: getStatusLineScriptPath(),
+    command: isWin ? `"${scriptPath}"` : shQuote(scriptPath),
   };
 
   writeSettings(settings, configDir);
@@ -639,6 +762,9 @@ function readManagedMcpServers(): McpServer[] {
 
   const servers: McpServer[] = [];
   for (const [name, config] of Object.entries(json.mcpServers as Record<string, unknown>)) {
+    // OPEN-54: a `null`/non-object entry in the admin-managed file threw at
+    // `cfg.url` and emptied the whole listing; skip just that entry.
+    if (!config || typeof config !== 'object') continue;
     const cfg = config as Record<string, unknown>;
     const url = (cfg.url as string) || (cfg.command as string) || '';
     servers.push({ name, url, status: 'configured', scope: 'user', filePath: managedPath });
@@ -651,7 +777,11 @@ export type McpServerConfig =
   | { url: string };
 
 /**
- * The config dirs the app itself hands out as a CLI config root. `configDir`
+ * The config dirs the app itself hands out as a CLI config root. Shared gate:
+ * `mcp:addServer` enforces it on its WRITE target, and the transcript READ
+ * paths (claude-provider.getTranscriptPath, the pi/omp session-tree scans)
+ * enforce it on renderer-supplied configDir too (P2-113).
+ * `configDir`
  * arrives verbatim from the mcp:* IPC args and the write target is derived
  * from it, so an unvalidated value is an arbitrary-file-write sink: whatever
  * `<dir>/.claude.json` it names is read back as the MCP config of the next
@@ -662,7 +792,7 @@ export type McpServerConfig =
  * same dir with other casing, separators or a junction, and `path.resolve`
  * normalizes none of those.
  */
-function isManagedMcpConfigDir(configDir: string): boolean {
+export function isManagedMcpConfigDir(configDir: string): boolean {
   const target = canonicalPath(configDir);
   const roots = [
     ...(loadState().profiles ?? []).map((p) => p.configDir),
@@ -695,7 +825,11 @@ export function addMcpServer(
   const filePath = configDir
     ? path.join(configDir, '.claude.json')
     : path.join(homedir(), '.claude.json');
-  const json = readJsonSafe(filePath) ?? {};
+  // P1-18 / P2-18: a corrupt .claude.json is not an empty one. The write
+  // below persists this object, so collapsing a parse error into `{}` would
+  // leave a config holding only the new server — every other MCP definition
+  // and its env secrets gone. Only a missing file starts fresh.
+  const json = readJsonForRewrite(filePath) ?? {};
 
   if (scope === 'project' && projectPath) {
     const projects = (json.projects ?? {}) as Record<string, Record<string, unknown>>;
@@ -711,7 +845,7 @@ export function addMcpServer(
     json.mcpServers = servers;
   }
 
-  fs.writeFileSync(filePath, JSON.stringify(json, null, 2) + '\n');
+  writeJsonAtomically(filePath, JSON.stringify(json, null, 2) + '\n');
 }
 
 /**
@@ -753,7 +887,11 @@ export function removeMcpServer(
   if (!allowed.some((allowedPath) => canonicalPath(allowedPath) === target)) {
     throw new Error(`Not a writable MCP config path: ${JSON.stringify(filePath)}`);
   }
-  const json = readJsonSafe(filePath);
+  // Strict read (P1-18): a missing file has nothing to delete, so the
+  // no-op return stands. A corrupt file throws instead of returning, so a
+  // deletion never reports success while the write below persists a
+  // `{}`-collapsed config over the user's servers.
+  const json = readJsonForRewrite(filePath);
   if (!json) return;
 
   if (scope === 'project' && projectPath) {
@@ -770,7 +908,7 @@ export function removeMcpServer(
     }
   }
 
-  fs.writeFileSync(filePath, JSON.stringify(json, null, 2) + '\n');
+  writeJsonAtomically(filePath, JSON.stringify(json, null, 2) + '\n');
 }
 
 export async function getClaudeConfig(projectPath: string, configDir?: string): Promise<ClaudeConfig> {

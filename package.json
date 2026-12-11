@@ -1,22 +1,28 @@
 {
-  "name": "vibeyard",
-  "version": "0.3.9-dev",
+  "name": "finevibe",
+  "version": "4.0.1",
   "description": "A terminal-centric IDE for AI-powered CLI tools, built on Electron",
   "author": {
-    "name": "Eliran Tutia",
-    "email": "elirantutia@gmail.com"
+    "name": "leo-3889",
+    "email": "1493911+leo-3889@users.noreply.github.com"
   },
+  "contributors": [
+    {
+      "name": "Eliran Tutia",
+      "email": "elirantutia@gmail.com"
+    }
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/elirantutia/vibeyard.git"
+    "url": "https://github.com/leo-3889/finevibe.git"
   },
-  "homepage": "https://github.com/elirantutia/vibeyard",
+  "homepage": "https://github.com/leo-3889/finevibe",
   "bugs": {
-    "url": "https://github.com/elirantutia/vibeyard/issues"
+    "url": "https://github.com/leo-3889/finevibe/issues"
   },
   "bin": {
-    "vibeyard": "bin/vibeyard.js"
+    "finevibe": "bin/finevibe.js"
   },
   "keywords": [
     "electron",
@@ -37,27 +43,47 @@
   },
   "main": "./dist/main/main/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.main.json && tsc -p tsconfig.preload.json && npm run build:renderer && npm run copy-assets",
-    "build:renderer": "esbuild src/renderer/index.ts --bundle --outfile=dist/renderer/index.js --platform=browser --format=iife --target=es2022 --sourcemap --loader:.ts=ts",
+    "docs:check": "node dev/audit/pointer-check.js docs",
+    "build": "npm run build:core && npm run build:renderer && npm run copy-assets",
+    "build:core": "tsc -p tsconfig.main.json && tsc -p tsconfig.preload.json",
+    "build:renderer": "node scripts/build-renderer.mjs",
+    "dev:renderer": "node scripts/build-renderer.mjs --dev",
     "copy-assets": "node scripts/copy-assets.js",
+    "icons": "node scripts/build-icons.mjs",
+    "prestart": "node scripts/require-built.js",
     "start": "npm run build && electron .",
-    "dev": "npm run build && electron .",
-    "postinstall": "node -e \"try{require('electron-builder/package.json');require('child_process').execSync('electron-builder install-app-deps',{stdio:'inherit'})}catch{}\"",
-    "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder",
+    "predev": "node scripts/require-built.js",
+    "dev": "npm run build:core && npm run dev:renderer && npm run copy-assets && electron .",
+    "postinstall": "node -e \"try{require('electron-builder/package.json');require('child_process').execSync('electron-builder install-app-deps',{stdio:'inherit'})}catch(e){console.warn('postinstall: electron-builder install-app-deps skipped/failed:',e.message)}\"",
+    "pack": "npm run build && npm run icons && electron-builder --dir",
+    "dist": "npm run build && npm run icons && electron-builder",
+    "win:stamp": "node scripts/edit-win-exe.mjs",
+    "win:verify": "node scripts/verify-win-exe.mjs",
+    "win:verify:native": "node scripts/verify-win-exe.mjs out/win-unpacked",
+    "win:verify:setup": "node -e \"const {readdirSync}=require('fs'),{execFileSync}=require('child_process');const names=readdirSync('out').filter(n=>/^FineVibe-Setup-.*\\.exe$/.test(n));if(!names.length){console.error('no FineVibe-Setup-*.exe in out/ - the nsis leg produced nothing');process.exit(1)}for(const n of names)execFileSync(process.execPath,['scripts/verify-win-exe.mjs','out/'+n],{stdio:'inherit'})\"",
+    "dist:win:local": "node scripts/clean-win-artifacts.mjs && npm run build && npm run icons && npx electron-builder --win dir --x64 --publish never --config.npmRebuild=false --config.win.signAndEditExecutable=false && npm run win:verify:native && npm run win:stamp && npm run win:verify && npx electron-builder --win nsis zip --prepackaged out/win-unpacked --x64 --publish never --config.npmRebuild=false --config.win.signAndEditExecutable=false && npm run win:verify:setup && node -e \"require('fs').rmSync('out/win-unpacked',{recursive:true,force:true})\"",
+    "clean": "node -e \"const fs=require('fs');for(const p of ['dist','out','coverage'])fs.rmSync(p,{recursive:true,force:true});for(const f of fs.readdirSync('.').filter(f=>f.endsWith('.tsbuildinfo')))fs.rmSync(f)\"",
+    "clean:caches": "node scripts/clean-caches.js",
+    "prepare": "git config core.hooksPath .githooks || true",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "typecheck": "tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.main-tests.json"
   },
   "build": {
-    "appId": "com.vibeyard.app",
-    "productName": "Vibeyard",
-    "icon": "build/icon.png",
+    "appId": "com.finevibe.app",
+    "productName": "FineVibe",
+    "directories": {
+      "output": "out"
+    },
     "files": [
       "dist/main/**/*",
       "dist/preload/**/*",
       "dist/renderer/**/*",
-      "build/icon.png"
+      "!**/*.map",
+      "build/icon.png",
+      "!**/*.test.js",
+      "!**/node_modules/zod/src/**"
     ],
     "asarUnpack": [
       "**/node_modules/better-sqlite3/**"
@@ -67,6 +93,7 @@
         "dmg",
         "zip"
       ],
+      "minimumSystemVersion": "12.0",
       "category": "public.app-category.developer-tools",
       "icon": "build/icon.icns",
       "hardenedRuntime": true,
@@ -74,40 +101,49 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.inherit.plist",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "Vibeyard needs microphone access so CLI tools running in the terminal (e.g. Claude Code's /voice) can capture audio."
+        "NSMicrophoneUsageDescription": "FineVibe needs microphone access so CLI tools running in the terminal (e.g. Claude Code's /voice) can capture audio.",
+        "NSLocalNetworkUsageDescription": "FineVibe connects to other devices on your local network to share terminal sessions directly between them."
       },
-      "notarize": true
+      "notarize": true,
+      "forceCodeSigning": true
     },
     "linux": {
-      "artifactName": "Vibeyard-${version}-linux-${arch}.${ext}",
+      "artifactName": "FineVibe-${version}-linux-${arch}.${ext}",
       "target": [
         "AppImage",
         "deb"
       ],
       "category": "Development",
-      "icon": "build/icon.png"
+      "icon": "build/icons"
+    },
+    "deb": {
+      "publish": null,
+      "recommends": [
+        "libsecret-tools",
+        "libasound2t64"
+      ]
     },
     "win": {
-      "artifactName": "Vibeyard-${version}-win-${arch}.${ext}",
+      "artifactName": "FineVibe-${version}-win-${arch}.${ext}",
       "target": [
         "nsis",
         "portable",
         "zip"
       ],
-      "icon": "build/icon.png"
+      "icon": "build/icon.ico"
     },
     "nsis": {
-      "artifactName": "Vibeyard-Setup-${version}.${ext}",
+      "artifactName": "FineVibe-Setup-${version}.${env.FB_BUILD}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     },
     "portable": {
-      "artifactName": "Vibeyard-${version}.${ext}"
+      "artifactName": "FineVibe-${version}.${env.FB_BUILD}.${ext}"
     },
     "publish": {
       "provider": "github",
-      "owner": "elirantutia",
-      "repo": "vibeyard",
+      "owner": "leo-3889",
+      "repo": "finevibe",
       "releaseType": "release"
     }
   },
@@ -115,11 +151,14 @@
     "@types/better-sqlite3": "^7.6.13",
     "@types/dompurify": "^3.0.5",
     "@types/picomatch": "^4.0.2",
+    "@types/ssh2": "^1.15.6",
     "@vitest/coverage-v8": "^4.1.0",
     "electron": "^41.0.0",
     "electron-builder": "^26.8.1",
     "esbuild": "^0.27.4",
     "jsdom": "^29.1.1",
+    "png2icons": "^2.0.1",
+    "rcedit": "^5.0.2",
     "typescript": "^5.7.0",
     "vitest": "^4.1.0"
   },
@@ -139,6 +178,7 @@
     "jszip": "^3.10.2",
     "marked": "^17.0.5",
     "node-pty": "^1.1.0",
-    "picomatch": "^4.0.3"
+    "picomatch": "^4.0.3",
+    "ssh2": "^1.17.0"
   }
 }

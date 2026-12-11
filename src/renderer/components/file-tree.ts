@@ -7,6 +7,7 @@ import { FILE_PATH_DRAG_TYPE } from '../drag-types.js';
 import { estimateTokens, TOKEN_COUNT_MAX_CHARS } from '../../shared/token-estimate.js';
 import { isPathUnder } from '../../shared/platform.js';
 import { isMac, isWin } from '../platform.js';
+import { rlog } from '../log.js';
 
 export interface DirEntry {
   name: string;
@@ -15,7 +16,33 @@ export interface DirEntry {
 }
 
 const expandedFolders = new Map<string, Set<string>>();
+// PA-30 (docs/performance.md static-footprint audit): one entry list per
+// directory expanded during the session, freed only on collapse/project
+// removal. Map insertion order is the LRU order: a hit re-inserts
+// (delete+set), an insert beyond the cap evicts `keys().next()` — the
+// oldest, least-recently-touched directory listing.
+const ENTRY_CACHE_MAX_DIRS = 2000;
 const entryCache = new Map<string, DirEntry[]>();
+
+function cacheGet(folderPath: string): DirEntry[] | undefined {
+  const cached = entryCache.get(folderPath);
+  if (cached) {
+    entryCache.delete(folderPath);
+    entryCache.set(folderPath, cached);
+  }
+  return cached;
+}
+
+function cacheSet(folderPath: string, entries: DirEntry[]): void {
+  entryCache.delete(folderPath);
+  entryCache.set(folderPath, entries);
+  while (entryCache.size > ENTRY_CACHE_MAX_DIRS) {
+    const oldest = entryCache.keys().next();
+    if (oldest.done) break;
+    entryCache.delete(oldest.value);
+  }
+}
+
 const inflight = new Map<string, Promise<DirEntry[]>>();
 const watchedByProject = new Map<string, Set<string>>();
 const activeTrees = new Map<string, { project: ProjectRecord; container: HTMLElement }>();
@@ -35,7 +62,7 @@ function watchFolder(projectId: string, folderPath: string): void {
   const set = getWatchedSet(projectId);
   if (set.has(folderPath)) return;
   set.add(folderPath);
-  window.vibeyard.fs.watchDir(folderPath);
+  window.finevibe.fs.watchDir(folderPath);
 }
 
 /**
@@ -49,7 +76,7 @@ function unwatchSubtree(projectId: string, folderPath: string, clearExpanded = f
     for (const p of [...set]) {
       if (!isPathUnder(p, folderPath)) continue;
       set.delete(p);
-      window.vibeyard.fs.unwatchDir(p);
+      window.finevibe.fs.unwatchDir(p);
     }
   }
   for (const p of [...entryCache.keys()]) {
@@ -58,6 +85,21 @@ function unwatchSubtree(projectId: string, folderPath: string, clearExpanded = f
   if (clearExpanded) {
     const exp = expandedFolders.get(projectId);
     if (exp) for (const p of [...exp]) if (isPathUnder(p, folderPath)) exp.delete(p);
+  }
+}
+
+/**
+ * Drop the cached listings and in-flight reads for `folderPath` and everything
+ * beneath it, without touching watchers. Called before every user-initiated
+ * render (folder expand, panel re-render) so the listing is re-read from disk
+ * instead of served stale after a missed fs event.
+ */
+function refreshFolderCache(folderPath: string): void {
+  for (const p of [...entryCache.keys(), ...inflight.keys()]) {
+    if (isPathUnder(p, folderPath)) {
+      entryCache.delete(p);
+      inflight.delete(p);
+    }
   }
 }
 
@@ -78,10 +120,10 @@ function flushPendingDirs(): void {
   const dirs = [...pendingDirs];
   pendingDirs.clear();
   for (const dir of dirs) {
-    entryCache.delete(dir);
-    inflight.delete(dir);
     for (const [projectId, paths] of watchedByProject) {
       if (!paths.has(dir)) continue;
+      entryCache.delete(dir);
+      inflight.delete(dir);
       const reg = activeTrees.get(projectId);
       if (!reg) continue;
       const selector = `[data-folder-path="${CSS.escape(dir)}"]`;
@@ -90,7 +132,7 @@ function flushPendingDirs(): void {
         : reg.container.querySelector(selector);
       if (target instanceof HTMLElement) {
         const depth = Number(target.dataset.depth ?? '0');
-        reconcileChildren(projectId, dir, depth, target);
+        void reconcileChildren(projectId, dir, depth, target);
       }
     }
   }
@@ -98,7 +140,7 @@ function flushPendingDirs(): void {
 
 function ensureChangeSubscription(): void {
   if (unsubFileChanged) return;
-  unsubFileChanged = window.vibeyard.fs.onFsChange((changes) => {
+  unsubFileChanged = window.finevibe.fs.onFsChange((changes) => {
     if (changes.length === 0) return;
     // flushPendingDirs filters to dirs actually rendered in a tree; collecting
     // every changed dir here (dirs from open reader/viewer panes included) is
@@ -117,14 +159,22 @@ function getExpandedSet(projectId: string): Set<string> {
   return set;
 }
 
+// Constructing a Collator inside the comparator cost ~29 us per comparison: 1.81 s
+// for 5,000 entries and 8.35 s for 20,000. Hoisting it is 44x and 38x faster and
+// proven to produce a byte-identical order (same ICU data, same locale resolution).
+// Do NOT "simplify" this to a plain < / > comparison: that is faster still but
+// reorders the tree users see, because uppercase and accented names sort by code
+// unit instead of base-alphabetically.
+const nameCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 export function sortEntries(entries: DirEntry[]): DirEntry[] {
   return [...entries].sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    return nameCollator.compare(a.name, b.name);
   });
 }
 
-export function toggleFolder(projectId: string, folderPath: string): boolean {
+function toggleFolder(projectId: string, folderPath: string): boolean {
   const set = getExpandedSet(projectId);
   if (set.has(folderPath)) {
     set.delete(folderPath);
@@ -159,12 +209,20 @@ export function clearProjectState(projectId: string): void {
 export function closeFileTree(projectId: string): void {
   const watched = watchedByProject.get(projectId);
   if (watched) {
-    for (const p of watched) window.vibeyard.fs.unwatchDir(p);
+    for (const p of watched) window.finevibe.fs.unwatchDir(p);
     watched.clear();
   }
   activeTrees.delete(projectId);
 }
 
+/** @internal Test-only: the LRU cache operations and cap, for the eviction gate. */
+export const _cacheForTesting = {
+  get: cacheGet,
+  set: cacheSet,
+  size: () => entryCache.size,
+  keys: () => [...entryCache.keys()],
+  max: ENTRY_CACHE_MAX_DIRS,
+};
 /** @internal Test-only: clear the module-level entry cache. */
 export function _resetForTesting(): void {
   entryCache.clear();
@@ -181,27 +239,34 @@ export function _resetForTesting(): void {
 }
 
 async function loadEntries(folderPath: string): Promise<DirEntry[]> {
-  const cached = entryCache.get(folderPath);
+  const key = folderPath;
+  const cached = cacheGet(key);
   if (cached) return cached;
-  const pending = inflight.get(folderPath);
+  const pending = inflight.get(key);
   if (pending) return pending;
 
-  const promise = window.vibeyard.fs.listDir(folderPath).then((entries) => {
+  const promise = window.finevibe.fs.listDir(folderPath).then((entries) => {
     const sorted = sortEntries(entries);
-    entryCache.set(folderPath, sorted);
-    inflight.delete(folderPath);
+    // Only cache if this promise is still the registered inflight: if the
+    // entry was evicted while the read was in flight (collapse, expand-time
+    // refresh, LRU eviction), the result is stale and must not repopulate
+    // the cache.
+    if (inflight.get(key) === promise) {
+      cacheSet(key, sorted);
+      inflight.delete(key);
+    }
     return sorted;
   }).catch(() => {
-    inflight.delete(folderPath);
+    if (inflight.get(key) === promise) inflight.delete(key);
     return [] as DirEntry[];
   });
-  inflight.set(folderPath, promise);
+  inflight.set(key, promise);
   return promise;
 }
 
 function makeRow(depth: number, entry: DirEntry, projectId: string): HTMLElement {
   const row = document.createElement('div');
-  row.className = 'file-tree-row' + (entry.isDirectory ? ' is-dir' : ' is-file');
+  row.className = `file-tree-row${entry.isDirectory ? ' is-dir' : ' is-file'}`;
   row.style.paddingLeft = `${20 + depth * 14}px`;
   row.title = entry.path;
 
@@ -259,9 +324,20 @@ function createEntry(projectId: string, depth: number, entry: DirEntry): HTMLEle
       const nowExpanded = toggleFolder(projectId, entry.path);
       row.querySelector('.file-tree-chevron')!.classList.toggle('expanded', nowExpanded);
       if (nowExpanded) {
+        refreshFolderCache(entry.path);
         renderChildren(projectId, entry.path, depth + 1, subContainer);
       } else {
         unwatchSubtree(projectId, entry.path);
+        // A load still in flight for the folder being collapsed must not paint
+        // into the emptied subcontainer: ghost rows under a closed chevron.
+        // CI-17: the render generation is per-container, and every expanded
+        // descendant has its OWN pending pass — invalidating only this
+        // container let a deep descendant's in-flight listing paint into its
+        // now-detached node (ghost rows that survived the collapse).
+        invalidateRender(subContainer);
+        for (const el of subContainer.querySelectorAll('.file-tree-children')) {
+          invalidateRender(el as HTMLElement);
+        }
         subContainer.innerHTML = '';
       }
     });
@@ -306,6 +382,34 @@ function createEntry(projectId: string, depth: number, entry: DirEntry): HTMLEle
   return [row];
 }
 
+// One pass per container wins. renderChildren (open / expand, full rebuild) and
+// reconcileChildren (watcher flush) start overlapping: their loadEntries awaits
+// resolve in arbitrary order, and a superseded run that paints last re-inserts
+// rows the newer run already deleted — ghost rows — or re-paints a folder from a
+// listing taken before a cache invalidation. Whichever pass starts last owns the
+// container; every pass re-checks ownership after its await.
+const renderGeneration = new WeakMap<HTMLElement, number>();
+
+/** Claim the container for a new pass; returns the pass's generation token. */
+function beginRender(container: HTMLElement): number {
+  const gen = (renderGeneration.get(container) ?? 0) + 1;
+  renderGeneration.set(container, gen);
+  return gen;
+}
+
+/** Drop a pending pass without starting one (collapse, subtree teardown). */
+function invalidateRender(container: HTMLElement): void {
+  renderGeneration.set(container, (renderGeneration.get(container) ?? 0) + 1);
+}
+
+/** False once a newer pass claimed the container. Ownership is generation-only
+ * on purpose: a tree is routinely rendered into a container that is not in the
+ * document yet (panes are built, then attached), so an `isConnected` check
+ * would silently drop those first renders. */
+function ownsRender(container: HTMLElement, gen: number): boolean {
+  return renderGeneration.get(container) === gen;
+}
+
 /** Full (re)build of a folder's children. Used for initial render and expand. */
 async function renderChildren(
   projectId: string,
@@ -316,7 +420,9 @@ async function renderChildren(
   container.dataset.folderPath = folderPath;
   container.dataset.depth = String(depth);
   watchFolder(projectId, folderPath);
+  const gen = beginRender(container);
   const entries = await loadEntries(folderPath);
+  if (!ownsRender(container, gen)) return;
   container.innerHTML = '';
 
   if (entries.length === 0) {
@@ -342,7 +448,9 @@ async function reconcileChildren(
   depth: number,
   container: HTMLElement
 ): Promise<void> {
+  const gen = beginRender(container);
   const entries = await loadEntries(folderPath);
+  if (!ownsRender(container, gen)) return;
   const newByPath = new Map(entries.map((e) => [e.path, e] as const));
 
   // Index the rows currently rendered in this container (rows only; their
@@ -401,8 +509,8 @@ async function reconcileChildren(
 
 async function showFileProperties(entry: DirEntry): Promise<void> {
   const [statResult, readResult] = await Promise.all([
-    window.vibeyard.fs.stat(entry.path),
-    window.vibeyard.fs.readFile(entry.path),
+    window.finevibe.fs.stat(entry.path),
+    window.finevibe.fs.readFile(entry.path),
   ]);
 
   const rows: Array<{ label: string; value: string; mono?: boolean }> = [];
@@ -458,7 +566,13 @@ function fileTypeLabel(name: string): string {
 }
 
 /** Name of the OS file manager, used in the reveal menu labels. Exported for tests. */
-export const FILE_MANAGER = isMac ? 'Finder' : isWin ? 'File Explorer' : 'File Manager';
+function osFileManager(): string {
+  if (isMac) return 'Finder';
+  if (isWin) return 'File Explorer';
+  return 'File Manager';
+}
+
+export const FILE_MANAGER = osFileManager();
 
 /**
  * A folder opens in the file manager showing its own contents; a file is
@@ -468,9 +582,10 @@ function showInFolderMenuOption(entry: DirEntry): MenuOption {
   return {
     label: `${entry.isDirectory ? 'Open' : 'Reveal'} in ${FILE_MANAGER}`,
     action: async () => {
-      const result = await window.vibeyard.fs.showInFolder(entry.path);
+      const result = await window.finevibe.fs.showInFolder(entry.path)
+        .catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
       if (!result.ok) {
-        console.warn(`Failed to show ${entry.path} in ${FILE_MANAGER}: ${result.error ?? 'unknown error'}`);
+        rlog('warn', `Failed to show ${entry.path} in ${FILE_MANAGER}: ${result.error ?? 'unknown error'}`);
       }
     },
   };
@@ -481,7 +596,7 @@ function copyPathMenuOption(entry: DirEntry): MenuOption {
   return {
     label: 'Copy Path',
     action: () => {
-      navigator.clipboard.writeText(entry.path).catch((err) => console.warn('clipboard write failed', err));
+      navigator.clipboard.writeText(entry.path).catch((err) => rlog('warn', 'clipboard write failed', err));
     },
   };
 }
@@ -494,6 +609,23 @@ function deleteMenuOption(entry: DirEntry): MenuOption {
   };
 }
 
+/**
+ * A failed delete has to reach the user, not just the console. The common
+ * cause is EXDEV: `shell.trashItem` moves the file to the volume's trash, so
+ * it rejects when that is another device - a project under os.tmpdir(), a
+ * secondary drive, some tmpfs. Before this the click appeared to succeed and
+ * the file sat exactly where it was, with the reason in main's console only.
+ * The fallback is deliberately nothing: a permanent delete is never attempted
+ * behind the user's back, because the Trash path is the only recoverable one.
+ */
+function reportTrashFailure(entry: DirEntry, reason: string): void {
+  rlog('warn', `Failed to trash ${entry.path}: ${reason}`);
+  window.alert(
+    `"${entry.name}" was not moved to the Trash: ${reason}\n`
+    + 'Permanent delete not attempted - the file is unchanged.',
+  );
+}
+
 function confirmAndTrash(entry: DirEntry): void {
   const kind = entry.isDirectory ? 'folder' : 'file';
   const message = entry.isDirectory
@@ -503,9 +635,15 @@ function confirmAndTrash(entry: DirEntry): void {
     `Delete ${kind}`,
     message,
     async () => {
-      const result = await window.vibeyard.fs.trashItem(entry.path);
-      if (!result.ok) {
-        console.warn(`Failed to trash ${entry.path}: ${result.error ?? 'unknown error'}`);
+      try {
+        const result = await window.finevibe.fs.trashItem(entry.path);
+        if (!result.ok) reportTrashFailure(entry, result.error ?? 'unknown error');
+      } catch (err) {
+        // The channel can reject outright (the invoke itself fails) rather
+        // than answer { ok: false }; showConfirmModal never awaits this
+        // callback, so an uncaught throw here is an unhandled rejection and
+        // no feedback at all.
+        reportTrashFailure(entry, err instanceof Error ? err.message : String(err));
       }
     },
     { confirmLabel: 'Delete', danger: true },
@@ -516,7 +654,10 @@ export function renderFileTree(project: ProjectRecord, container: HTMLElement): 
   ensureChangeSubscription();
   activeTrees.set(project.id, { project, container });
   projectPaths.set(project.id, project.path);
-  activeTrees.set(project.id, { project, container });
   container.innerHTML = '';
+  // The root has no collapse gesture, so every panel re-render (reopen,
+  // project switch, preferences-changed) re-reads it from disk — the only
+  // recovery path for a missed watcher event at the project root.
+  refreshFolderCache(project.path);
   renderChildren(project.id, project.path, 0, container);
 }

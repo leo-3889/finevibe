@@ -2,13 +2,23 @@ import { appState } from '../../state.js';
 import { t } from '../../i18n.js';
 import type { SectionController } from './section.js';
 import { toggleRow } from './shared.js';
+import { openExternal } from '../../open-external.js';
 
-const GITHUB_URL = 'https://github.com/elirantutia/vibeyard';
-const ISSUES_URL = 'https://github.com/elirantutia/vibeyard/issues';
+// C4S-10: the fork's public repo is leo-3889/finevibe (git remote `fork`).
+const GITHUB_URL = 'https://github.com/leo-3889/finevibe';
+const ISSUES_URL = 'https://github.com/leo-3889/finevibe/issues';
 
 export function createAboutSection(): SectionController {
   let debugModeCheckbox: HTMLInputElement | null = null;
-
+  // C4S-04: the check-Now listener pair + its 5 s timeout live on the
+  // controller so closing the modal (or switching sections) mid-check
+  // unregisters them — pairs left behind run stale callbacks on the next
+  // background `update:available`.
+  let pendingUpdateCleanup: (() => void) | null = null;
+  const clearUpdateCheck = () => {
+    pendingUpdateCleanup?.();
+    pendingUpdateCleanup = null;
+  };
   return {
     render(container) {
       const aboutDiv = document.createElement('div');
@@ -35,22 +45,47 @@ export function createAboutSection(): SectionController {
       updateBtn.addEventListener('click', () => {
         updateBtn.disabled = true;
         updateStatus.textContent = t('about.updateChecking');
-        window.vibeyard.update.checkNow().then(() => {
-          // If no update event fires within a few seconds, show "up to date"
+        window.finevibe.update.checkNow().then((result) => {
+          // Rows 57/64/65: main gates auto-update per install (deb, portable,
+          // foreign/unreadable feed, malformed override) and reports the gate
+          // on this channel, so the pane shows the reason instead of claiming
+          // "Update available"/"Update failed" for a check that never ran.
+          // (window.finevibe is declared Promise<void> in renderer types.ts;
+          // invoke passes whatever the handler returns.)
+          // SAFETY: `update:checkNow` is `ipcMain.handle(..., () => checkForUpdates())`,
+          // so invoke resolves to auto-updater's UpdateCheckResult (or undefined
+          // from an older main); the renderer bridge type in types.ts still says
+          // Promise<void>, which is what the assertion below papers over.
+          const disabled = (result as unknown as { disabled?: string } | undefined)?.disabled;
+          if (disabled) {
+            updateStatus.textContent = disabled;
+            updateBtn.disabled = false;
+            return;
+          }
+          // Every terminal branch unregisters the whole listener pair — a
+          // pair left behind makes the next `update:available` event run
+          // stale callbacks from this, already-finished check.
+          clearUpdateCheck();
+          const cleanup = () => {
+            clearTimeout(timeout);
+            unsub();
+            unsubErr();
+            pendingUpdateCleanup = null;
+          };
+          pendingUpdateCleanup = cleanup;
           const timeout = setTimeout(() => {
             updateStatus.textContent = t('about.upToDate');
             updateBtn.disabled = false;
+            cleanup();
           }, 5000);
-          const unsub = window.vibeyard.update.onAvailable((info) => {
-            clearTimeout(timeout);
+          const unsub = window.finevibe.update.onAvailable((info) => {
             updateStatus.textContent = t('about.updateAvailable', { version: info.version });
-            unsub();
+            cleanup();
           });
-          const unsubErr = window.vibeyard.update.onError(() => {
-            clearTimeout(timeout);
+          const unsubErr = window.finevibe.update.onError(() => {
             updateStatus.textContent = t('about.updateFailed');
             updateBtn.disabled = false;
-            unsubErr();
+            cleanup();
           });
         }).catch(() => {
           updateStatus.textContent = t('about.updateFailed');
@@ -68,13 +103,13 @@ export function createAboutSection(): SectionController {
       ghLink.className = 'about-link';
       ghLink.textContent = t('about.githubLink');
       ghLink.href = '#';
-      ghLink.addEventListener('click', (e) => { e.preventDefault(); window.vibeyard.app.openExternal(GITHUB_URL); });
+      ghLink.addEventListener('click', (e) => { e.preventDefault(); void openExternal(GITHUB_URL); });
 
       const bugLink = document.createElement('a');
       bugLink.className = 'about-link';
       bugLink.textContent = t('about.bugLink');
       bugLink.href = '#';
-      bugLink.addEventListener('click', (e) => { e.preventDefault(); window.vibeyard.app.openExternal(ISSUES_URL); });
+      bugLink.addEventListener('click', (e) => { e.preventDefault(); void openExternal(ISSUES_URL); });
 
       linksDiv.appendChild(ghLink);
       linksDiv.appendChild(bugLink);
@@ -85,7 +120,7 @@ export function createAboutSection(): SectionController {
       contributeLink.className = 'about-link';
       contributeLink.href = '#';
       contributeLink.textContent = t('about.contributeLink');
-      contributeLink.addEventListener('click', (e) => { e.preventDefault(); window.vibeyard.app.openExternal(GITHUB_URL); });
+      contributeLink.addEventListener('click', (e) => { e.preventDefault(); void openExternal(GITHUB_URL); });
       communityDiv.append(
         t('about.communityPrefix'),
         contributeLink,
@@ -104,16 +139,24 @@ export function createAboutSection(): SectionController {
       aboutDiv.appendChild(debugRow);
       container.appendChild(aboutDiv);
 
-      window.vibeyard.app.getVersion().then((ver) => {
+      window.finevibe.app.getVersion().then((ver) => {
         versionLine.textContent = t('about.versionLoaded', { ver });
-      });
+      }).catch((err: unknown) => console.warn('getVersion failed:', err));
     },
 
     save() {
       if (debugModeCheckbox && debugModeCheckbox.checked !== appState.preferences.debugMode) {
         appState.setPreference('debugMode', debugModeCheckbox.checked);
-        window.vibeyard.menu.rebuild(debugModeCheckbox.checked);
+        window.finevibe.menu.rebuild(debugModeCheckbox.checked);
       }
+    },
+
+    onLeave() {
+      clearUpdateCheck();
+    },
+
+    destroy() {
+      clearUpdateCheck();
     },
   };
 }

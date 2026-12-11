@@ -36,7 +36,11 @@ function ghCandidates(): string[] {
       path.join('C:\\Program Files\\GitHub CLI', 'gh.exe'),
       path.join(home, 'AppData', 'Local', 'Programs', 'GitHub CLI', 'gh.exe'),
       path.join(home, 'scoop', 'shims', 'gh.exe'),
-      path.join(home, 'AppData', 'Local', 'Microsoft', 'WinGet', 'Packages', 'GitHub.cli_Microsoft.Winget.Source_8wekyb3d8bbwe', 'gh.exe'),
+      // WinGet installs the exe under Packages\GitHub.cli_...\<version dir>\bin\,
+      // so a fixed Packages path has no gh.exe at its root and never hits.
+      // The Links dir is the stable symlink WinGet maintains into that
+      // versioned bin\ folder — the canonical machine-wide gh location.
+      path.join(home, 'AppData', 'Local', 'Microsoft', 'WinGet', 'Links', 'gh.exe'),
     ];
   }
   return [
@@ -153,20 +157,36 @@ function encodeRepoPath(repo: string): string | null {
   return segments.map(encodeURIComponent).join('/');
 }
 
-export interface ListOptions {
+interface ListOptions {
   state: 'open' | 'closed' | 'all';
   max: number;
+}
+
+/** GitHub's own `per_page` default — the fallback when the caller's number is unusable. */
+const GITHUB_DEFAULT_PER_PAGE = 30;
+
+/**
+ * Clamp a caller-supplied page size for `per_page` and the result slice.
+ *
+ * `max` crosses the IPC boundary verbatim (ipc/app-domains.ts passes the
+ * renderer's number), so a non-finite value used to reach gh as
+ * `per_page=NaN` and slice the result to empty — an empty panel with
+ * `ok: true`. Anything unusable falls back to the default page size.
+ */
+function clampPerPage(max: number): number {
+  return Number.isFinite(max) ? Math.min(Math.max(max, 1), GITHUB_MAX_PER_PAGE) : GITHUB_DEFAULT_PER_PAGE;
 }
 
 export async function listPullRequests(repo: string, opts: ListOptions): Promise<GithubFetchResult> {
   const encoded = repo ? encodeRepoPath(repo) : null;
   if (!encoded) return { ok: false, error: 'Invalid repo. Expected owner/name.' };
   if (!(await isGhAvailable())) return { ok: false, error: 'gh CLI not installed' };
+  const perPage = clampPerPage(opts.max);
   try {
     const items = await ghApi<GithubItem[]>(`repos/${encoded}/pulls`, {
-      query: { state: opts.state, per_page: Math.min(Math.max(opts.max, 1), GITHUB_MAX_PER_PAGE), sort: 'updated', direction: 'desc' },
+      query: { state: opts.state, per_page: perPage, sort: 'updated', direction: 'desc' },
     });
-    return { ok: true, items: items.slice(0, opts.max) };
+    return { ok: true, items: items.slice(0, perPage) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -181,11 +201,11 @@ export async function listIssues(repo: string, opts: ListOptions): Promise<Githu
     // /issues endpoint returns PRs too — search API filters server-side via is:issue.
     const qParts = [`repo:${repo}`, 'is:issue'];
     if (opts.state !== 'all') qParts.push(`state:${opts.state}`);
-    const perPage = Math.min(Math.max(opts.max, 1), GITHUB_MAX_PER_PAGE);
+    const perPage = clampPerPage(opts.max);
     const result = await ghApi<{ items: GithubItem[] }>('search/issues', {
       query: { q: qParts.join(' '), sort: 'updated', order: 'desc', per_page: perPage },
     });
-    return { ok: true, items: result.items.slice(0, opts.max) };
+    return { ok: true, items: result.items.slice(0, perPage) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

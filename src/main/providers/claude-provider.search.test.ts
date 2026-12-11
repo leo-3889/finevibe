@@ -13,16 +13,15 @@ vi.mock('../hook-status', () => ({ installStatusLineScript: () => {}, cleanupAll
 vi.mock('../config-watcher', () => ({ startConfigWatcher: () => {}, stopConfigWatcher: () => {} }));
 vi.mock('../claude-cli', () => ({ installHooksOnly: () => {}, installStatusLine: () => {}, getClaudeConfig: async () => ({}) }));
 vi.mock('../settings-guard', () => ({ guardedInstall: async () => {}, validateSettings: () => ({}), reinstallSettings: () => {} }));
-vi.mock('./resolve-binary', () => ({ resolveBinary: () => '', validateBinaryExists: () => true }));
+vi.mock('./resolve-binary', () => ({ resolveBinary: () => '', validateBinaryExists: () => true, validateBinaryExistsAsync: async () => true }));
 vi.mock('../store', () => ({ loadState: vi.fn(() => ({ profiles: [] })) }));
 
 import * as fs from 'fs';
-import { Readable } from 'stream';
+import { Readable, PassThrough } from 'stream';
 import * as path from 'path';
 import { ClaudeProvider } from './claude-provider';
 import { loadState } from '../store';
 
-const mockReadFile = vi.mocked(fs.promises.readFile);
 const mockReaddir = vi.mocked(fs.promises.readdir);
 const mockLoadState = vi.mocked(loadState);
 
@@ -46,9 +45,10 @@ beforeEach(() => {
 });
 
 describe('ClaudeProvider.discoverTranscripts()', () => {
-  it('returns [] when projects root is missing', async () => {
-    mockReaddir.mockRejectedValueOnce(new Error('ENOENT'));
-    expect(await new ClaudeProvider().discoverTranscripts()).toEqual([]);
+  it('reports a complete empty pass when the projects root is missing', async () => {
+    mockReaddir.mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    expect(await new ClaudeProvider().discoverTranscripts())
+      .toEqual({ descriptors: [], complete: true, incompleteRoots: [] });
   });
 
   it('lists every UUID-named JSONL across slugs', async () => {
@@ -57,7 +57,8 @@ describe('ClaudeProvider.discoverTranscripts()', () => {
       .mockResolvedValueOnce([`${FAKE_UUID}.jsonl`, 'history.jsonl'] as any)
       .mockResolvedValueOnce([`${FAKE_UUID}.jsonl`] as any);
 
-    const out = await new ClaudeProvider().discoverTranscripts();
+    const { descriptors: out, complete } = await new ClaudeProvider().discoverTranscripts();
+    expect(complete).toBe(true);
     expect(out).toHaveLength(2);
     expect(out[0].cliSessionId).toBe(FAKE_UUID);
     expect(out[0].projectSlug).toBe('proj-a');
@@ -69,28 +70,32 @@ describe('ClaudeProvider.discoverTranscripts()', () => {
       .mockResolvedValueOnce([file('file.json'), dir('validslug')] as any)
       .mockResolvedValueOnce(['notes.jsonl', `${FAKE_UUID}.jsonl`] as any);
 
-    const out = await new ClaudeProvider().discoverTranscripts();
+    const { descriptors: out, complete } = await new ClaudeProvider().discoverTranscripts();
+    expect(complete).toBe(true);
     expect(out).toHaveLength(1);
     expect(out[0].projectSlug).toBe('validslug');
   });
 
-  it('skips slugs whose readdir fails', async () => {
+  it('marks the pass incomplete when a slug readdir fails transiently (P2-70)', async () => {
     mockReaddir
       .mockResolvedValueOnce([dir('ok'), dir('bad')] as any)
       .mockResolvedValueOnce([`${FAKE_UUID}.jsonl`] as any)
-      .mockRejectedValueOnce(new Error('EACCES'));
+      .mockRejectedValueOnce(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
 
-    const out = await new ClaudeProvider().discoverTranscripts();
-    expect(out).toHaveLength(1);
-    expect(out[0].projectSlug).toBe('ok');
+    const { descriptors: out, complete, incompleteRoots } = await new ClaudeProvider().discoverTranscripts();
+    // The partial corpus is not reportable as the truth: descriptors are
+    // dropped and the root is named, so the caller keeps the derived index.
+    expect(out).toEqual([]);
+    expect(complete).toBe(false);
+    expect(incompleteRoots).toEqual([path.join('/mock/home', '.claude', 'projects')]);
   });
 
   it('unions the default config dir with every claude profile config dir', async () => {
     mockLoadState.mockReturnValue({
       profiles: [
-        { id: 'work', name: 'Work', providerId: 'claude', configDir: '/mock/home/.vibeyard/profiles/work', managed: true, createdAt: 0 },
+        { id: 'work', name: 'Work', providerId: 'claude', configDir: '/mock/home/.finevibe/profiles/work', managed: true, createdAt: 0 },
         // Non-claude profile is ignored.
-        { id: 'cdx', name: 'Codex', providerId: 'codex', configDir: '/mock/home/.vibeyard/profiles/cdx', managed: true, createdAt: 0 },
+        { id: 'cdx', name: 'Codex', providerId: 'codex', configDir: '/mock/home/.finevibe/profiles/cdx', managed: true, createdAt: 0 },
       ],
     } as any);
     // Default root, then its slug files; then the profile root, then its slug files.
@@ -100,7 +105,8 @@ describe('ClaudeProvider.discoverTranscripts()', () => {
       .mockResolvedValueOnce([dir('proj-work')] as any)
       .mockResolvedValueOnce([`${FAKE_UUID}.jsonl`] as any);
 
-    const out = await new ClaudeProvider().discoverTranscripts();
+    const { descriptors: out, complete } = await new ClaudeProvider().discoverTranscripts();
+    expect(complete).toBe(true);
     expect(out).toHaveLength(2);
     const def = out.find(d => d.transcriptPath.includes('proj-default'));
     const work = out.find(d => d.transcriptPath.includes(path.join('profiles', 'work')));
@@ -133,6 +139,10 @@ describe('ClaudeProvider.indexTranscript()', () => {
     mockIndexFile(jsonl);
     const r = await new ClaudeProvider().indexTranscript('/p');
     expect(r.text).toContain('refactor authentication');
+    // S2-01 regression guard: an unguarded `${block.text}` indexed the
+    // literal "undefined" for every tool_use/tool_result block.
+    expect(r.text).not.toContain('undefined');
+    expect(r.text.trim().split('\n')).toEqual(['refactor authentication']);
   });
 
   it('tolerates malformed JSONL lines', async () => {
@@ -147,5 +157,22 @@ describe('ClaudeProvider.indexTranscript()', () => {
     mockIndexFile(jsonl);
     const r = await new ClaudeProvider().indexTranscript('/p');
     expect(r.text.length).toBe(50 * 1024);
+  });
+
+  it('terminates the read loop when the budget fills (C3M-07)', async () => {
+    // ~100 KiB of user text fills the 50 KiB budget mid-stream. The input
+    // NEVER ends: the old `if (budget.full) continue` loop would await the
+    // stream to its end and hang; the break resolves the call.
+    const user = (t: string) => JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: t }] } });
+    const jsonl = Array.from({ length: 800 }, (_, i) => user(`prompt ${i} ${'x'.repeat(100)}`)).join('\n');
+    vi.mocked(fs.promises.stat).mockResolvedValueOnce({ size: 10 * 1024 * 1024 } as fs.Stats);
+    const open = new PassThrough();
+    vi.mocked(fs.createReadStream).mockReturnValueOnce(open as unknown as fs.ReadStream);
+
+    const run = new ClaudeProvider().indexTranscript('/p');
+    open.write(jsonl);
+    const r = await run;
+    expect(r.text.length).toBeLessThanOrEqual(50 * 1024);
+    expect(r.text).toContain('prompt 0');
   });
 });
