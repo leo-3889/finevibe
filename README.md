@@ -28,8 +28,9 @@ history and separate profiles. It has no telemetry or analytics.
 ### Sessions
 
 - **Many agents at once** — tabs, named tab groups, split view, or a swarm grid that shows every session together.
-- **Live status** — each session shows whether it is working (`…`), waiting for you (`?`), done (`✓`) or idle
-  (`·`), with optional desktop notifications and a sound when one needs you. This also works for tools that have no hook system.
+- **Live status** — each session shows whether it is working (`…`), needs your input (`??`), is done (`✓`), stopped
+  early (`?`) or is ready (`·`), with optional desktop notifications and a sound. This also works for tools that
+  have no hook system.
 - **Resume and history** — sessions are recorded from the start. Search them, pick one up again after a restart,
   or export it as a zip or a single transcript.
 - **Cost and context tracking** — spend, tokens and context window per session (Claude Code only).
@@ -49,25 +50,27 @@ history and separate profiles. It has no telemetry or analytics.
 - **Built-in browser** — click an element, draw on the page or record a flow, then send it to an agent as a
   prompt.
 - **Team** — reusable personas with their own role and system prompt, each of which can be pinned to one tool.
-- **Profiles** — separate logins and settings per tool (Claude Code, Pi, Oh my Pi), chosen per session, per
-  project or as a default.
+- **Profiles** — separate logins and settings per tool (Claude Code, Pi, Pi-Bolt, Oh my Pi), chosen per
+  session, per project or as a default.
 - **Live sharing** — share a terminal with someone over an encrypted peer-to-peer connection, read-only or
   read-write.
 - **MCP inspector and session inspector** — look at what your MCP servers offer and what a session is doing.
 
-Light and dark themes, English and Chinese. [`docs/FEATURES.md`](docs/FEATURES.md) describes every feature in
+Light and dark themes, English and Simplified Chinese. [`docs/FEATURES.md`](docs/FEATURES.md) describes every feature in
 detail.
 
 ## Install
 
-You need at least one supported tool, installed and signed in. FineVibe looks for it on your `PATH`.
+You need at least one supported tool, installed and signed in. FineVibe looks for it on your `PATH`
+and in the usual npm and nvm folders.
 
-Get the latest build from [Releases](https://github.com/leo-3889/finevibe/releases/latest). All builds are x64.
+Get the latest version from [Releases](https://github.com/leo-3889/finevibe/releases/latest). Versions are
+`<major>.<minor>.<build>`, and all downloads are x64.
 
 | System | File |
 |---|---|
-| Windows, installer | `FineVibe-Setup-<version>.<build>.exe` |
-| Windows, portable | `FineVibe-<version>.<build>.exe` |
+| Windows, installer | `FineVibe-Setup-<version>.<n>.exe` |
+| Windows, portable | `FineVibe-<version>.<n>.exe` |
 | Windows, zip | `FineVibe-<version>-win-x64.zip` |
 | Debian / Ubuntu | `FineVibe-<version>-linux-amd64.deb` |
 | Other Linux | `FineVibe-<version>-linux-x86_64.AppImage` |
@@ -95,7 +98,7 @@ The Linux packages are checked on Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 1
 
 The Windows installer version and the AppImage check this repository's releases shortly after start and every 4
 hours, then update themselves. The `.deb` and the portable `.exe` are updated by downloading the new version.
-Preferences → About → **Check for Updates** tells you which case applies to you.
+If your build doesn't update itself, Preferences → About → **Check for Updates** tells you why.
 
 ### Launcher
 
@@ -108,12 +111,10 @@ FINEVIBE_RELEASE_REPO=leo-3889/finevibe node bin/finevibe.js
 
 ## Good to know
 
-- FineVibe is used day to day on Windows. Linux and macOS run the automated tests but get less hands-on use.
+- FineVibe is used day to day on Windows. Linux is covered by the automated tests and by
+  start checks of the packages, but gets less hands-on use. macOS is the least tested.
 - Plan mode is offered only for tools that support it at startup: Claude Code, Copilot, Gemini and Oh my Pi.
-- Pi-Bolt shares `~/.pi/agent` with Pi. Sessions you start with `pi-bolt` in a terminal outside FineVibe are
-  listed under Pi.
-- Coming from Vibeyard? Your projects and settings are copied over on first launch, and `~/.vibeyard` is left in
-  place.
+- Pi-Bolt shares `~/.pi/agent` with Pi, so searching all sessions lists its sessions under Pi.
 
 ## Build from source
 
@@ -129,7 +130,7 @@ npm test
 
 ## Documentation
 
-[`docs/README.md`](docs/README.md) is the index: architecture, providers, session lifecycle, security, performance,
+[`docs/README.md`](docs/README.md) is the index: providers, session lifecycle, security, performance,
 packaging and testing.
 
 ## Contributing
