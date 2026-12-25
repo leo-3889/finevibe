@@ -439,7 +439,7 @@ jobs:
           path: |
             out/*.dmg
             out/*.zip
-            out/*.yml
+            out/latest*.yml
             out/*.blockmap
 
   build-linux:
@@ -536,7 +536,7 @@ jobs:
             # No out/*.blockmap here: the AppImage carries its block map
             # inline (app-builder-lib targets/appimage/appImageUtil.js) and
             # fpm (deb) emits none, so the glob matched nothing.
-            out/*.yml
+            out/latest*.yml
 
   start-linux:
     # A real Ubuntu host: this is where the sandbox, the AppArmor profile the
@@ -773,7 +773,7 @@ jobs:
           path: |
             out/*.exe
             out/*.zip
-            out/*.yml
+            out/latest*.yml
             out/*.blockmap
 
   # P1-8: ONE job owns the GitHub release. The three matrix builds used to
@@ -838,7 +838,7 @@ jobs:
           gh release create "$TAG" \
             --title "$TAG" \
             --notes-file notes/RELEASE_NOTES.md \
-            --verify-assets \
+            --verify-tag \
             "${ASSETS[@]}"
 
   publish-npm:

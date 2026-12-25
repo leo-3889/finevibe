@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 478620,
+  "docs_size_bytes": 478617,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -1179,7 +1179,7 @@
     },
     {
       "path": "docs/release.md",
-      "size_bytes": 9588,
+      "size_bytes": 9585,
       "lines": 146,
       "read_when": "Read this when cutting a release, editing `.github/workflows/release.yml` or `/release`, or debugging published artifacts, npm publishing, or update feeds",
       "sections": [

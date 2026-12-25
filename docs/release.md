@@ -79,7 +79,7 @@ opened **Actions → Release → Run workflow** and pressed the button.
 5. **`publish`** — the ONLY job that creates the GitHub Release (P1-8: the three matrix
    builds used to race the same tag and clobber each other's channel files). Downloads
    every matrix artifact, generates and self-checks `SHA256SUMS.txt`, then
-   `gh release create <tag> --verify-assets …`.
+   `gh release create <tag> --verify-tag …`.
 6. **`publish-npm`** — strips app dependencies from the manifest copy handed to npm
    (P2-14: the published package is the thin launcher in `bin/finevibe.js`), then
    `npm publish --provenance` on Node 24 (P2-6: the registry publishes who built the
