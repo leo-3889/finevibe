@@ -8,7 +8,7 @@
 - `npm test` (`vitest run`) is the unit suite, jsdom/node, `pool: forks`, `maxWorkers: 4`, 15s per test. It never spawns Electron - `src/e2e/**`
   is excluded in `vitest.config.ts`.
 - `npm run test:coverage` is the same suite plus the v8 floor, and the only suite
-  run of each `ci.yml` leg and of the `release.yml` `prepare` job; `npm run typecheck` is
+  run of each CI leg (`.github/workflows/checks.yml`) and of the `release.yml` `prepare` job; `npm run typecheck` is
   `tsconfig.renderer.json` + `tsconfig.main-tests.json` + `tsconfig.e2e.json` + `tsconfig.tests.json`; `npm run docs:check`
   keeps [index.json](index.json) honest.
 - `npm run test:gates` is `docs:check`, `typecheck` and `test:coverage` in a row.
@@ -86,6 +86,10 @@ Host disk: a killed Electron process inside WSL writes a multi-GB crash dump to
 `%TEMP%\wsl-crashes`, so runs must never SIGKILL Electron (the harness exits by
 itself) and the host `%UserProfile%\.wslconfig` sets `[wsl2]
 maxCrashDumpCount=0`.
+
+CI layout: `checks.yml` holds the per-OS gate. `ci.yml` calls it for Ubuntu and Windows, `ci-macos.yml` for macOS. macOS is
+a workflow of its own because GitHub cancels the job when no Mac is free, which used to fail the whole CI run: a
+"CI macOS" run cancelled with no steps means no Mac was free, one with a failed step is a real failure.
 
 Where it runs in the pipeline: `.github/workflows/ci.yml` has an `e2e` job
 (ubuntu-only, single leg, `continue-on-error: true` - ADVISORY, it reports on

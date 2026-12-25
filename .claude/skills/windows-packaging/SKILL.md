@@ -177,7 +177,7 @@ file, `9d7d0987`). The checks are one-liners; run them, then quote the result.
   a `-dev` suffix becomes `~dev` in deb metadata and is a prerelease everywhere else.
 - CI builds on `windows-2022`, pinned deliberately: the `windows-latest` (2025) image
   breaks node-gyp's Visual Studio detection when compiling node-pty (`release.yml:530-532`,
-  `ci.yml:17-19`). Don't "modernize" the runner label.
+  and the matrix in `ci.yml`). Don't "modernize" the runner label.
 
 ## Linux cross-build (no Windows host)
 

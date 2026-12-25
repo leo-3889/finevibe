@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 483893,
+  "docs_size_bytes": 484260,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -986,7 +986,7 @@
     },
     {
       "path": "docs/packaging.md",
-      "size_bytes": 18982,
+      "size_bytes": 18991,
       "lines": 305,
       "read_when": "Read this when changing `package.json` build config, artifact names/templates, release workflows, icons, updater behavior, Linux/Windows packaging, or anything that affects what ships and how users install it.",
       "sections": [
@@ -1023,7 +1023,7 @@
     },
     {
       "path": "docs/performance-measurements.md",
-      "size_bytes": 28782,
+      "size_bytes": 28771,
       "lines": 325,
       "read_when": "Read this when reading or re-running a measured baseline — boot/bundle and spawn-lane probes, the clipboard/paste numbers, the measurement protocol, or the A/B validation gate.",
       "sections": [
@@ -1350,8 +1350,8 @@
     },
     {
       "path": "docs/testing.md",
-      "size_bytes": 6127,
-      "lines": 108,
+      "size_bytes": 6496,
+      "lines": 112,
       "read_when": "Read this when adding or changing a check, touching `src/e2e/` or `scripts/e2e/`, or needing to know what the suite does and does not prove.",
       "sections": [
         "Sections",

@@ -38,7 +38,7 @@ echo "== whitespace =="
 # artifact, not a repo defect).
 git diff --name-only -z | xargs -0 --no-run-if-empty git diff --check -- || fail=1
 
-echo "== doc pointers (hard gate, mirrors ci.yml) =="
+echo "== doc pointers (hard gate, mirrors checks.yml) =="
 node dev/audit/pointer-check.js docs || fail=1
 
 exit "$fail"

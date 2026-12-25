@@ -46,7 +46,7 @@ The icon master is `assets/icon-source.png` (1024×1024, tracked), rendered by
 byte-identical). `npm run icons` (`scripts/build-icons.mjs`, via `png2icons`)
 derives the packaged assets. Every packaging entrypoint runs it before
 `electron-builder` — `pack`/`dist` locally, all three release jobs,
-`package-ubuntu.yml`, and `ci.yml` — so packages are built from the master:
+`package-ubuntu.yml`, and `checks.yml` (CI) — so packages are built from the master:
 
 | Asset | Consumers |
 |---|---|

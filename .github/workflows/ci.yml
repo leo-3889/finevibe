@@ -11,59 +11,17 @@ permissions:
   contents: read
 
 jobs:
+  # macOS is not in this matrix: it runs the same checks in ci-macos.yml, because
+  # GitHub often has no free Mac and then cancels the job, which fails the whole run.
   build-and-test:
     strategy:
       matrix:
         # windows-2022 (not windows-latest/windows-2025): the 2025 image
         # breaks node-gyp's Visual Studio detection when compiling node-pty.
-        os: [macos-latest, ubuntu-latest, windows-2022]
-    runs-on: ${{ matrix.os }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      # Two checks, both on Node builtins only, so they run before `npm ci`:
-      # pointer-check.js resolves every `path.ts:12` pointer in docs/ against
-      # the checked-out tree, and docs-manifest.js --check fails when the
-      # committed docs/index.json no longer matches the docs. HARD gate, the
-      # same command as release.yml's `prepare` job.
-      - name: Doc pointer and index check
-        run: npm run docs:check
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build
-        # Row 80 pulled forward to every push: `npm run icons` regenerates the
-        # tracked build/ masters from assets/icon-source.png, so diffing them
-        # right after fails the push that left the committed bytes stale.
-        # release.yml has the same check, but it fires only on dispatched releases and
-        # dev builds, not on pushes.
-        run: npm run build && npm run icons
-          && git diff --exit-code -- build/
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Rebuild better-sqlite3 for the Node ABI
-        # Row 61: `npm ci` postinstall runs `electron-builder install-app-deps`
-        # and puts better-sqlite3 on the Electron ABI, which plain-Node vitest
-        # cannot load — the chrome-import cookies/importer suites would
-        # self-skip on every leg. No packaging here, so no Electron-ABI
-        # restore step is needed afterwards.
-        run: npm rebuild better-sqlite3
-
-      # The one unit-suite run of this job: `test:coverage` is the whole suite
-      # plus the v8 floor in vitest.config.ts `thresholds`, so a separate
-      # `npm test` would only run the same files twice. A red here is a failing
-      # test or coverage below the floor; the log says which.
-      - name: Run tests and coverage floor
-        run: npm run test:coverage
+        os: [ubuntu-latest, windows-2022]
+    uses: ./.github/workflows/checks.yml
+    with:
+      os: ${{ matrix.os }}
 
   # Contained E2E (docs/testing.md): launches the real app inside a Docker
   # container, asserting the sessions header against a seeded scrambled profile.

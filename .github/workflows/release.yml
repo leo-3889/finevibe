@@ -98,7 +98,7 @@ jobs:
         run: npm run docs:check
 
       - name: Build and verify icon masters
-        # Same gate as ci.yml: build compiles the app and `npm run icons`
+        # Same gate as checks.yml: build compiles the app and `npm run icons`
         # regenerates the tracked build/ masters; a stale committed master fails
         # before the bump/tag and before dev-build artifacts.
         run: npm run build && npm run icons && git diff --exit-code -- build/
@@ -109,7 +109,7 @@ jobs:
       - name: Rebuild better-sqlite3 for the Node ABI
         # `npm ci` postinstall puts better-sqlite3 on the Electron ABI; vitest
         # runs on plain Node and would self-skip the chrome-import suites unless
-        # the binding is rebuilt for the runner's Node ABI (same gate as ci.yml).
+        # the binding is rebuilt for the runner's Node ABI (same gate as checks.yml).
         run: npm rebuild better-sqlite3
 
       - name: Run tests and coverage floor

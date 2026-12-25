@@ -64,7 +64,7 @@ export default defineConfig({
         'src/renderer/git-status.ts',
       ],
       // The coverage floor: a ratchet, raised as coverage grows and never lowered.
-      // `test:coverage` is the one suite run of ci.yml's matrix job, of release.yml's
+      // `test:coverage` is the one suite run of each CI leg (checks.yml), of release.yml's
       // `prepare` job (release and artifacts_only dev build) and of `npm run test:gates`,
       // so a breach is red in all three.
       thresholds: {

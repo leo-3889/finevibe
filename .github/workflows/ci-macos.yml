@@ -1,0 +1,21 @@
+name: CI macOS
+
+# Apart from ci.yml on purpose. When GitHub has no free Mac it cancels the job after
+# about 15 minutes ("The job was not acquired by Runner"), and inside ci.yml that failed
+# the run although nothing was wrong. A run here that is cancelled with zero steps means
+# "no Mac was free": run it again later. A run with a failed step is a real macOS failure.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    uses: ./.github/workflows/checks.yml
+    with:
+      os: macos-latest

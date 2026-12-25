@@ -1183,8 +1183,16 @@ describe('release workflow packaging gates', () => {
       .toBeLessThan(stepIndex(linux, 'npx electron-builder --linux'));
   });
 
-  it('runs the full docs gate and one unit suite per leg in ci.yml', () => {
-    const ci = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'ci.yml'), 'utf8');
+  it('runs the same checks on every OS, with macOS apart so a missing Mac cannot fail CI', () => {
+    const read = (name: string) => fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', name), 'utf8');
+    const [ci, mac] = [read('ci.yml'), read('ci-macos.yml')];
+    for (const workflow of [ci, mac]) expect(workflow).toContain('uses: ./.github/workflows/checks.yml');
+    expect(ci).toContain('os: [ubuntu-latest, windows-2022]');
+    expect(mac).toContain('os: macos-latest');
+  });
+
+  it('runs the full docs gate and one unit suite per leg in checks.yml', () => {
+    const ci = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'checks.yml'), 'utf8');
     const docs = stepIndex(ci, 'run: npm run docs:check');
     const rebuild = stepIndex(ci, 'run: npm rebuild better-sqlite3');
     const coverage = stepIndex(ci, 'run: npm run test:coverage');
