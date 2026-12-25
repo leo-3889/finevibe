@@ -201,7 +201,7 @@ themeable via CSS color and identical across platforms.
 Three things the glyph alone does not tell you:
 
 - `waiting` and `input` are a color-first pair: yellow `#f4b400` vs orange `#e67e22`. They shared the `?`
-  glyph until 2026-12-06, when commit `1eaf0ff4` gave `input` its own `??` because at 12px the yellow/orange
+  glyph until 2026-12-06, when `input` got its own `??` because at 12px the yellow/orange
   pair was the one most likely to be misread. The color split remains the fast discriminator.
 - `ready` (`·`, middle dot) and `stopped` (`○`, open circle) are both `--text-muted` and are told apart by dot
   shape only: `stopped` means the session never started in this app run, `ready` means its CLI is running and

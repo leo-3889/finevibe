@@ -4,7 +4,8 @@
 > updater behavior, Linux/Windows packaging, or anything that affects what ships and how users install it.
 >
 > **Key facts**
-> - `package.json` `version` must stay 3-part semver; the 4th segment `${env.FB_BUILD}` belongs ONLY to the
+> - `package.json` `version` is `<major>.<minor>.<build>` ([scheme](release.md#version-scheme)), always three parts;
+> the 4th segment `${env.FB_BUILD}` is a file marker, not the version's `build`, and belongs ONLY to the
 > NSIS/portable `artifactName` templates — adding it to linux/win/mac templates makes every `npx finevibe`
 > install 404 while CI stays green (`bin/finevibe.js`, `src/main/npm-launcher.test.ts`).
 > - `build.mac` must have NO `artifactName` key: the npm launcher downloads electron-builder's default mac zip
@@ -147,13 +148,13 @@ Artifact names come from the `build.*.artifactName` templates: `build.linux`
 (`FineVibe-<version>-linux-amd64.deb`), `build.win`
 (`FineVibe-<version>-win-x64.zip` — the template for every win target that does
 not override it), and the two Windows-only overrides `build.nsis`
-(`FineVibe-Setup-<version>.<build>.exe`) and `build.portable`
-(`FineVibe-<version>.<build>.exe`), plus `latest.yml` for the
+(`FineVibe-Setup-<version>.<marker>.exe`) and `build.portable`
+(`FineVibe-<version>.<marker>.exe`), plus `latest.yml` for the
 electron-updater/npm launcher. The `${arch}` macro is EXTENSION-aware
 (`builder-util getArtifactArchName`): x64 renders `amd64` for deb/snap but
 `x86_64` for AppImage/rpm — never assume one spelling for all linux targets.
 
-**The `<build>` segment (4th version part) is the NSIS Setup and portable names
+**The `<marker>` segment (a 4th number, not the version's `build`) is the NSIS Setup and portable names
 only, and it is spelled `${env.FB_BUILD}`** — `release.yml`'s `build_number`
 workflow_dispatch input, falling back to `github.run_number`. It must NOT reach
 `build.linux`, `build.win` or `build.mac`: `bin/finevibe.js` downloads those by
@@ -180,7 +181,7 @@ Two consequences of the `${env.FB_BUILD}` spelling, both load-bearing:
   the portable target, `:105`), so the linux and mac jobs never touch these two
   patterns.
 - The `build-windows` Build step also passes
-  `--config.buildVersion=<version>.<build>`, which is what puts the same segment
+  `--config.buildVersion=<version>.<marker>`, which is what puts the same segment
   in the PE `FileVersion`: `app-builder-lib/…/out/winPackager.js:142` sets the
   app exe's file version from `appInfo.buildVersion` (`shortVersion` is unset) and
   `app-builder-lib/…/out/targets/nsis/NsisTarget.js:388` stamps the Setup stub
@@ -274,7 +275,7 @@ deletes `out/win-unpacked` automatically after the nsis+zip legs.
 `npm run dev` build first, then launch it. `out/` is the electron-builder
 artifact tree (see [Build output
 directories](#build-output-directories)). `npm run dist:win:local` produces
-the standalone `out/FineVibe-Setup-<version>.<build>.exe` installer
+the standalone `out/FineVibe-Setup-<version>.<marker>.exe` installer
 (`FB_BUILD` must be set — see [Artifact matrix](#artifact-matrix); `FB_BUILD=0`
 is the local convention) as one gated
 chain: `test:gates` (docs, typecheck, suite + coverage floor) → dir build → `win:verify:native` → `win:stamp` → `win:verify` →

@@ -4,6 +4,7 @@
 > published artifacts, npm publishing, or update feeds
 >
 > **Key facts**
+> - Versions are `<major>.<minor>.<build>` ([Version scheme](#version-scheme)); a normal release raises `build`.
 > - The Release workflow (`.github/workflows/release.yml`) is the only publisher and is dispatch-only: pushing
 > a tag or commit publishes nothing; the `/release` command mirrors it by hand.
 > - Tags are the contract between the two actors: annotated `v<version>` pointing at the `release: v<version>`
@@ -27,6 +28,25 @@ How a FineVibe version gets from `main` to a user's machine. Two actors, one tru
   same steps for an operator who wants the commit/tag made by hand. Its final step pushes
   — and on this fork the push target is `fork`, not `origin` (see "Which remote pushes").
 
+## Version scheme
+
+A FineVibe version is **`<major>.<minor>.<build>`**: three numbers, for example `4.1.0`.
+
+| Part | Goes up when | Then |
+|---|---|---|
+| `major` | the release breaks something people rely on, or changes the product as a whole | `minor` and `build` go back to 0 |
+| `minor` | the release adds features | `build` goes back to 0 |
+| `build` | every other release: fixes, small improvements, packaging | nothing else changes |
+
+- `build` is the default: `4.1.0` is followed by `4.1.1`. Every published release has its own version; a published
+  version is never built again with other content.
+- npm calls the third number `patch`. The workflow and `/release` take `build` and hand npm `patch`; `patch` still
+  works as an alias.
+- Tags are `v<major>.<minor>.<build>`, release commits are `release: v<major>.<minor>.<build>`.
+- The extra number in the Windows Setup and portable file names (`4.1.0.19`) is **not** part of the version. It is a
+  file marker that tells two compilations of one version apart (`FB_BUILD`, see
+  [packaging](packaging.md#artifact-matrix)).
+
 The artifact matrix itself (what each installer is, what is verified on it, the update
 feed per target) is specified in [packaging](packaging.md); this doc covers the sequence
 and the remote rules.
@@ -39,14 +59,14 @@ opened **Actions → Release → Run workflow** and pressed the button.
 
 | Input | Meaning |
 |---|---|
-| `version` | `patch` \| `minor` \| `major`, or an explicit `X.Y.Z`. Validated against a semver pattern inside the runner before it reaches `npm version` (P2-4); anything else fails the job. |
-| `build_number` | Build segment for the Windows artifacts: the 4th version part plus the Setup and portable file names. Empty = this run's number. |
+| `version` | `build` (default) \| `minor` \| `major`, or an explicit `<major>.<minor>.<build>`; `patch` is an alias of `build`. Validated against a pattern inside the runner before it reaches `npm version` (P2-4); anything else fails the job. |
+| `build_number` | File marker for the Windows artifacts, not the `build` of the version: the 4th part of the exe's file version and of the Setup and portable file names. Empty = this run's number. |
 | `artifacts_only` | Build the matrix from `ref` with **no** bump, tag, push, changelog, GitHub Release, or npm publish. The gate/dry-run leg. |
 | `ref` | Branch, tag, or SHA to build when `artifacts_only` is checked (default `main`). |
 | `apple` | Build the macOS leg. Default **false** (owner scope cut 2026-12-05: no Apple build until asked). `publish` and `publish-npm` accept that job being skipped and refuse only when it fails. |
 | `publish_npm` | Run the npm publish leg. Default **false**. Needs `NPM_TOKEN`; provenance attestation rides the runner's OIDC identity. |
 | `changelog` | Let the runner generate `CHANGELOG.md` with Claude Code. Default **false**: it needs `CLAUDE_KEY`, and without it the step's own grep gate fails. Author the `## [version]` section locally and commit it with the release instead. |
-| `changelog_base` | Base ref for the changelog commit range, instead of the previous `v*` tag. Empty = previous tag. Needed because the carried-over upstream tag `v0.3.11` points at `bdb10414`, not at this fork's replayed `release: v0.3.11` (`29379c1e`), so the default base narrates ~98 commits (OPEN-17). |
+| `changelog_base` | Base ref for the changelog commit range, instead of the previous `v*` tag. Empty = previous tag. Needed because the carried-over upstream tag `v0.3.11` points at `bdb10414`, not at this fork's replayed `release: v0.3.11`, so the default base narrates ~98 commits (OPEN-17). |
 
 ## 2. Job sequence (`version` run)
 

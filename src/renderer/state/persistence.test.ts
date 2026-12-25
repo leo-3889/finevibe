@@ -173,7 +173,7 @@ describe('hydrateLoadedState', () => {
     const state = baseState({});
     // A partial object reads a missing sub-key as false in the panel resolver,
     // which would silently switch those rows off. The four-key shape is what
-    // 940e9a5b wrote, before `ready`/`stopped` became listable.
+    // the first status filter wrote, before `ready`/`stopped` became listable.
     state.preferences = {
       activeSessionStatuses: { working: true, waiting: false, input: true, completed: true },
     } as unknown as PersistedState['preferences'];

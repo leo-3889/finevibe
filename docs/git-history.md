@@ -38,6 +38,14 @@ The fork `leo-3889/finevibe` MUST always be able to rebuild/rebase onto `origin`
   mean anything; do not prune the remote, its refs, or the fetched objects the fork
   descends from.
 
+### One-time exception: the per-release squash of 2026-12-25
+
+The owner asked for one commit per release. Everything between the FineVibe rename and `v4.0.1` became one commit,
+and everything between `v4.0.1` and `v4.1.0` another; `main` was force-pushed once and both tags were moved to the
+new commits. The files at both tags stayed identical, the pre-rename commits were not touched, and commits after
+`v4.1.0` were kept one by one. Commit hashes noted before that date for work after the rename no longer exist on
+`main`. This is not a precedent: the rule above still holds, and a new squash needs the owner's word again.
+
 ## The remotes, and which one pushes
 
 | Remote | URL | Push |

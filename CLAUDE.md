@@ -82,6 +82,13 @@ git diff --check
 container-only: it refuses to run on the host, and the runner proves the host
 was untouched before/after.
 
+## Version scheme (standing)
+
+FineVibe versions are **`<major>.<minor>.<build>`** (`4.1.0`): `major` for breaking or product-wide changes, `minor`
+for new features, `build` for every other release. A normal release raises `build` by one; npm calls that part
+`patch`. The 4th number in Windows file names (`FB_BUILD`) is a file marker, not part of the version. Full rule:
+[docs/release.md](docs/release.md#version-scheme).
+
 ## Todos layout (local-only, gitignored)
 
 `todos/` is never committed. Its shape is fixed:
@@ -151,7 +158,8 @@ PR #167, closed 2026-12-25 - its published history stays as the PR shows it) and
 fetchable: do not prune the remote, its refs, or fetched objects the fork descends from. Rebuild recipe: temp
 branch off `main` -> `git fetch origin && git rebase origin/main` on it -> full gate at the rebased tip ->
 fast-forward `main` (no merge commit, no force) -> push. If the recipe ever needs a force-push, merge commit,
-or rewrite to finish, the constraint is already broken - fix the history first, never the recipe. (Full text:
+or rewrite to finish, the constraint is already broken - fix the history first, never the recipe. One exception was made on the owner's
+word: the per-release squash of `main` on 2026-12-25; it is not a precedent. (Full text:
 [docs/git-history.md](docs/git-history.md).)
 
 ## Skills

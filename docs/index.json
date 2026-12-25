@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 481847,
+  "docs_size_bytes": 483893,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -15,7 +15,7 @@
     },
     {
       "path": "docs/README.md",
-      "size_bytes": 7890,
+      "size_bytes": 7898,
       "lines": 89,
       "read_when": "Read this when line and its Key facts, and every doc over 15 KB carries a linked Sections list, so the first screen tells you whether to keep reading.",
       "sections": [
@@ -950,8 +950,8 @@
     },
     {
       "path": "docs/git-history.md",
-      "size_bytes": 4317,
-      "lines": 87,
+      "size_bytes": 4944,
+      "lines": 95,
       "read_when": "Read this when pushing, rebasing, rewriting history, or touching remotes in this fork — it binds every branch and every push",
       "sections": [
         "The rule",
@@ -986,8 +986,8 @@
     },
     {
       "path": "docs/packaging.md",
-      "size_bytes": 18840,
-      "lines": 304,
+      "size_bytes": 18982,
+      "lines": 305,
       "read_when": "Read this when changing `package.json` build config, artifact names/templates, release workflows, icons, updater behavior, Linux/Windows packaging, or anything that affects what ships and how users install it.",
       "sections": [
         "Icons",
@@ -1188,10 +1188,11 @@
     },
     {
       "path": "docs/release.md",
-      "size_bytes": 9585,
-      "lines": 146,
+      "size_bytes": 10873,
+      "lines": 166,
       "read_when": "Read this when cutting a release, editing `.github/workflows/release.yml` or `/release`, or debugging published artifacts, npm publishing, or update feeds",
       "sections": [
+        "Version scheme",
         "1. The workflow is dispatch-only",
         "2. Job sequence (`version` run)",
         "3. Which remote pushes",
@@ -1372,7 +1373,7 @@
     },
     {
       "path": "docs/ui-conventions.md",
-      "size_bytes": 18892,
+      "size_bytes": 18873,
       "lines": 226,
       "read_when": "Read this when building renderer UI — tabs, modals, terminal paste/mouse behavior, status glyphs, or accessibility — or when adding a component, shortcut, or preference-driven surface.",
       "sections": [

@@ -33,13 +33,13 @@ npm run dist:win:local
 #   → electron-builder --win nsis zip --prepackaged out/win-unpacked --x64 \
 #       --publish never --config.npmRebuild=false --config.win.signAndEditExecutable=false
 #   → npm run win:verify:setup, then out/win-unpacked is deleted
-# -> out/FineVibe-Setup-<version>.<build>.exe (+ .exe.blockmap + latest.yml) and the win zip
-#    (`<build>` is $FB_BUILD; the win zip keeps its <version>-win-x64 name — the npm
+# -> out/FineVibe-Setup-<version>.<marker>.exe (+ .exe.blockmap + latest.yml) and the win zip
+#    (`<marker>` is $FB_BUILD, a file marker and not the `build` of <major>.<minor>.<build>; the win zip keeps its <version>-win-x64 name — the npm
 #    launcher fetches it by that name, so the segment never reaches build.win)
 ```
 
 **No step of this chain launches the app, and none can on a Linux box:** the
-exe smoke (start `out/FineVibe-Setup-<v>.<build>.exe`, then the installed app, and
+exe smoke (start `out/FineVibe-Setup-<v>.<marker>.exe`, then the installed app, and
 confirm a window plus a working terminal) is a **Windows-host step** run by
 hand after every local build. Every gate above is static — asar content,
 native ABI, exe resources — none of them executes the built app.
@@ -51,7 +51,7 @@ it says `.forge-meta` is missing, run `npx electron-builder install-app-deps` an
 the dir phase — do not delete the check.
 
 **Scope: `win.target` is `[nsis, portable, zip]`, and `dist:win:local` builds `nsis` +
-`zip` only.** The portable exe (`FineVibe-<version>.<build>.exe`, `build.portable.artifactName`)
+`zip` only.** The portable exe (`FineVibe-<version>.<marker>.exe`, `build.portable.artifactName`)
 is produced only by CI's `npx electron-builder --win` step (or a hand-run `npm run dist`) — the local flow neither builds nor verifies it,
 so "the local build is green" says nothing about the portable artifact.
 
@@ -61,7 +61,7 @@ exe icon within RGB delta 1.0 of `build/icon.png` at 32×32, `VersionInfo`
 `ProductName=FineVibe` / 4-part `FileVersion`. ~14 min on a loaded box (NSIS+zip phase
 ~5 min). CI releases are unaffected: the `windows-2022` runner calls `npx electron-builder --win` directly and
 electron-builder's full rcedit/vsign path embeds the icon natively — and stamps `FileVersion`
-from `--config.buildVersion=<version>.<build>`, the 4th-part segment the `build_number`
+from `--config.buildVersion=<version>.<marker>`, the 4th-part segment the `build_number`
 workflow_dispatch input sets (default: the run number). `win:stamp` is not in that path.
 The two `--config.*` flags are the host workarounds (blockers 1+2); the stamp step
 replaces exactly the icon/version resources they skip.
@@ -172,7 +172,8 @@ file, `9d7d0987`). The checks are one-liners; run them, then quote the result.
   (`PORTABLE_EXECUTABLE_DIR` gate), and the deb install is excluded too (linux feed ships
   the AppImage only); the About pane reports those gates as the reason instead of firing
   an `update:error` per manual click.
-- Cut a real version: `release.yml` `workflow_dispatch` mints version + changelog + tag;
+- Cut a real version: versions are `<major>.<minor>.<build>` (docs/release.md, "Version scheme"), a normal
+  release raises `build`; `release.yml` `workflow_dispatch` mints version + changelog + tag;
   a `-dev` suffix becomes `~dev` in deb metadata and is a prerelease everywhere else.
 - CI builds on `windows-2022`, pinned deliberately: the `windows-latest` (2025) image
   breaks node-gyp's Visual Studio detection when compiling node-pty (`release.yml:530-532`,

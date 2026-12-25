@@ -4,9 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version bump type (patch, minor, major) or explicit version (e.g. 0.3.0)'
+        # <major>.<minor>.<build>, see docs/release.md "Version scheme".
+        description: 'Which part of <major>.<minor>.<build> to raise (build, minor, major), or an explicit version (e.g. 4.1.1)'
         required: true
-        default: 'patch'
+        default: 'build'
         type: string
       artifacts_only:
         description: 'Build the artifact matrix from "ref"; no bump, tag, push, or publish'
@@ -19,13 +20,13 @@ on:
         default: 'main'
         type: string
       build_number:
-        description: 'Build segment for the Windows artifacts (4th version part + Setup/portable names). Empty = this run number'
+        description: 'File marker for the Windows artifacts (extra 4th number, not part of the version). Empty = this run number'
         required: false
         default: ''
         type: string
       changelog_base:
         # OPEN-17: the carried-over upstream tag v0.3.11 points at bdb10414, not at this
-        # fork's replayed "release: v0.3.11" (29379c1e), so the "previous v* tag" base
+        # fork's replayed "release: v0.3.11", so the "previous v* tag" base
         # narrates ~98 commits; this overrides only the base ref of that range.
         description: 'Base ref for the changelog commit range instead of the previous v* tag. Empty = previous tag (default behaviour)'
         required: false
@@ -133,10 +134,11 @@ jobs:
           VERSION_INPUT: ${{ inputs.version }}
         run: |
           case "$VERSION_INPUT" in
+            build) VERSION_INPUT=patch ;; # npm's name for the third number
             patch|minor|major) ;;
             *)
               if ! [[ "$VERSION_INPUT" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-                echo "Invalid version input: $VERSION_INPUT (expected patch/minor/major or X.Y.Z)" >&2
+                echo "Invalid version input: $VERSION_INPUT (expected build/minor/major or <major>.<minor>.<build>)" >&2
                 exit 1
               fi
               ;;

@@ -92,7 +92,7 @@ function bridgeMethods(api: Record<string, Record<string, unknown>>): Array<[str
   return out;
 }
 
-// The declared parameter count of the bridge methods `a29bebc1` changed when it
+// The declared parameter count of the bridge methods the host-argument removal changed when it
 // dropped the dead hostId tails (18 arity sites, `pty:create` from 11 to 10).
 // `pty:create` grew BACK to 11 with a LIVE trailing arg, `sourceSessionId`: the
 // history row's OWN ui session id, passed when resuming a FineVibe launch so
@@ -209,7 +209,7 @@ describe('preload bridge (row 22)', () => {
     }
     expect(offenders).toEqual([]);
     // A pinned path that no longer exists would silently stop guarding, which is
-    // how the assertions a29bebc1 claimed to add went missing.
+    // how the assertions that change claimed to add went missing.
     const present = new Set(methods.map(([path]) => path));
     expect(Object.keys(PINNED_ARITY).filter((path) => !present.has(path))).toEqual([]);
   });

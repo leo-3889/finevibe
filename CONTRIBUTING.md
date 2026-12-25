@@ -83,6 +83,9 @@ that doc in the same commit.
 
 ## Releases and Packaging
 
+Versions are `<major>.<minor>.<build>`; a normal release raises `build`. See the
+[version scheme](docs/release.md#version-scheme).
+
 Releases are cut by the `Release` workflow (`workflow_dispatch` on
 `.github/workflows/release.yml`); it bumps the version, generates
 `CHANGELOG.md`, tags, and publishes installers for Linux (deb +

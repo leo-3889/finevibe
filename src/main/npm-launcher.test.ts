@@ -819,8 +819,8 @@ describe('packaged build configuration', () => {
     expect(build.files).not.toContain('!dist/**/*.map');
   });
 
-  it('keeps the build-number segment out of every artifact name the launcher fetches', () => {
-    // OPEN-16: `4.0.0.<build>` is a Windows-only on-disk marker — the NSIS Setup and
+  it('keeps the FB_BUILD file marker out of every artifact name the launcher fetches', () => {
+    // OPEN-16: `4.0.0.<marker>` is a Windows-only on-disk marker, not part of <major>.<minor>.<build> — the NSIS Setup and
     // portable names carry `${env.FB_BUILD}` so a build is identifiable in a folder of
     // installers. It must not reach `build.win` or `build.linux`: `bin/finevibe.js`
     // downloads the win zip (:51), the mac zip (:55-56) and the AppImage (:63) by
@@ -842,6 +842,13 @@ describe('packaged build configuration', () => {
       'utf8',
     );
     expect(workflow).toContain('FB_BUILD: ${{ inputs.build_number || github.run_number }}');
+  });
+
+  it('takes `build` as the default bump and hands npm its own word for it', () => {
+    // Versions are <major>.<minor>.<build> (docs/release.md, "Version scheme").
+    const workflow = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'release.yml'), 'utf8');
+    expect(workflow).toMatch(/ {6}version:\r?\n(?: {8}.*\r?\n)*? {8}default: 'build'/);
+    expect(workflow).toContain('build) VERSION_INPUT=patch ;;');
   });
 
   it('leaves the mac artifact names at the builder defaults (row 72)', () => {
