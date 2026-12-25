@@ -36,7 +36,8 @@
   "files": [
     "bin/",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "engines": {
     "node": ">=18"
@@ -86,6 +87,10 @@
       "build/icon.png",
       "!**/*.test.js",
       "!**/node_modules/zod/src/**"
+    ],
+    "extraResources": [
+      "LICENSE",
+      "THIRD-PARTY-NOTICES.md"
     ],
     "asarUnpack": [
       "**/node_modules/better-sqlite3/**"

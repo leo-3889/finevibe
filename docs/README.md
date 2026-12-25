@@ -58,7 +58,7 @@ linked **Sections** list, so the first screen tells you whether to keep reading.
 Related files at the repository root:
 
 - [../README.md](../README.md) — what this fork adds, install, known limits
-- [../README.upstream.md](../README.upstream.md) — the upstream product README (snapshot, not verbatim)
+- [../THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) — the license notice of the project FineVibe began from
 - [../CONTRIBUTING.md](../CONTRIBUTING.md) — setup, the required checks, commit and PR rules
 - [../HOOKS.md](../HOOKS.md) — Claude hook compatibility: version-specific event payloads and status mapping
   (27 KB)

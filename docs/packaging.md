@@ -245,6 +245,13 @@ rejects `identity: null` combined with the flag (`MacPackager.sign`'s
 (`-c.mac.identity=null -c.mac.notarize=false -c.mac.forceCodeSigning=false`);
 release runs keep the flag and the loud failure.
 
+## License files
+
+`LICENSE` and `THIRD-PARTY-NOTICES.md` ship in every package: next to `app.asar` through `build.extraResources`,
+and in the npm tarball through `files`. The second file carries the MIT notice of Vibeyard, the project FineVibe
+began from; that license asks for its notice in every copy, so neither entry may be dropped
+(`src/main/npm-launcher.test.ts` pins both).
+
 ## Build output directories
 
 `dist/` holds compiled app code only (tsc/esbuild: `dist/main`,

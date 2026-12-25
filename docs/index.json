@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 481290,
+  "docs_size_bytes": 481847,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -15,7 +15,7 @@
     },
     {
       "path": "docs/README.md",
-      "size_bytes": 7881,
+      "size_bytes": 7890,
       "lines": 89,
       "read_when": "Read this when line and its Key facts, and every doc over 15 KB carries a linked Sections list, so the first screen tells you whether to keep reading.",
       "sections": [
@@ -950,8 +950,8 @@
     },
     {
       "path": "docs/git-history.md",
-      "size_bytes": 4151,
-      "lines": 79,
+      "size_bytes": 4317,
+      "lines": 87,
       "read_when": "Read this when pushing, rebasing, rewriting history, or touching remotes in this fork — it binds every branch and every push",
       "sections": [
         "The rule",
@@ -986,12 +986,13 @@
     },
     {
       "path": "docs/packaging.md",
-      "size_bytes": 18458,
-      "lines": 297,
+      "size_bytes": 18840,
+      "lines": 304,
       "read_when": "Read this when changing `package.json` build config, artifact names/templates, release workflows, icons, updater behavior, Linux/Windows packaging, or anything that affects what ships and how users install it.",
       "sections": [
         "Icons",
         "Artifact matrix",
+        "License files",
         "Build output directories",
         "Local pipeline",
         "Disk hygiene"

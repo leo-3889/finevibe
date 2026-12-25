@@ -1071,7 +1071,9 @@ describe('published launcher manifest', () => {
 
   it('ships only bin/ plus docs in the tarball', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
-    expect(pkg.files).toEqual(['bin/', 'README.md', 'LICENSE']);
+    expect(pkg.files).toEqual(['bin/', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md']);
+    // The MIT license of the code FineVibe grew from asks for its notice in every copy.
+    expect(pkg.build.extraResources).toEqual(['LICENSE', 'THIRD-PARTY-NOTICES.md']);
     expect(pkg.bin).toEqual({ finevibe: 'bin/finevibe.js' });
   });
 

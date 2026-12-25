@@ -11,7 +11,7 @@
 > - The Release workflow's `git push origin main` is legitimate — inside a GitHub Actions runner `origin` is
 > the workflow's own repo, not upstream.
 > - NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` or its pre-rename
-> commits; it backs open upstream PR #167.
+> commits; it backed upstream PR #167 (closed 2026-12-25).
 > - Keep `origin` fetchable: never prune the remote, its refs, or the fetched objects the fork descends from.
 > - Rebuild recipe: temp branch → `rebase origin/main` → full gate → fast-forward `main` → push to `fork`;
 > needing a force-push or merge commit means the constraint is already broken.
@@ -32,8 +32,8 @@ The fork `leo-3889/finevibe` MUST always be able to rebuild/rebase onto `origin`
 
 - **NEVER** force-push or history-rewrite
   `feat/multi-provider-status-and-profile-scoping`, and never rewrite the pre-rename
-  commits. That branch backs open upstream PR #167: its published history is not ours to
-  change, and a rewrite breaks the PR as seen from `origin`.
+  commits. That branch backed upstream PR #167 (closed 2026-12-25): its published history
+  stays as the PR shows it.
 - Keep `origin` fetchable. The rebase target has to stay reachable for the constraint to
   mean anything; do not prune the remote, its refs, or the fetched objects the fork
   descends from.
@@ -44,6 +44,16 @@ The fork `leo-3889/finevibe` MUST always be able to rebuild/rebase onto `origin`
 |---|---|---|
 | `origin` | `https://github.com/elirantutia/vibeyard.git` | **refused** — the push URL is disabled by this constraint; `origin` is fetch-only |
 | `fork` | `https://github.com/leo-3889/finevibe.git` | the published fork; every local push from a developer machine goes here |
+
+To set up a fresh clone this way:
+
+```bash
+git clone https://github.com/leo-3889/finevibe.git && cd finevibe
+git remote rename origin fork
+git remote add origin https://github.com/elirantutia/vibeyard.git
+git remote set-url --push origin no-push   # origin is fetch-only
+git fetch origin
+```
 
 Consequences that read as surprises:
 
@@ -73,6 +83,4 @@ means the constraint is already broken: fix the history question first, never th
 ## Related
 
 - [Release procedure](release.md) — what the release push targets, and why.
-- [README "Sync"](../README.md#sync) — the clone-side remote layout for a contributor
-  working on the fork.
 - `CLAUDE.md` — the one-paragraph contributor-guide summary of this file.

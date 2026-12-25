@@ -868,7 +868,7 @@ jobs:
       - name: Strip app dependencies from the launcher manifest
         # P2-14: the published npm package is the thin launcher — a
         # downloader for the packaged app (see bin/finevibe.js). It ships
-        # bin/, README.md and LICENSE only ("files"), and needs NONE of the
+        # bin/, README.md, LICENSE and THIRD-PARTY-NOTICES.md only ("files"), and needs NONE of the
         # app's runtime dependencies: publishing them made every
         # `npm i -g finevibe` resolve 16 app packages, compiling native
         # modules (better-sqlite3, node-pty) on the user's machine for a

@@ -146,12 +146,12 @@ regression - that takes one command and has twice saved a false alarm here.
 - The integration branch is `main` (2026-12-09: `new-base` was folded into it and deleted;
   local `main` is a fast-forward of `fork/main`). Local branches are kept to three: `main`,
   `feat/multi-provider-status-and-profile-scoping` (PR #167) and `extract/hosts-standalone`
-  (multi-host, named in the README). Stale lines are `archive/*` tags, not branches.
-- Upstream PR #167 breaks if the `feature/*` branches under it are rebuilt. The constraint
+  (multi-host). Stale lines are `archive/*` tags, not branches.
+- Upstream PR #167 was closed on 2026-12-25; its branch still must not be rebuilt. The constraint
   lives in `CLAUDE.md`'s "Git history constraint" section; there is no separate archive
   file for it on this tree.
 - Never force-push or rewrite `feat/multi-provider-status-and-profile-scoping`: its
-  published history backs that open PR and is not ours to change.
+  published history stays as that PR shows it.
 
 ## Subagent lanes (measured 2026-12-06)
 
