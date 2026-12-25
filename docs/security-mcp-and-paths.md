@@ -55,13 +55,13 @@ crash is archived for a session that never spawned. The per-launch sessionDir (P
 
 The fs channels that stat/enumerate renderer-named directories take the read gate widened with the home tree
 (`isAllowedEnumeratePath` = `isAllowedReadPath` + `isWithinHomeTree` + `isWithinDefaultProjectsFolder`,
-`src/main/ipc/fs-domains.ts:77-160`): known projects + CLI config allowlist + the home tree + the default
+`src/main/ipc/fs-domains.ts:78-169`): known projects + CLI config allowlist + the home tree + the default
 projects folder, because the pre-project add (`fs:isDirectory`) and new-project picker (`fs:listDirs`) flows
 run in home before any project exists. `fs:listDirs` on a directory outside home + known roots asks the
 confirm dialog first — Cancel is the default and the deny answer, the same shape as the MCP remote-host
 connect — and returns `[]` on deny (P1-19); the answer is memoized per canonical dir for the session and
 concurrent callers share one in-flight confirm dialog (`outsideHomeConsent`/`outsideHomeConsentInFlight` +
-`confirmHomeOutsideListingOnce`, `src/main/ipc/fs-domains.ts:223-237`), so a keystroke burst on the
+`confirmHomeOutsideListingOnce`, `src/main/ipc/fs-domains.ts:234-247`), so a keystroke burst on the
 Add-Project path input pops at most one native dialog per dir (S4-04, C2M-10); `fs:isDirectory` outside home +
 known roots asks the same confirm and answers `false` on Cancel (P2-38: it is `fs:exists`' existence oracle
 with a second spelling — the original silent `false` without statting reported existing non-home directories,
@@ -69,12 +69,12 @@ the Windows norm of projects on `E:\` drives, to project-add as "Directory does 
 probes it in the New Project modal on blur, Browse, autocomplete selection, the programmatic name→path rewrite
 and once for the open prefill — the prefill and the rewrite are the default projects folder and its child,
 both enumerate roots, so neither can raise the confirm; it never probes per keystroke on a hand-typed path,
-and never on modal dismissal. `fs:unwatchDir` mirrors `fs:watchDir`'s `isAllowedReadPath` gate (P2-30):
+and never on modal dismissal. `fs:unwatchDir` mirrors `fs:watchDir`'s `isAllowedProbePath` gate (P2-30):
 unwatch is destructive — the watcher refcounts by path alone, so any frame naming a watched dir silently drops
 the other frames' refs — and a path the watch side refuses must not be unwatchable.
 
 The enumerate root set above also includes the preferences' default projects folder
-(`isWithinDefaultProjectsFolder`, `src/main/ipc/fs-domains.ts:121-126`): the New Project modal composes
+(`isWithinDefaultProjectsFolder`, `src/main/ipc/fs-domains.ts:132-137`): the New Project modal composes
 `<defaultProjectsFolder>/<name>` and probes it BEFORE the project exists, and on Windows that folder is
 routinely a second drive (`E:\dev`) — under the old root set the probe opened a confirm whose Cancel
 `fs:isDirectory` answered as "Directory does not exist" for a directory that exists. It is an ENUMERATE root
@@ -123,8 +123,15 @@ The git chain closed the two links that made `~/.claude` a recursive-delete targ
 admitted watched roots through the READ allowlist, `requireGitRoot` trusts `gitWatchedRoots`, and an untracked
 discard with an empty `filePath` resolved to the watched directory itself. `git:watchProject` now registers at
 the PROJECT tier (`isWithinKnownProject`) — the CLI config trees stay readable for the config panels and never
-join the watched set; legit watches pass the active project's path, and out-of-tree worktrees are project dirs
-by the same gate. `requireGitFilePath` refuses spellings that resolve to the root (`''`, `.`, `x/..`) before
+join the watched set; legit watches pass the active project's path. A worktree outside the project folder is
+not a project dir and is never admitted by a watch. It has its own route (OPEN-260): when `git:getWorktrees` runs on a
+project root, main records the folders its own `git worktree list` returned (`rememberProjectWorktrees`,
+`src/main/project-gates.ts`), and `requireGitRoot` accepts exactly those folders - not a parent, not a subfolder. Listing from a
+worktree, or from a repository nested in the project, records nothing. Each folder must pass the project-path check
+(`canonicalGateRoot`, `src/main/store.ts`), so a CLI config folder, the home folder or a filesystem root stays refused even if
+`.git/worktrees` names it. The next listing drops a removed worktree, and closing the project drops them all. The diff tab
+needs two more answers there: `fs:exists` and `fs:watchDir`/`fs:unwatchDir` also accept paths inside such a worktree
+(`isAllowedProbePath`, `src/main/ipc/fs-domains.ts`); every other `fs:` channel still refuses them. `requireGitFilePath` refuses spellings that resolve to the root (`''`, `.`, `x/..`) before
 any handler runs — every git file channel is a single-file op. And `gitDiscardFile` (`src/main/git-status.ts
 gitDiscardFile`) proves its own bounds on every call: the cwd must sit inside a real working tree (`rev-parse
 --show-toplevel`), the target must be strictly inside the tree root, and an untracked discard requires git's

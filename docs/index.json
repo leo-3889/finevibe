@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 478572,
+  "docs_size_bytes": 480714,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -307,7 +307,7 @@
     },
     {
       "path": "docs/features/platform-ipc-security.md",
-      "size_bytes": 24526,
+      "size_bytes": 25024,
       "lines": 133,
       "read_when": "Read this when changing MCP servers, keychain/prerequisites, the npm launcher or auto-updater, any IPC channel, or a security gate. Part of the [feature reference](../FEATURES.md) (§23, §27, §28, §29, §30). Each row: behavior, owning module(s), tests, notes. `UNTESTED` = no test file exercises the module directly.",
       "sections": [
@@ -350,6 +350,7 @@
         "src/main/ipc/fs-domains.ts",
         "src/main/ipc/git-domains.test.ts",
         "src/main/ipc/git-domains.ts",
+        "src/main/ipc/git-worktree-roots.real.test.ts",
         "src/main/ipc/leaf-domains.ts",
         "src/main/ipc/support-domains.ts",
         "src/main/lead-review.ts",
@@ -509,7 +510,7 @@
     },
     {
       "path": "docs/features/projects-files-git.md",
-      "size_bytes": 27587,
+      "size_bytes": 28314,
       "lines": 58,
       "read_when": "Read this when changing the sidebar, project add/remove/grouping, the file tree or file manager, the git panel, file watching, directory browsing or project search, or the sidebar's project list search. Part of the [feature reference](../FEATURES.md) (§2, §21, §22, §31). Each row: behavior, owning module(s), tests, notes. `UNTESTED` = no test file exercises the module directly.",
       "sections": [
@@ -598,12 +599,16 @@
         "src/main/ipc-handlers.ts",
         "src/main/ipc/fs-domains.ts",
         "src/main/ipc/git-domains.ts",
+        "src/main/ipc/git-worktree-roots.real.test.ts",
+        "src/main/project-gates.ts",
         "src/main/provider-config-utils.ts",
         "src/main/session-deep-search.test.ts",
         "src/main/session-deep-search.ts",
         "src/main/session-search-index.test.ts",
         "src/main/session-search-index.ts",
         "src/main/session-search-pipeline.test.ts",
+        "src/renderer/components/file-viewer.test.ts",
+        "src/renderer/components/file-viewer.ts",
         "src/renderer/components/git-panel.test.ts",
         "src/renderer/components/git-panel.ts",
         "src/renderer/components/team/frontmatter.test.ts",
@@ -1242,8 +1247,8 @@
     },
     {
       "path": "docs/security-mcp-and-paths.md",
-      "size_bytes": 21196,
-      "lines": 230,
+      "size_bytes": 22113,
+      "lines": 237,
       "read_when": "Read this when changing MCP connect/write paths, the pty launch gate, filesystem enumerate/confirm gates, managed-config reads, or the gate-root set.",
       "sections": [
         "MCP, launch and filesystem gates",
@@ -1265,6 +1270,7 @@
         "src/main/mcp-client.ts",
         "src/main/mcp-ipc-handlers.ts",
         "src/main/profiles.ts",
+        "src/main/project-gates.ts",
         "src/main/store.ts",
         "src/renderer/early-crash.ts"
       ]

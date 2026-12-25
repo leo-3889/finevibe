@@ -28,7 +28,7 @@ import { canonicalPath, canonicalRoot, resolveUserPath, isBinaryBuffer, isMacPac
 import { getGitBinary } from '../git-status';
 import { isMac, isWin } from '../platform';
 import { getMainWindow } from '../main-window';
-import { isKnownProjectRoot, isWithinKnownProject } from '../project-gates';
+import { isKnownProjectRoot, isWithinKnownProject, isWithinProjectWorktree } from '../project-gates';
 import { safeOn } from './safe-on';
 import { detectGitCheckoutUrl } from '../../shared/git-url';
 import type { ReadFileResult, FileStatResult } from '../../shared/types';
@@ -102,6 +102,16 @@ function isAllowedReadPath(resolvedPath: string): boolean {
 
   const target = canonicalPath(resolvedPath);
   return allowedPaths.some(allowed => isWithin(canonicalRoot(allowed), target));
+}
+
+/**
+ * Gate of fs:exists and fs:watchDir/unwatchDir: the read gate plus the worktrees main
+ * found for an open project (OPEN-260). A diff tab asks whether its file is still there
+ * (and closes when it is not) and watches its folder. It learns existence and change
+ * only; file contents of such a worktree go through `git:getDiff`.
+ */
+function isAllowedProbePath(resolvedPath: string): boolean {
+  return isAllowedReadPath(resolvedPath) || isWithinProjectWorktree(resolvedPath);
 }
 
 /**
@@ -666,7 +676,7 @@ export function registerFsDomains(): void {
       // OPEN-108: the single resolve step - `~`/`%NAME%` expansion plus
       // normalization; bare path.resolve left a typed `~\...` literal.
       const resolved = resolveUserPath(givenPath(filePath));
-      if (!isAllowedReadPath(resolved)) return false;
+      if (!isAllowedProbePath(resolved)) return false;
       return fs.existsSync(resolved);
     } catch {
       return false;
@@ -789,7 +799,7 @@ export function registerFsDomains(): void {
   ipcMain.on('fs:watchDir', safeOn('fs:watchDir', (event, dirPath: string) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const resolved = path.resolve(givenPath(dirPath));
-    if (!isAllowedReadPath(resolved)) return;
+    if (!isAllowedProbePath(resolved)) return;
     if (win) setFileWatcherWindow(win);
     watchDir(resolved);
   }));
@@ -800,7 +810,7 @@ export function registerFsDomains(): void {
     // refcounts by path alone, so any frame naming a watched dir silently
     // drops the other frames' refs. A path the watch side refuses must not
     // be unwatchable.
-    if (!isAllowedReadPath(resolved)) return;
+    if (!isAllowedProbePath(resolved)) return;
     unwatchDir(resolved);
   }));
 }

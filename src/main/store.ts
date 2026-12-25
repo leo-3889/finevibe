@@ -492,6 +492,14 @@ function validateGateRoot(rawPath: unknown): { canonical: string } | { drop: str
   return recheckCanonicalRoot(canonical);
 }
 
+/** The canonical form of a folder that may join a gate root set, or null when it
+ * is missing, a filesystem root, the home folder (or above it) or inside a CLI
+ * config tree. The same rule a project path passes, for roots found by main. */
+export function canonicalGateRoot(rawPath: string): string | null {
+  const validated = validateGateRoot(rawPath);
+  return 'canonical' in validated ? validated.canonical : null;
+}
+
 // PA-08: every save re-derived the whole gate root set — per project one
 // statSync + one realpathSync (plus the CLI roots realpath'd in the loop),
 // ≈2N syscalls per 300 ms throttle window during every renderer mutation

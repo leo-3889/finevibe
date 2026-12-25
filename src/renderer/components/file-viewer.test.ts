@@ -12,6 +12,7 @@ vi.mock('./search-bar.js', () => ({ destroySearchBar: vi.fn() }));
 
 import {
   createFileViewerPane,
+  destroyFileViewerPane,
   showFileViewerPane,
   getFileViewerInstance,
 } from './file-viewer.js';
@@ -128,5 +129,65 @@ describe('CRLF rendering (git diff viewer)', () => {
   it('leaves a pure-LF diff unchanged', async () => {
     const body = await renderDiff('lf', 'lf.ts', '+a\nb\nc');
     expect(rowsIn(body)).toHaveLength(3);
+  });
+});
+
+// OPEN-260: main admits a worktree outside the project only after it listed the
+// project's worktrees itself. A tab restored at startup is ahead of the first poll.
+describe('diff tab on a worktree outside the project', () => {
+  function stubListing(): { list: ReturnType<typeof vi.fn>; settle: () => void; fail: () => void } {
+    let settle!: () => void;
+    let fail!: () => void;
+    const list = vi.fn(() => new Promise<unknown[]>((resolve, reject) => {
+      settle = () => resolve([]);
+      fail = () => reject(new Error('refused'));
+    }));
+    (window.finevibe.git as unknown as { getWorktrees: unknown }).getWorktrees = list;
+    return { list, settle: () => settle(), fail: () => fail() };
+  }
+
+  it('asks main to list the worktrees before it watches or loads', async () => {
+    const { list, settle } = stubListing();
+    createFileViewerPane('wt1', 'src/a.ts', 'working', '/beside');
+    showFileViewerPane('wt1', false);
+    await Promise.resolve();
+    expect(list).toHaveBeenCalledWith('/proj');
+    expect(window.finevibe.fs.watchDir).not.toHaveBeenCalled();
+    expect(diffByFile.size).toBe(0);
+
+    settle();
+    await vi.waitFor(() => expect(diffByFile.has('src/a.ts')).toBe(true));
+    expect(window.finevibe.fs.watchDir).toHaveBeenCalledWith('/beside/src');
+    destroyFileViewerPane('wt1');
+    expect(window.finevibe.fs.unwatchDir).toHaveBeenCalledWith('/beside/src');
+  });
+
+  it('still loads when the listing fails, so main decides', async () => {
+    const { fail } = stubListing();
+    createFileViewerPane('wt2', 'b.ts', 'working', '/beside');
+    showFileViewerPane('wt2', false);
+    fail();
+    await vi.waitFor(() => expect(diffByFile.has('b.ts')).toBe(true));
+    destroyFileViewerPane('wt2');
+  });
+
+  it('a tab closed while listing neither watches nor drops another tab\'s watch', async () => {
+    const { settle } = stubListing();
+    createFileViewerPane('wt3', 'c.ts', 'working', '/beside');
+    showFileViewerPane('wt3', false);
+    destroyFileViewerPane('wt3');
+    settle();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(window.finevibe.fs.watchDir).not.toHaveBeenCalled();
+    expect(window.finevibe.fs.unwatchDir).not.toHaveBeenCalled();
+  });
+
+  it('a tab on the project folder lists nothing', () => {
+    const { list } = stubListing();
+    createFileViewerPane('wt4', 'd.ts', 'working', '/proj');
+    showFileViewerPane('wt4', false);
+    expect(list).not.toHaveBeenCalled();
+    expect(window.finevibe.fs.watchDir).toHaveBeenCalledWith('/proj');
+    destroyFileViewerPane('wt4');
   });
 });

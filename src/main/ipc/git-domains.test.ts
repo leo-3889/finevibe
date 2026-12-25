@@ -42,6 +42,8 @@ vi.mock('../git-watcher', () => ({ startGitWatcher: vi.fn() }));
 vi.mock('../main-window', () => ({ getMainWindow: () => null }));
 vi.mock('../project-gates', () => ({
   isWithinKnownProject: () => knownProject.value,
+  isProjectWorktreeRoot: () => false,
+  rememberProjectWorktrees: vi.fn(),
 }));
 
 import { registerGitDomains, requireGitRoot } from './git-domains';

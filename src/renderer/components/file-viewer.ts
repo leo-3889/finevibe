@@ -10,6 +10,12 @@ interface FileViewerInstance {
   area: string;
   worktreePath?: string;
   resolvedPath: string | null;
+  // Directory this pane holds a watch on; null until the watch was requested.
+  watchedDir: string | null;
+  // Settles once main has listed the project's worktrees (OPEN-260). Main refuses
+  // a worktree outside the project before that, and a tab restored at startup asks
+  // ahead of the first git poll. Null when the tab is on the project folder.
+  worktreeListed: Promise<void> | null;
   loaded: boolean;
   // Per-instance so concurrent pane loads don't discard each other; a
   // superseded reload of the SAME pane is still dropped.
@@ -106,6 +112,8 @@ async function loadDiff(instance: FileViewerInstance, sessionId: string): Promis
   const project = appState.activeProject;
   if (!project) return;
 
+  if (instance.worktreeListed) await instance.worktreeListed;
+
   if (instance.area === 'untracked') {
     if (await closeSessionIfFileMissing(sessionId, resolveFilePath(instance))) return;
   }
@@ -199,16 +207,14 @@ export function createFileViewerPane(sessionId: string, filePath: string, area: 
   body.className = 'file-viewer-body';
   el.appendChild(body);
 
-  const instance: FileViewerInstance = { element: el, filePath, area, worktreePath, resolvedPath: null, loaded: false, loadGeneration: 0 };
+  const instance: FileViewerInstance = { element: el, filePath, area, worktreePath, resolvedPath: null, watchedDir: null, worktreeListed: null, loaded: false, loadGeneration: 0 };
   instances.set(sessionId, instance);
 }
 
 export function destroyFileViewerPane(sessionId: string): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
-  if (instance.resolvedPath) {
-    window.finevibe.fs.unwatchDir(dirname(instance.resolvedPath));
-  }
+  if (instance.watchedDir) window.finevibe.fs.unwatchDir(instance.watchedDir);
   pendingReloads.delete(sessionId);
   if (pendingReloads.size === 0 && removeSelectionListener) {
     removeSelectionListener();
@@ -232,7 +238,17 @@ export function showFileViewerPane(sessionId: string, isSplit: boolean): void {
     const fullPath = resolveFilePath(instance);
     instance.resolvedPath = fullPath;
     ensureFileChangedListener();
-    window.finevibe.fs.watchDir(dirname(fullPath));
+    const watch = (): void => {
+      if (instances.get(sessionId) !== instance) return; // closed while listing
+      instance.watchedDir = dirname(fullPath);
+      window.finevibe.fs.watchDir(instance.watchedDir);
+    };
+    const project = appState.activeProject;
+    if (project && instance.worktreePath && instance.worktreePath !== project.path) {
+      instance.worktreeListed = window.finevibe.git.getWorktrees(project.path).then(watch, watch);
+    } else {
+      watch();
+    }
   }
 
   loadDiffGuarded(instance, sessionId);

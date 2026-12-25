@@ -38,7 +38,7 @@ import {
 import { startGitWatcher } from '../git-watcher';
 import { getMainWindow } from '../main-window';
 import { canonicalPath, canonicalRoot, isWithin } from '../fs-utils';
-import { isWithinKnownProject } from '../project-gates';
+import { isProjectWorktreeRoot, isWithinKnownProject, rememberProjectWorktrees } from '../project-gates';
 import { safeOn } from './safe-on';
 import { isWin } from '../platform';
 
@@ -52,9 +52,10 @@ export interface GitDomainsDeps {
 
 /**
  * git:* handlers run real git (and `rm -r` on untracked discard) in an
- * IPC-supplied cwd. Bound every git root to a known project directory or a
- * root the git panel actively watches — worktrees live outside the project
- * dir by design — so a compromised renderer cannot aim git (or the
+ * IPC-supplied cwd. Bound every git root to a known project directory, a
+ * root the git panel actively watches, or a worktree main itself found in
+ * `git worktree list` of an open project (OPEN-260: worktrees usually live
+ * outside the project dir) — so a compromised renderer cannot aim git (or the
  * recursive-delete sink) at arbitrary cwds. P1-17: watched roots enter the
  * set only through git:watchProject's PROJECT-tier gate — the read
  * allowlist's CLI config dirs never join it — and the destructive sink
@@ -74,8 +75,8 @@ export function requireGitRoot(channel: string, projectPath: string): string {
   // spelling bypass a gate the other spelling passed - and counted as a second
   // root, evicting a real watched worktree.
   const canonical = canonicalRoot(resolved);
-  if (!isWithinKnownProject(canonical) && !gitWatchedRoots.has(canonical)) {
-    console.warn(`${channel} blocked: ${resolved} is not a known project or watched worktree`);
+  if (!isWithinKnownProject(canonical) && !gitWatchedRoots.has(canonical) && !isProjectWorktreeRoot(canonical)) {
+    console.warn(`${channel} blocked: ${resolved} is not a known project or one of its worktrees`);
     throw new Error('Path is not within a known project');
   }
   return resolved;
@@ -114,7 +115,14 @@ export function registerGitDomains(deps: GitDomainsDeps): void {
     return getGitDiff(root, rel, area);
   });
 
-  ipcMain.handle('git:getWorktrees', (_event, projectPath: string) => getGitWorktrees(requireGitRoot('git:getWorktrees', projectPath)));
+  ipcMain.handle('git:getWorktrees', (_event, projectPath: string) => {
+    const root = requireGitRoot('git:getWorktrees', projectPath);
+    return getGitWorktrees(root).then((worktrees) => {
+      // Before the answer leaves main: the renderer may use a listed path at once.
+      rememberProjectWorktrees(root, worktrees.filter((w) => !w.isBare).map((w) => w.path));
+      return worktrees;
+    });
+  });
 
   ipcMain.handle('git:stageFile', async (_event, projectPath: string, filePath: string) => {
     const root = requireGitRoot('git:stageFile', projectPath);
@@ -144,8 +152,8 @@ export function registerGitDomains(deps: GitDomainsDeps): void {
     // config trees (~/.claude, ~/.codex, ~/.gemini, ~/.copilot, the
     // ClaudeCode dirs) stay read-allowed for the config panels and never
     // join the set of roots a renderer can aim git: channels at. Legit
-    // watch callers pass the active project's path (git-status.ts), and
-    // out-of-tree worktrees are project dirs by the same gate.
+    // watch callers pass the active project's path (git-status.ts); a
+    // worktree outside it is admitted by git:getWorktrees, never here.
     if (!isWithinKnownProject(resolved)) {
       console.warn(`git:watchProject blocked: ${resolved}`);
       return;

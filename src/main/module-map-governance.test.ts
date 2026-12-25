@@ -88,6 +88,7 @@ const ALLOWLIST: Record<string, string> = {
   'targetCanonicalCache@fs-utils.ts': 'capped:TARGET_CANONICAL_CACHE_MAX (LRU + TTL)',
   'metaCache@launch-session-dir.ts': 'capped:META_CACHE_MAX (FIFO evict oldest dir meta)',
   'gitWatchedRoots@ipc/git-domains.ts': 'capped:MAX_GIT_WATCHED_ROOTS (FIFO evict oldest root; row 26 slice 6 repath from ipc-handlers.ts)',
+  'worktreesByProject@project-gates.ts': 'capped:MAX_WORKTREE_PROJECTS (LRU evict oldest listed project; each value holds at most MAX_WORKTREES_PER_PROJECT roots)',
   'foldsCaseByDir@settings-guard.ts': 'capped:FOLDS_CASE_BY_DIR_MAX (FIFO evict oldest probed dir)',
   'statusTailCache@providers/pi-compatible-transcripts.ts': 'capped:MAX_STATUS_TAIL_CACHE (LRU evict oldest tail)',
   'textCache@session-deep-search.ts': 'capped:MAX_CACHE_ENTRIES + MAX_CACHE_CHARS (LRU evict oldest)',
