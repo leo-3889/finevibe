@@ -809,7 +809,7 @@
     "updateAvailable": "Update v{version} available — downloading...",
     "updateFailed": "Update check failed.",
     "githubLink": "GitHub",
-    "bugLink": "Report a Bug",
+    "bugLink": "Report a problem",
     "contributeLink": "Contribute on GitHub",
     "communityPrefix": "FineVibe is open source. ",
     "communitySuffix": " — and if you find it useful, give it a star!",

@@ -113,3 +113,19 @@ describe('update-check listener lifecycle (P3-1)', () => {
     expect(btn.disabled).toBe(false);
   });
 });
+
+describe('GitHub links', () => {
+  it('"Report a problem" opens the issue form chooser of the fork', async () => {
+    const { createAboutSection } = await import('./about-section.js');
+    const { t } = await import('../../i18n.js');
+    const container = document.createElement('div');
+    createAboutSection().render(container);
+
+    const link = [...container.querySelectorAll<HTMLAnchorElement>('.about-links .about-link')]
+      .find((a) => a.textContent === t('about.bugLink'));
+    expect(link?.textContent).toBe('Report a problem');
+    link!.click();
+    expect(window.finevibe.app.openExternal)
+      .toHaveBeenCalledWith('https://github.com/leo-3889/finevibe/issues/new/choose');
+  });
+});

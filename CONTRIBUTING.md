@@ -104,10 +104,12 @@ building something we can't merge.
 
 ## Reporting Issues
 
-Issues are turned off on this fork. What to do instead:
-
+- **A problem in FineVibe** — use this repository's
+  [issue forms](https://github.com/leo-3889/finevibe/issues/new/choose), also reachable from the app under
+  Preferences → About → **Report a problem**.
+- **A question or an idea to talk over** — start a
+  [discussion](https://github.com/leo-3889/finevibe/discussions).
 - **The problem also happens in upstream Vibeyard** — report it with
-  [upstream's issue templates](https://github.com/elirantutia/vibeyard/issues/new/choose).
-- **The problem is only in FineVibe** — open a pull request here, a draft that describes the problem is fine.
-  Say which OS, FineVibe version, CLI provider and version, and the steps to reproduce it.
+  [upstream's issue templates](https://github.com/elirantutia/vibeyard/issues/new/choose) too, so it can be
+  fixed for everyone.
 - **A security problem** — follow [SECURITY.md](SECURITY.md), never a public issue or PR.

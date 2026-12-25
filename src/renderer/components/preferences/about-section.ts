@@ -6,7 +6,7 @@ import { openExternal } from '../../open-external.js';
 
 // C4S-10: the fork's public repo is leo-3889/finevibe (git remote `fork`).
 const GITHUB_URL = 'https://github.com/leo-3889/finevibe';
-const ISSUES_URL = 'https://github.com/leo-3889/finevibe/issues';
+const REPORT_URL = `${GITHUB_URL}/issues/new/choose`;
 
 export function createAboutSection(): SectionController {
   let debugModeCheckbox: HTMLInputElement | null = null;
@@ -109,7 +109,7 @@ export function createAboutSection(): SectionController {
       bugLink.className = 'about-link';
       bugLink.textContent = t('about.bugLink');
       bugLink.href = '#';
-      bugLink.addEventListener('click', (e) => { e.preventDefault(); void openExternal(ISSUES_URL); });
+      bugLink.addEventListener('click', (e) => { e.preventDefault(); void openExternal(REPORT_URL); });
 
       linksDiv.appendChild(ghLink);
       linksDiv.appendChild(bugLink);

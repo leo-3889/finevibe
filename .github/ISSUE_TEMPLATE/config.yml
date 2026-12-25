@@ -1,1 +1,8 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Question or idea
+    url: https://github.com/leo-3889/finevibe/discussions
+    about: Ask a question or talk over an idea before opening an issue.
+  - name: Security problem
+    url: https://github.com/leo-3889/finevibe/security/advisories/new
+    about: Report a vulnerability privately, never in a public issue.

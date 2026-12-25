@@ -24,8 +24,12 @@ body:
       description: Which CLI tool were you using?
       options:
         - Claude Code
-        - Gemini CLI
         - Codex CLI
+        - GitHub Copilot
+        - Gemini CLI
+        - Pi
+        - Pi-Bolt
+        - Oh my Pi
     validations:
       required: true
   - type: input
