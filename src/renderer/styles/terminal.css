@@ -347,13 +347,15 @@
   font-family: var(--font-mono);
   color: var(--text-secondary);
   background: linear-gradient(180deg, var(--bg-secondary), var(--bg-primary));
+  gap: 14px;
+  container: status-rail / inline-size;
 }
 
 .session-status-bar .context-indicator {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
+  flex: none;
 }
 
 .session-status-bar .cost-display {
@@ -361,6 +363,18 @@
   align-items: center;
   gap: 9px;
   white-space: nowrap;
+  min-width: 0;
+  margin-left: auto;
+}
+.session-status-bar .cost-display > * { flex: none; }
+/* The two names of unknown length give way before anything can overlap. */
+.session-status-bar .cost-display > .ssl-pill,
+.session-status-bar .cost-display > .ssl-model {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Left cluster — graphical context meter */
@@ -488,3 +502,33 @@
   box-shadow: 0 0 9px -1px var(--color-critical);
 }
 .session-status-bar[data-state="crit"] .ssl-pct { color: var(--color-critical); }
+
+/* Narrow panes (split and swarm): drop the least important parts step by step,
+   down to context % and cost. Usage limits need about 200px, so a rail that
+   shows them starts dropping parts earlier. */
+@container status-rail (max-width: 880px) {
+  .session-status-bar:has(.ssl-limits) .ssl-label { display: none; }
+  .session-status-bar:has(.ssl-limits) .ssl-meter { width: 60px; }
+}
+@container status-rail (max-width: 750px) {
+  .cost-display:has(.ssl-limits) :is(.ssl-io, .ssl-vrule:has(+ .ssl-io)) { display: none; }
+}
+@container status-rail (max-width: 660px) {
+  .ssl-label { display: none; }
+  .ssl-meter { width: 60px; }
+}
+@container status-rail (max-width: 580px) {
+  .cost-display :is(.ssl-limits, .ssl-limits + .ssl-vrule) { display: none; }
+}
+@container status-rail (max-width: 520px) {
+  .cost-display :is(.ssl-io, .ssl-vrule:has(+ .ssl-io)) { display: none; }
+}
+@container status-rail (max-width: 380px) {
+  .ssl-tok { display: none; }
+}
+@container status-rail (max-width: 330px) {
+  .ssl-meter { display: none; }
+}
+@container status-rail (max-width: 260px) {
+  .session-status-bar .cost-display > :is(.ssl-pill, .ssl-model, .ssl-dot) { display: none; }
+}

@@ -794,7 +794,8 @@ export function updateCostDisplay(sessionId: string, cost: CostInfo | null): voi
   if (cost && (cost.totalInputTokens > 0 || outTokens > 0)) {
     const durationSec = (cost.totalDurationMs / 1000).toFixed(1);
     const apiDurationSec = (cost.totalApiDurationMs / 1000).toFixed(1);
-    el.title = `Cache read: ${formatTokens(cost.cacheReadTokens)} · Cache create: ${formatTokens(cost.cacheCreationTokens)} · Duration: ${durationSec}s · API: ${apiDurationSec}s`;
+    // In/out leads: a narrow pane hides that segment (terminal.css, `status-rail`).
+    el.title = `${formatTokens(cost.totalInputTokens)} in / ${formatTokens(outTokens)} out · Cache read: ${formatTokens(cost.cacheReadTokens)} · Cache create: ${formatTokens(cost.cacheCreationTokens)} · Duration: ${durationSec}s · API: ${apiDurationSec}s`;
   } else {
     el.title = '';
   }

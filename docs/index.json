@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 484260,
+  "docs_size_bytes": 484987,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -821,8 +821,8 @@
     },
     {
       "path": "docs/features/status-rail.md",
-      "size_bytes": 2114,
-      "lines": 14,
+      "size_bytes": 2841,
+      "lines": 15,
       "read_when": "Read this when changing the status rail: cost, context and token indicators on a session row.",
       "sections": [
         "12. Cost / context indicators (status rail)"
@@ -834,6 +834,7 @@
         "components/session-inspector-views.ts",
         "components/session-inspector.test.ts",
         "components/session-inspector.ts",
+        "components/terminal-pane.test.ts",
         "components/terminal-pane.ts",
         "session-context.test.ts",
         "session-context.ts",

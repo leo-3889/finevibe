@@ -1245,6 +1245,8 @@ describe('status rail is primed from restored cost/context', () => {
     expect(q(costDisplay, '.ssl-model').textContent).toBe('Opus 5');
     expect(q(costDisplay, '.ssl-cost').textContent).toBe('$4.5619');
     expect(q(costDisplay, '.ssl-io').textContent).toBe('150458 in / 1352 out');
+    // A narrow pane hides `.ssl-io`, so the hover text has to carry the same numbers.
+    expect((costDisplay as unknown as HTMLElement).title).toMatch(/^150458 in \/ 1352 out · Cache read: /);
   });
 
   it('leaves the context indicator empty for a brand-new session with nothing restored', async () => {
