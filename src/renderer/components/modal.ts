@@ -1,5 +1,6 @@
 import { createCustomSelect, type CustomSelectInstance } from './custom-select.js';
 import { pushModal } from './modal-manager.js';
+import { t } from '../i18n.js';
 
 export interface FieldDef {
   label: string;
@@ -254,8 +255,8 @@ export function showConfirmDialog(
 ): void {
   titleEl.textContent = title;
   bodyEl.innerHTML = '';
-  btnConfirm.textContent = options.confirmLabel ?? 'Confirm';
-  btnCancel.textContent = options.cancelLabel ?? 'Cancel';
+  btnConfirm.textContent = options.confirmLabel ?? t('common.confirm');
+  btnCancel.textContent = options.cancelLabel ?? t('common.cancel');
   resetFooter();
 
   const messageEl = document.createElement('div');

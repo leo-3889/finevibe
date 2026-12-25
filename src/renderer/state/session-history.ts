@@ -29,9 +29,15 @@ export function toggleBookmark(project: ProjectRecord, archivedSessionId: string
   return true;
 }
 
-/** Clear non-bookmarked, closed history entries. Running rows and bookmarks survive. */
-export function clearSessionHistory(project: ProjectRecord): void {
-  project.sessionHistory = project.sessionHistory?.filter((a) => a.bookmarked || a.state === 'active') ?? [];
+/**
+ * Clear non-bookmarked, closed history entries. Running rows and bookmarks survive.
+ * With `tool`, only that coding tool's rows are cleared (a row without a
+ * providerId is a Claude Code row): the history panel is scoped to the
+ * project's tool, and rows it hides must never be deleted by it.
+ */
+export function clearSessionHistory(project: ProjectRecord, tool?: ProviderId): void {
+  project.sessionHistory = project.sessionHistory?.filter((a) =>
+    a.bookmarked || a.state === 'active' || (tool !== undefined && (a.providerId || 'claude') !== tool)) ?? [];
 }
 
 /** Find a session tab in this project that already has the given cliSessionId. */

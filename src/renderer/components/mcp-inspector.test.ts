@@ -51,7 +51,7 @@ beforeEach(() => {
   document.body.innerHTML = '';
 });
 
-function startConnect(sessionId: string): { done: () => void } {
+function startConnect(sessionId: string): { done: (result?: unknown) => void } {
   createInspectorPane(sessionId);
   const instance = getInspectorInstance(sessionId)!;
   document.body.appendChild(instance.element);
@@ -60,7 +60,7 @@ function startConnect(sessionId: string): { done: () => void } {
   const d = defer();
   mcp.connect.mockReturnValue(d.promise);
   (pane.querySelector('.mcp-connect-btn') as HTMLButtonElement).click();
-  return { done: d.resolve };
+  return { done: (result?: unknown) => d.resolve(result) };
 }
 
 describe('mcp-inspector lifecycle', () => {

@@ -1,5 +1,6 @@
 import { filePreview, PREVIEW_LINES } from '../file-preview.js';
 import { appState } from '../state.js';
+import { t } from '../i18n.js';
 import { closeSessionIfFileMissing } from '../session-close.js';
 import { destroySearchBar } from './search-bar.js';
 import { escapeHtml } from './dom-search-backend.js';
@@ -181,12 +182,12 @@ function renderBody(instance: FileReaderInstance): void {
   if (preview.limited) {
     const notice = document.createElement('div');
     notice.className = 'file-reader-preview-notice';
-    notice.textContent = `Partial preview from line ${preview.firstLine}. Search covers this preview only; long lines may be truncated. `;
-    for (const [label, first] of [['Previous', Math.max(1, preview.firstLine - PREVIEW_LINES)], ['Next', preview.nextLine]] as const) {
+    notice.textContent = t('fileReader.partialNotice', { line: preview.firstLine });
+    for (const [action, first] of [['prev', Math.max(1, preview.firstLine - PREVIEW_LINES)], ['next', preview.nextLine]] as const) {
       const button = document.createElement('button');
-      button.textContent = label;
+      button.textContent = t(`fileReader.${action}`);
       button.className = 'search-toggle-btn';
-      button.disabled = label === 'Previous' ? preview.firstLine === 1 : !preview.hasMore || filePreview(instance.rawContent!, first).firstLine < first;
+      button.disabled = action === 'prev' ? preview.firstLine === 1 : !preview.hasMore || filePreview(instance.rawContent!, first).firstLine < first;
       button.addEventListener('click', () => {
         window.getSelection()?.removeAllRanges();
         instance.previewFirstLine = first;
@@ -235,7 +236,7 @@ async function loadFile(instance: FileReaderInstance, sessionId: string): Promis
   instance.unsupported = false;
   hideTokenBadge(instance);
   const body = instance.element.querySelector('.file-reader-body')!;
-  showFileReaderMessage(body, 'Loading...');
+  showFileReaderMessage(body, t('fileReader.loading'));
 
   try {
     const fullPath = resolveFilePath(instance);
@@ -243,7 +244,7 @@ async function loadFile(instance: FileReaderInstance, sessionId: string): Promis
     if (instance.kind === 'image') {
       const result = await window.finevibe.fs.readImage(fullPath);
       if (!result) {
-        showFileReaderMessage(body, 'Failed to load file');
+        showFileReaderMessage(body, t('fileReader.failedToLoad'));
         return;
       }
       instance.imageDataUrl = result.dataUrl;
@@ -255,7 +256,7 @@ async function loadFile(instance: FileReaderInstance, sessionId: string): Promis
     if (!result.ok) {
       showFileReaderMessage(
         body,
-        result.reason === 'binary' ? 'Unable to preview this file' : 'Failed to load file',
+        result.reason === 'binary' ? t('fileReader.unableToPreview') : t('fileReader.failedToLoad'),
       );
       instance.unsupported = true;
       instance.loaded = true;
@@ -269,7 +270,7 @@ async function loadFile(instance: FileReaderInstance, sessionId: string): Promis
       scrollToLine(instance);
     }
   } catch {
-    showFileReaderMessage(body, 'Failed to load file');
+    showFileReaderMessage(body, t('fileReader.failedToLoad'));
     instance.unsupported = true;
     // Same terminal state as the sibling failures above. `loaded` gates both
     // the fs watcher's reload path and the re-entry guard at the top of this
@@ -341,12 +342,12 @@ export function createFileReaderPane(sessionId: string, filePath: string, target
 
   const badge = document.createElement('span');
   badge.className = 'file-reader-badge';
-  badge.textContent = 'READ-ONLY';
+  badge.textContent = t('fileReader.readOnly');
 
   const tokenBadge = document.createElement('span');
   tokenBadge.className = 'file-reader-token-badge';
   tokenBadge.style.display = 'none';
-  tokenBadge.title = 'Rough token estimate (provider-agnostic)';
+  tokenBadge.title = t('fileReader.tokenEstimateTooltip');
 
   header.appendChild(pathSpan);
   header.appendChild(badge);
@@ -364,8 +365,8 @@ export function createFileReaderPane(sessionId: string, filePath: string, target
   if (isHtmlFile(filePath)) {
     const openBtn = document.createElement('button');
     openBtn.className = 'search-toggle-btn file-reader-open-browser';
-    openBtn.textContent = 'Open in Browser';
-    openBtn.title = 'Open this file in the embedded browser';
+    openBtn.textContent = t('fileReader.openInBrowser');
+    openBtn.title = t('fileReader.openInBrowserTooltip');
     openBtn.addEventListener('click', () => {
       const project = appState.activeProject;
       if (project) {
@@ -381,13 +382,13 @@ export function createFileReaderPane(sessionId: string, filePath: string, target
 
     const renderedBtn = document.createElement('button');
     renderedBtn.className = 'search-toggle-btn active';
-    renderedBtn.textContent = 'Rendered';
-    renderedBtn.title = 'Rendered Markdown';
+    renderedBtn.textContent = t('fileReader.rendered');
+    renderedBtn.title = t('fileReader.renderedTooltip');
 
     const rawBtn = document.createElement('button');
     rawBtn.className = 'search-toggle-btn';
-    rawBtn.textContent = 'Raw';
-    rawBtn.title = 'Raw Text';
+    rawBtn.textContent = t('fileReader.raw');
+    rawBtn.title = t('fileReader.rawTooltip');
 
     const setMode = (mode: 'raw' | 'rendered') => {
       instance.viewMode = mode;
@@ -541,12 +542,12 @@ export function showGoToLineBar(sessionId: string): void {
   const input = document.createElement('input');
   input.type = 'number';
   input.min = '1';
-  input.placeholder = 'Go to line...';
+  input.placeholder = t('fileReader.goToLinePlaceholder');
 
   const closeBtn = document.createElement('button');
   closeBtn.className = 'search-nav-btn search-close-btn';
   closeBtn.textContent = '\u2715';
-  closeBtn.title = 'Close (Escape)';
+  closeBtn.title = t('fileReader.closeTooltip');
 
   bar.appendChild(input);
   bar.appendChild(closeBtn);

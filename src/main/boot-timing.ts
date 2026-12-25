@@ -73,6 +73,28 @@ export function reportRendererBoot(ms: unknown): void {
 }
 
 /**
+ * OPEN-28 prereq: the main-side page-load marker. `did-finish-load` is the
+ * earliest main-process observation that the renderer document finished
+ * loading - a proxy that sits between `window-shown` and the renderer's own
+ * FCP echo below. Same one-line log idiom as `finishBootPhase`.
+ */
+export function markRendererPageLoaded(): void {
+  console.log(`[boot] renderer dom-loaded total=${bootElapsedMs()}ms`);
+}
+
+/**
+ * OPEN-28 prereq: the renderer's own first-contentful-paint, from a
+ * PerformanceObserver('paint') entry (ms relative to the renderer's
+ * timeOrigin). This is the only true paint number in the boot stream; the
+ * validation is identical to `reportRendererBoot` (a clock skew must not
+ * print).
+ */
+export function reportRendererPaint(ms: unknown): void {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0 || ms > MAX_REPORTED_BOOT_MS) return;
+  console.log(`[boot] renderer first-contentful-paint=${Math.round(ms)}ms`);
+}
+
+/**
  * Start pushing a runtime sample to the renderer. `getWindow` is a getter (the
  * window is recreated by the macOS activate path); a dead/absent window is
  * skipped, never touched. One sampler per process; calls after the first are

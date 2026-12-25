@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
 // Todo #44: the tab strip is where the unread/notification count is visible
-// (the tab dots, and the project tab's GitHub dot). These are component-level
-// tests of the store→badge wiring: initTabBar subscribes to the unread stores
-// once, and every store mutation repaints the strip — including mutations that
-// arrive while the page is not painting, and mutations made by another
-// component (the GitHub widget's Mark-all-read).
+// (the tab dots). These are component-level tests of the store→badge wiring:
+// initTabBar subscribes to the unread stores once, and every store mutation
+// repaints the strip — including mutations that arrive while the page is not
+// painting.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 document.body.innerHTML = `
@@ -26,11 +25,9 @@ vi.stubGlobal('ResizeObserver', ResizeObserverStub);
 
 const harness = vi.hoisted(() => {
   const listeners = new Map<string, Array<(data?: unknown) => void>>();
-  const lastSeen = new Map<string, string>();
   const statusCbs: Array<(sessionId: string, status: string) => void> = [];
   return {
     listeners,
-    lastSeen,
     statusCbs,
     projects: [] as Array<Record<string, unknown>>,
     activeProjectId: null as string | null,
@@ -60,21 +57,12 @@ vi.mock('../../state.js', () => ({
         if (list) list.splice(list.indexOf(cb), 1);
       };
     },
-    getGithubLastSeen: (_pid: string, itemId: string) => harness.lastSeen.get(itemId),
-    setGithubItemSeen(_pid: string, itemId: string, ts: string) {
-      harness.lastSeen.set(itemId, ts);
-      harness.fire('github-unread-changed', _pid);
-    },
-    setGithubItemsSeenBulk(_pid: string, entries: Record<string, string>) {
-      for (const [id, ts] of Object.entries(entries)) harness.lastSeen.set(id, ts);
-      harness.fire('github-unread-changed', _pid);
-    },
   },
 }));
 vi.mock('../../session-activity.js', () => ({
   onChange: (cb: (sessionId: string, status: string) => void) => { harness.statusCbs.push(cb); },
   onBackgroundChange: () => () => {},
-  getStatus: () => 'idle',
+  getStatus: () => 'stopped',
   getBackgroundTasks: () => [],
   showsBackgroundWork: () => false,
   STATUS_GLYPH: {},
@@ -113,10 +101,6 @@ vi.mock('./git-status-bar.js', () => ({ renderGitStatus: vi.fn(), showBranchCont
 vi.mock('./tab-arrows.js', () => ({ initTabArrows: vi.fn(), syncTabArrows: vi.fn() }));
 
 import { init, isUnread, _resetForTesting as resetUnread } from '../../session-unread.js';
-import {
-  ingestItems, markAllReadInProject, _resetForTesting as resetGithubUnread,
-} from '../../github-unread.js';
-import type { GithubItem } from '../../../shared/types';
 
 const tabListEl = document.getElementById('tab-list')!;
 // jsdom has no layout and no compositor: strip scrollLeft and freeze rAF so the
@@ -140,26 +124,18 @@ function flushRaf(): void {
 function cliSession(id: string, name: string) {
   return { id, name, cliSessionId: `cli-${id}`, providerId: 'claude' };
 }
-function overviewTab() {
-  return { id: 'overview', name: 'Overview', type: 'project-tab' };
+function kanbanTab() {
+  return { id: 'kanban', name: 'Kanban', type: 'kanban' };
 }
 function makeProject() {
   return {
     id: 'p1', name: 'Project 1', path: '/repo/p1',
-    sessions: [overviewTab(), cliSession('s1', 'alpha'), cliSession('s2', 'beta')],
+    sessions: [kanbanTab(), cliSession('s1', 'alpha'), cliSession('s2', 'beta')],
     activeSessionId: 's1',
   };
 }
 function tab(sessionId: string): HTMLElement | null {
   return tabListEl.querySelector<HTMLElement>(`.tab-item[data-session-id="${sessionId}"]`);
-}
-
-function githubItem(n: number): GithubItem {
-  return {
-    number: n, title: `PR ${n}`, state: 'open', user: null,
-    html_url: `https://github.com/owner/repo/pull/${n}`,
-    created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z', closed_at: null,
-  };
 }
 
 const { initTabBar } = await import('./index.js');
@@ -171,10 +147,8 @@ beforeEach(() => {
     return rafQueue.length;
   });
   resetUnread();
-  resetGithubUnread();
   harness.listeners.clear();
   harness.statusCbs.length = 0;
-  harness.lastSeen.clear();
   harness.projects.length = 0;
   harness.projects.push(makeProject());
   harness.activeProjectId = 'p1';
@@ -221,45 +195,6 @@ describe('tab-bar unread badge wiring (Todo #44)', () => {
     vi.advanceTimersByTime(100);
     expect(isUnread('s2')).toBe(false);
     expect(tab('s2')?.classList.contains('unread')).toBe(false);
-  });
-
-  it('clears the project tab GitHub dot when Mark-all-read is pressed in the GitHub widget', () => {
-    ingestItems('p1', 'owner/repo', [githubItem(3)]);
-    flushRaf();
-    expect(tab('overview')?.classList.contains('unread')).toBe(true);
-
-    // The widget owns this mutation; the strip has no call into it.
-    markAllReadInProject('p1');
-    flushRaf();
-    expect(tab('overview')?.classList.contains('unread')).toBe(false);
-  });
-
-  it('clears the project tab GitHub dot when the mutation lands in a hidden window', () => {
-    ingestItems('p1', 'owner/repo', [githubItem(3)]);
-    flushRaf();
-    expect(tab('overview')?.classList.contains('unread')).toBe(true);
-
-    markAllReadInProject('p1');
-    vi.advanceTimersByTime(100); // no frame: the store notifies synchronously
-    expect(tab('overview')?.classList.contains('unread')).toBe(false);
-  });
-
-  it('ignores a GitHub notify for a background project (review 24db32b8 #2)', () => {
-    // Desync the strip from the model so a strip pass is observable:
-    // patchUnread() then returns false and the subscriber falls through to a
-    // full render(), which wipes the stray node.
-    const ghost = document.createElement('div');
-    ghost.className = 'tab-item';
-    ghost.dataset.sessionId = 'ghost';
-    tabListEl.appendChild(ghost);
-
-    // A background project's widget polled: nothing this strip renders moves.
-    ingestItems('p2', 'owner/repo', [githubItem(3)]);
-    expect(tabListEl.contains(ghost)).toBe(true);
-
-    ingestItems('p1', 'owner/repo', [githubItem(3)]);
-    expect(tabListEl.contains(ghost)).toBe(false);
-    expect(tab('overview')?.classList.contains('unread')).toBe(true);
   });
 
   it('repaints the dots once for a burst that arrives with no frame', () => {

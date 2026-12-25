@@ -1,0 +1,14 @@
+# Build context for Dockerfile.e2e: source and manifests only. Host build
+# output, host node_modules (Windows .node binaries) and the user's local
+# work-queue/scratch dirs never enter the image.
+node_modules
+dist
+out
+coverage
+.git
+todos
+.flake-tmp
+.audit-tmp
+docs
+*.tsbuildinfo
+Dockerfile.e2e

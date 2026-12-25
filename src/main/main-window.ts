@@ -99,8 +99,12 @@ function containingWorkArea(
 }
 
 /** Constructor geometry: the persisted bounds when they are reachable on the
- * current screens (clamped to that screen's work area), else null (the caller
- * keeps its default size, and Electron centers a sized window with no x/y). */
+ * current screens, else null (the caller keeps its default size, and Electron
+ * centers a sized window with no x/y). width/height are clamped to the
+ * matched screen's work area; x/y are ACCEPTED AS STORED (OPEN-160): the
+ * MIN_ON_SCREEN_OVERLAP_PX gate above only lets through a rect that overlaps
+ * a work area by at least that many pixels, and the OS pulls a mostly
+ * offscreen window back — no clamp of x/y is applied. */
 export function restoredWindowBounds(): WindowBounds | null {
   const stored = loadState().windowBounds;
   if (!isWindowBounds(stored)) return null;
@@ -121,9 +125,11 @@ export function restoredWindowBounds(): WindowBounds | null {
  */
 export function saveWindowBounds(win: BrowserWindow): void {
   const state = loadState();
-  // Maximized/fullscreen are deliberately not persisted: getBounds() reports
-  // the restored-size rectangle, so the next launch comes back windowed.
-  state.windowBounds = win.getBounds();
+  // A maximized or fullscreen window reports its enlarged rectangle from
+  // getBounds(); persist the pre-maximize (normal) bounds instead, so the next
+  // launch comes back windowed at the size the user had chosen.
+  state.windowBounds =
+    win.isMaximized() || win.isFullScreen() ? win.getNormalBounds() : win.getBounds();
   saveStateSync(state);
 }
 

@@ -11,6 +11,7 @@ vi.mock('electron-updater', () => ({
     quitAndInstall: vi.fn(),
     setFeedURL: vi.fn(),
     on: vi.fn(),
+    removeListener: vi.fn(),
   },
 }));
 
@@ -24,6 +25,7 @@ vi.mock('electron', () => ({
 }));
 
 import { autoUpdater } from 'electron-updater';
+import { isCloseConfirmed, setCloseConfirmed } from './close-state';
 import { initAutoUpdater, checkForUpdates, quitAndInstall, FORK_RELEASE_REPO } from './auto-updater';
 
 // electron-builder bakes the publish config into resources/app-update.yml
@@ -94,6 +96,16 @@ describe('auto-updater', () => {
     expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled();
   });
 
+  it('disposer removes every listener init registered (OPEN-157)', () => {
+    const dispose = initAutoUpdater();
+    const registered = vi.mocked(autoUpdater.on).mock.calls;
+    expect(registered.length).toBe(4);
+    dispose();
+    // Same (event, handler) pairs, same order — a re-init after dispose must
+    // not stack a second copy of the handlers onto the module singleton.
+    expect(vi.mocked(autoUpdater.removeListener).mock.calls).toEqual(registered);
+  });
+
   it('checkForUpdates delegates to autoUpdater once init enabled the updater', () => {
     initAutoUpdater();
     expect(checkForUpdates()).toEqual({ checked: true });
@@ -148,6 +160,25 @@ describe('auto-updater', () => {
   it('quitAndInstall delegates to autoUpdater', () => {
     quitAndInstall();
     expect(autoUpdater.quitAndInstall).toHaveBeenCalled();
+  });
+
+  it('asks again on the next close when the install could not start', () => {
+    initAutoUpdater();
+    const onError = vi.mocked(autoUpdater.on).mock.calls.find((c) => c[0] === 'error')![1] as (err: Error) => void;
+    quitAndInstall();
+    expect(isCloseConfirmed()).toBe(true);
+    onError(new Error("No update filepath provided, can't quit and install"));
+    expect(isCloseConfirmed()).toBe(false);
+
+    // An unrelated error (a failed check) leaves a confirmed quit alone.
+    setCloseConfirmed(true);
+    onError(new Error('offline'));
+    expect(isCloseConfirmed()).toBe(true);
+    setCloseConfirmed(false);
+
+    vi.mocked(autoUpdater.quitAndInstall).mockImplementationOnce(() => { throw new Error('boom'); });
+    expect(() => quitAndInstall()).toThrow('boom');
+    expect(isCloseConfirmed()).toBe(false);
   });
 
   it('forwards update-available event to renderer', () => {

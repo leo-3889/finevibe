@@ -176,17 +176,63 @@ describe('restoredWindowBounds (audit row 79)', () => {
 });
 
 describe('saveWindowBounds (audit row 79)', () => {
+  // Each case asserts the exact saveStateSync call list; the store mocks are
+  // module-hoisted and shared, so clear them between cases.
+  beforeEach(() => {
+    loadState.mockReset();
+    saveStateSync.mockReset();
+  });
+
   it('writes the live window bounds through the state store', async () => {
     const state = { version: 1 as const, projects: [], activeProjectId: null };
     loadState.mockReturnValue(state);
     const { saveWindowBounds } = await fresh();
 
-    saveWindowBounds({ getBounds: () => ({ x: 120, y: 60, width: 1280, height: 800 }) } as never);
+    saveWindowBounds({
+      isMaximized: () => false,
+      isFullScreen: () => false,
+      getBounds: () => ({ x: 120, y: 60, width: 1280, height: 800 }),
+    } as never);
 
     expect(saveStateSync).toHaveBeenCalledTimes(1);
     expect(saveStateSync.mock.calls[0][0]).toEqual(
       expect.objectContaining({ windowBounds: { x: 120, y: 60, width: 1280, height: 800 } }),
     );
+  });
+
+  it('persists the normal bounds (OPEN-153), not the maximized rectangle', async () => {
+    const state = { version: 1 as const, projects: [], activeProjectId: null };
+    loadState.mockReturnValue(state);
+    const { saveWindowBounds } = await fresh();
+
+    const normal = { x: 10, y: 20, width: 1024, height: 768 };
+    const maximized = { x: -8, y: -8, width: 1920, height: 1040 };
+    saveWindowBounds({
+      isMaximized: () => true,
+      isFullScreen: () => false,
+      getNormalBounds: () => normal,
+      getBounds: () => maximized,
+    } as never);
+
+    expect(saveStateSync).toHaveBeenCalledTimes(1);
+    expect(saveStateSync.mock.calls[0][0]).toEqual(expect.objectContaining({ windowBounds: normal }));
+  });
+
+  it('persists the normal bounds for fullscreen windows too', async () => {
+    const state = { version: 1 as const, projects: [], activeProjectId: null };
+    loadState.mockReturnValue(state);
+    const { saveWindowBounds } = await fresh();
+
+    const normal = { x: 10, y: 20, width: 1024, height: 768 };
+    saveWindowBounds({
+      isMaximized: () => false,
+      isFullScreen: () => true,
+      getNormalBounds: () => normal,
+      getBounds: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+    } as never);
+
+    expect(saveStateSync).toHaveBeenCalledTimes(1);
+    expect(saveStateSync.mock.calls[0][0]).toEqual(expect.objectContaining({ windowBounds: normal }));
   });
 });
 

@@ -54,12 +54,19 @@ const ZERO = '0000000000000000000000000000000000000000';
 const ZEROS: string[] = [];
 let repos: string[] = [];
 
-describe.skipIf(process.platform === 'win32')('pre-push gate (fixture repos)', () => {
+// Real git fixture repos + a spawned hook script per case; measured 14 059 ms
+// (94% of the 15 s default) in CI, so the suite gets its own ceiling the way
+// git-status.real.test.ts does (OPEN-4) instead of the shared default.
+const REAL_SUITE_TIMEOUT = 60_000;
+
+describe.skipIf(process.platform === 'win32')('pre-push gate (fixture repos)', { timeout: REAL_SUITE_TIMEOUT }, () => {
   beforeAll(() => {
     repos = ZEROS;
   });
-  afterAll(() => {
-    for (const r of repos) fs.rmSync(r, { recursive: true, force: true });
+  afterAll(async () => {
+    // Windows Defender holds just-written repo files briefly; retry instead of
+    // failing teardown (git-status.real.test.ts idiom).
+    for (const r of repos) await fs.promises.rm(r, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   it('new ref: secret anywhere in the published history fires (tip-tree scan, not tip-commit diff)', () => {
@@ -153,6 +160,14 @@ describe('pre-push privacy gate (identity + credentials)', () => {
     expect(report).not.toContain(HOST);
   });
 
+  it('range: an added line that starts with "++ " is content, not a file header', () => {
+    const repo = makeRepo();
+    repos.push(repo);
+    const base = git(repo, 'rev-parse', 'HEAD').trim();
+    const tip = commit(repo, 'notes.txt', `one\n++ box ${LAN_IP}\n`);
+    expect(formatHits(gate(repo, tip, base))).toContain('notes.txt:2');
+  });
+
   it('tree: a line matching two patterns reports both, not just the first', () => {
     const repo = makeRepo();
     repos.push(repo);
@@ -230,5 +245,34 @@ describe('pre-push privacy gate (identity + credentials)', () => {
     expect(hits[0]).toMatchObject({ file: 'leak.txt', line: 1, pattern: 'GIT_IDENTITY_HOST' });
     expect(hits[0].rev).toBe(tip.slice(0, 7));
     expect(formatHits(hits)).not.toContain(HOST);
+  });
+
+  it('new ref: multi-record scan reports secrets in EVERY file, not just the first (OPEN-131)', () => {
+    const repo = makeRepo();
+    repos.push(repo);
+    // Two secrets, two files, two line positions. The -z record layout is
+    // `sha:file\0lineno\0content\n`: content is LF-terminated, so record 2's
+    // sha:file chunk used to ride inside record 1's content and every later
+    // record desynced and vanished from the report.
+    const tokenA = 'gh' + 'p_' + 'a'.repeat(22);
+    const tokenB = 'np' + 'm_' + 'b'.repeat(20);
+    commit(repo, 'first.txt', `a = "${tokenA}"\n`);
+    fs.mkdirSync(path.join(repo, 'dir'), { recursive: true });
+    const tip = commit(repo, 'dir/second.txt', `x = 1\nb = "${tokenB}"\n`);
+    const hits = gate(repo, tip, ZERO);
+    expect(hits.map((h) => `${h.file}:${h.line} ${h.pattern}`).sort()).toEqual([
+      'dir/second.txt:2 GIT_SECRET_TOKEN_NPM',
+      'first.txt:1 GIT_SECRET_TOKEN',
+    ]);
+  });
+
+  it('scan failure surfaces instead of failing open (OPEN-132)', () => {
+    // An unscanable repo (here: a directory with no git objects) used to
+    // resolve to zero hits - a scan that could not run read exactly like a
+    // clean push. It must throw; the CLI entry turns that into a block.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fv-gate-fail-'));
+    repos.push(dir);
+    const sha = 'a'.repeat(40);
+    expect(() => scanPush(dir, `refs/heads/main ${sha} refs/heads/main ${ZERO}\n`)).toThrow(/git/);
   });
 });

@@ -114,10 +114,12 @@ export function readTranscriptTailSync(filePath: string, bytes = TAIL_READ_BYTES
  * Derive a session's current status from the last entries of its transcript.
  *
  * Pi-compatible CLIs append one JSON line per event. The last *meaningful*
- * entry (a `message` or a `custom` lifecycle marker) tells us where the
- * conversation is, mirroring the hook convention the other tools use:
+ * entry (a `message`, a `custom` lifecycle marker, or an injected
+ * `custom_message`) tells us where the conversation is,
+ * mirroring the hook convention the other tools use:
  *   - mid-turn (assistant `toolUse`, or a `user` / `toolResult` /
- *     `tool_execution_start` marker) → `working`
+ *     `tool_execution_start` marker, or an injected `custom_message`
+ *     subagent notification) -> `working`
  *   - clean finish (assistant `stop`) → `completed`
  *   - failed turn (assistant `error`) → `waiting`
  *   - cancelled turn (assistant `aborted`) → `waiting`, never `completed`:
@@ -128,9 +130,10 @@ export function readTranscriptTailSync(filePath: string, bytes = TAIL_READ_BYTES
  * skipped.
  */
 /**
- * One parsed JSONL line of a Pi/OMP transcript. Fields depend on `type`;
- * only the fields this module reads are named — everything else stays
- * `unknown` so a consumer cannot index blindly and get a usable `any`.
+ * One parsed JSONL line of a Pi/OMP transcript. Fields depend on `type`
+ * (`message`, `custom`, `custom_message`, ...); only the fields this module
+ * reads are named - everything else stays `unknown` so a consumer cannot
+ * index blindly and get a usable `any`.
  */
 interface TranscriptEntry {
   type?: string;
@@ -141,8 +144,18 @@ interface TranscriptEntry {
   [key: string]: unknown;
 }
 
-export function transcriptStatusFromTail(tail: string | null): CliSessionStatus | null {
-  if (!tail) return null;
+/** Result of one backwards tail scan. `session-exit` is TERMINAL: the
+ * transcript's own marker that the session was removed on PTY exit and
+ * there is nothing to report. Callers must not conflate it with `none`
+ * ("the small window holds no complete entry"), which is the case that
+ * earns the bounded fallback re-read. */
+type TailScan =
+  | { kind: 'status'; status: CliSessionStatus }
+  | { kind: 'session-exit' }
+  | { kind: 'none' };
+
+function scanTranscriptTail(tail: string | null): TailScan {
+  if (!tail) return { kind: 'none' };
   const lines = tail.split(/\r?\n/).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
     let entry: TranscriptEntry;
@@ -156,19 +169,30 @@ export function transcriptStatusFromTail(tail: string | null): CliSessionStatus 
     // A bare `null` (or any JSON scalar) parses fine and is not an entry:
     // reading `.type` off it throws a TypeError out of the status poller.
     if (!entry || typeof entry !== 'object') continue;
-    if (entry.type === 'custom' && entry.customType === 'session_exit') return null;
+    // session_exit is the terminal marker: stop scanning, report nothing.
+    if (entry.type === 'custom' && entry.customType === 'session_exit') return { kind: 'session-exit' };
     const status = statusFromEntry(entry);
-    if (status) return status;
+    if (status) return { kind: 'status', status };
   }
-  return null;
+  return { kind: 'none' };
+}
+
+export function transcriptStatusFromTail(tail: string | null): CliSessionStatus | null {
+  const scanned = scanTranscriptTail(tail);
+  return scanned.kind === 'status' ? scanned.status : null;
 }
 
 function statusFromEntry(entry: TranscriptEntry): CliSessionStatus | null {
   if (entry.type === 'custom') {
-    if (entry.customType === 'session_exit') return null; // session is removed on PTY exit; nothing to report
     if (entry.customType === 'tool_execution_start') return 'working';
     return null;
   }
+  // A `custom_message` is an injected user-role message (Pi subagent
+  // notifications, e.g. customType 'subagent-incremental-child-notify'):
+  // it drives the next parent turn, so it is `working` like a `user` message.
+  // Treating it as no-signal let the backwards scan land on an older
+  // `assistant stop` and report `completed` mid-turn.
+  if (entry.type === 'custom_message') return 'working';
   if (entry.type === 'message') {
     const role = entry.message?.role;
     if (role === 'assistant') {
@@ -224,12 +248,20 @@ function putStatusTailCache(filePath: string, entry: { size: number; status: Cli
  * a stale status.
  */
 export function readTranscriptStatusSync(filePath: string): CliSessionStatus | null {
-  const status = transcriptStatusFromTail(readTranscriptTailSync(filePath));
-  if (status !== null) {
+  const small = scanTranscriptTail(readTranscriptTailSync(filePath));
+  if (small.kind === 'status') {
     // The small window works again — any cached fallback is stale.
     statusTailCache.delete(filePath);
-    return holdCompletedForSubagents(status, filePath);
+    return holdCompletedForSubagents(small.status, filePath);
   }
+  if (small.kind === 'session-exit') {
+    // The transcript's terminal marker is already the answer (session removed
+    // on PTY exit, nothing to report); a fallback re-read would only find the
+    // same marker, so skip it and leave the cache untouched.
+    return null;
+  }
+  // kind === 'none': the window holds no complete entry (the normal mid-turn
+  // state with a big final entry) — retry with the larger bounded window.
   let size: number;
   try {
     size = fs.statSync(filePath).size;
@@ -242,15 +274,16 @@ export function readTranscriptStatusSync(filePath: string): CliSessionStatus | n
     putStatusTailCache(filePath, cached);
     return holdCompletedForSubagents(cached.status, filePath);
   }
-  const fallback = transcriptStatusFromTail(readTranscriptTailSync(filePath, MAX_STATUS_TAIL_BYTES));
-  putStatusTailCache(filePath, { size, status: fallback });
-  return holdCompletedForSubagents(fallback, filePath);
+  const fallback = scanTranscriptTail(readTranscriptTailSync(filePath, MAX_STATUS_TAIL_BYTES));
+  const fallbackStatus = fallback.kind === 'status' ? fallback.status : null;
+  putStatusTailCache(filePath, { size, status: fallbackStatus });
+  return holdCompletedForSubagents(fallbackStatus, filePath);
 }
 
 /**
  * A `completed` while `pi-subagents` still has a run queued/running for this
  * transcript is not a completion — the parent paused on its children, so report
- * `working` (see `pi-subagents-runs.ts`). The hold is applied AFTER the tail
+ * `working` (see `pi-subagent-runs.ts`). The hold is applied AFTER the tail
  * cache: the cache stores what the transcript says, so the completion surfaces
  * the moment the run finishes, with no transcript write in between.
  */
@@ -310,7 +343,9 @@ export function sessionExitReasonFromTail(tail: string | null): SessionExitReaso
       // scanning backwards for the last complete line.
       continue;
     }
-    if (!entry || typeof entry !== 'object') return null;
+    // A bare `null` (or any JSON scalar) parses fine and is not an entry —
+    // skip it and keep scanning backwards, like transcriptStatusFromTail does.
+    if (!entry || typeof entry !== 'object') continue;
     const e = entry as {
       type?: unknown;
       customType?: unknown;

@@ -23,8 +23,46 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
     zoomPrefUnsub = null;
   }
 
+  /** What the controls hold now; empty before the first render. */
+  function collect(): Partial<Preferences> {
+    const patch: Partial<Preferences> = {};
+    if (themeSelect) patch.theme = themeSelect.getValue() as 'dark' | 'light';
+    if (sidebarCheckboxes) {
+      patch.sidebarViews = {
+        gitPanel: sidebarCheckboxes.gitPanel.checked,
+        sessionHistory: sidebarCheckboxes.sessionHistory.checked,
+        discussions: sidebarCheckboxes.discussions.checked,
+        fileTree: sidebarCheckboxes.fileTree.checked,
+        activeSessions: sidebarCheckboxes.activeSessions.checked,
+      };
+    }
+    if (statusCheckboxes) {
+      patch.activeSessionStatuses = {
+        working: statusCheckboxes.working.checked,
+        waiting: statusCheckboxes.waiting.checked,
+        input: statusCheckboxes.input.checked,
+        completed: statusCheckboxes.completed.checked,
+        ready: statusCheckboxes.ready.checked,
+        stopped: statusCheckboxes.stopped.checked,
+      };
+    }
+    if (bidiTextCheckbox) {
+      patch.bidiTextEnabled = bidiTextCheckbox.checked;
+    }
+    if (usageLimitsCheckbox && usageLimitsCheckbox.checked !== (appState.preferences.showUsageLimits ?? true)) {
+      patch.showUsageLimits = usageLimitsCheckbox.checked;
+    }
+    if (boardCardMetricsCheckbox && boardCardMetricsCheckbox.checked !== (appState.preferences.boardCardMetrics ?? true)) {
+      patch.boardCardMetrics = boardCardMetricsCheckbox.checked;
+    }
+    return patch;
+  }
+
   return {
     render(container) {
+      // Rendered again on every visit and language change: keep edits not saved yet.
+      const edits = collect();
+      const prefs: Preferences = { ...appState.preferences, ...edits };
       if (themeSelect) themeSelect.destroy();
       if (zoomSelect) zoomSelect.destroy();
 
@@ -35,7 +73,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       themeSelect = createCustomSelect(
         'pref-theme',
         [{ value: 'dark', label: t('appearance.themeDark') }, { value: 'light', label: t('appearance.themeLight') }],
-        ctx.originalTheme,
+        edits.theme ?? ctx.originalTheme,
         (value) => { document.documentElement.dataset.theme = value; },
       );
       themeRow.appendChild(themeLabel);
@@ -62,13 +100,13 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
 
       container.appendChild(subheading(t('appearance.terminal')));
 
-      const bidiText = toggleRow('pref-bidi-text', t('appearance.bidiText'), appState.preferences.bidiTextEnabled ?? false);
+      const bidiText = toggleRow('pref-bidi-text', t('appearance.bidiText'), prefs.bidiTextEnabled ?? false);
       bidiTextCheckbox = bidiText.checkbox;
       container.appendChild(bidiText.row);
 
       container.appendChild(sectionDesc(t('appearance.bidiTextDesc')));
 
-      const usageLimits = toggleRow('pref-usage-limits', t('appearance.usageLimits'), appState.preferences.showUsageLimits ?? true);
+      const usageLimits = toggleRow('pref-usage-limits', t('appearance.usageLimits'), prefs.showUsageLimits ?? true);
       usageLimitsCheckbox = usageLimits.checkbox;
       container.appendChild(usageLimits.row);
 
@@ -86,7 +124,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
 
       const checkboxes = {} as Record<keyof SidebarViews, HTMLInputElement>;
       for (const toggle of toggles) {
-        const { row, checkbox } = toggleRow(`pref-sidebar-${toggle.key}`, toggle.label, appState.sidebarView(toggle.key));
+        const { row, checkbox } = toggleRow(`pref-sidebar-${toggle.key}`, toggle.label, edits.sidebarViews?.[toggle.key] ?? appState.sidebarView(toggle.key));
         container.appendChild(row);
         checkboxes[toggle.key] = checkbox;
       }
@@ -99,11 +137,11 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
         { key: 'input', label: t('help.status.input') },
         { key: 'waiting', label: t('help.status.waiting') },
         { key: 'completed', label: t('help.status.completed') },
-        { key: 'idle', label: t('help.status.idle') },
+        { key: 'ready', label: t('help.status.ready') },
         { key: 'stopped', label: t('help.status.stopped') },
       ];
 
-      const activeStatuses = appState.preferences.activeSessionStatuses ?? DEFAULT_ACTIVE_SESSION_STATUSES;
+      const activeStatuses = prefs.activeSessionStatuses ?? DEFAULT_ACTIVE_SESSION_STATUSES;
       const statusBoxes = {} as Record<keyof ActiveSessionStatuses, HTMLInputElement>;
       for (const toggle of statusToggles) {
         const { row, checkbox } = toggleRow(`pref-active-status-${toggle.key}`, toggle.label, activeStatuses[toggle.key]);
@@ -114,7 +152,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
 
       container.appendChild(subheading(t('appearance.board')));
 
-      const boardMetrics = toggleRow('pref-board-card-metrics', t('appearance.showMetricsOnCards'), appState.preferences.boardCardMetrics ?? true);
+      const boardMetrics = toggleRow('pref-board-card-metrics', t('appearance.showMetricsOnCards'), prefs.boardCardMetrics ?? true);
       boardCardMetricsCheckbox = boardMetrics.checkbox;
       container.appendChild(boardMetrics.row);
     },
@@ -123,37 +161,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       // One batched write (C3RP-11): per-key setPreference would persist +
       // emit 'preferences-changed' once per key, re-theming every terminal
       // each time.
-      const patch: Partial<Preferences> = {};
-      if (themeSelect) patch.theme = themeSelect.getValue() as 'dark' | 'light';
-      if (sidebarCheckboxes) {
-        patch.sidebarViews = {
-          gitPanel: sidebarCheckboxes.gitPanel.checked,
-          sessionHistory: sidebarCheckboxes.sessionHistory.checked,
-          discussions: sidebarCheckboxes.discussions.checked,
-          fileTree: sidebarCheckboxes.fileTree.checked,
-          activeSessions: sidebarCheckboxes.activeSessions.checked,
-        };
-      }
-      if (statusCheckboxes) {
-        patch.activeSessionStatuses = {
-          working: statusCheckboxes.working.checked,
-          waiting: statusCheckboxes.waiting.checked,
-          input: statusCheckboxes.input.checked,
-          completed: statusCheckboxes.completed.checked,
-          idle: statusCheckboxes.idle.checked,
-          stopped: statusCheckboxes.stopped.checked,
-        };
-      }
-      if (bidiTextCheckbox) {
-        patch.bidiTextEnabled = bidiTextCheckbox.checked;
-      }
-      if (usageLimitsCheckbox && usageLimitsCheckbox.checked !== (appState.preferences.showUsageLimits ?? true)) {
-        appState.setPreference('showUsageLimits', usageLimitsCheckbox.checked);
-      }
-      if (boardCardMetricsCheckbox && boardCardMetricsCheckbox.checked !== (appState.preferences.boardCardMetrics ?? true)) {
-        patch.boardCardMetrics = boardCardMetricsCheckbox.checked;
-      }
-      appState.setPreferences(patch);
+      appState.setPreferences(collect());
     },
 
     onLeave() {
@@ -166,6 +174,9 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       if (zoomSelect) zoomSelect.destroy();
       themeSelect = null;
       zoomSelect = null;
+      sidebarCheckboxes = null;
+      statusCheckboxes = null;
+      boardCardMetricsCheckbox = null;
       bidiTextCheckbox = null;
       usageLimitsCheckbox = null;
     },

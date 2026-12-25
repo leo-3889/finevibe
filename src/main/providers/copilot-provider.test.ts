@@ -13,6 +13,7 @@ vi.mock('os', () => ({
 
 vi.mock('child_process', () => ({
   execSync: vi.fn(),
+  execFileSync: vi.fn(),
   execFile: vi.fn(),
 }));
 
@@ -46,7 +47,7 @@ vi.mock('./agent-files', () => ({
 }));
 
 import * as fs from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { CopilotProvider, _resetCachedPath } from './copilot-provider';
 import { getCopilotConfig } from '../copilot-config';
 import { startConfigWatcher, stopConfigWatcher } from '../config-watcher';
@@ -56,7 +57,7 @@ import { invalidateBinaryCache } from './resolve-binary';
 
 const mockStatSync = vi.mocked(fs.statSync);
 const mockExistsSync = vi.mocked(fs.existsSync);
-const mockExecSync = vi.mocked(execSync);
+const mockExecFileSync = vi.mocked(execFileSync);
 const fileStat = { isFile: () => true } as fs.Stats;
 const mockGetCopilotConfig = vi.mocked(getCopilotConfig);
 const mockStartConfigWatcher = vi.mocked(startConfigWatcher);
@@ -70,9 +71,9 @@ let provider: CopilotProvider;
 beforeEach(() => {
   vi.clearAllMocks();
   // Order-independence: clearAllMocks keeps IMPLEMENTATIONS - a shuffled
-  // predecessor's statSync/execSync probe answers leaked into this case.
+  // predecessor's statSync/execFileSync probe answers leaked into this case.
   mockStatSync.mockReset();
-  mockExecSync.mockReset();
+  mockExecFileSync.mockReset();
   mockExistsSync.mockReset();
   mockStatSync.mockImplementation(() => { throw new Error('ENOENT'); });
   _resetCachedPath();
@@ -93,7 +94,7 @@ describe('meta', () => {
     expect(caps.costTracking).toBe(false);
     expect(caps.contextWindow).toBe(false);
     expect(caps.hookStatus).toBe(true);
-    expect(caps.configReading).toBe(true);
+    expect(caps.mcpWritable).toBe(false);
     expect(caps.shiftEnterNewline).toBe(false);
     expect(caps.pendingPromptTrigger).toBe('startup-arg');
     expect(caps.planModeArg).toBe('--mode plan');
@@ -118,12 +119,12 @@ describe('resolveBinaryPath', () => {
   });
 
   it(`falls back to ${isWin ? 'where' : 'which'} copilot when no candidate exists`, () => {
-    mockExecSync.mockReturnValue('/some/other/path/copilot\n' as any);
+    mockExecFileSync.mockReturnValue('/some/other/path/copilot\n' as any);
     expect(provider.resolveBinaryPath()).toBe('/some/other/path/copilot');
   });
 
   it('falls back to bare "copilot" when both candidate and which fail', () => {
-    mockExecSync.mockImplementation(() => { throw new Error('not found'); });
+    mockExecFileSync.mockImplementation(() => { throw new Error('not found'); });
     expect(provider.resolveBinaryPath()).toBe('copilot');
   });
 
@@ -133,10 +134,10 @@ describe('resolveBinaryPath', () => {
       throw new Error('ENOENT');
     });
     provider.resolveBinaryPath();
-    const probesAfterFirst = mockExecSync.mock.calls.length;
+    const probesAfterFirst = mockExecFileSync.mock.calls.length;
     // P2-26: cache hit = one stat, zero subprocess re-probes.
     expect(provider.resolveBinaryPath()).toBe(firstCandidate);
-    expect(mockExecSync).toHaveBeenCalledTimes(probesAfterFirst);
+    expect(mockExecFileSync).toHaveBeenCalledTimes(probesAfterFirst);
   });
 
   it('re-resolves when the cached binary disappears', () => {
@@ -146,7 +147,7 @@ describe('resolveBinaryPath', () => {
     });
     provider.resolveBinaryPath();
     mockStatSync.mockImplementation(() => { throw new Error('ENOENT'); });
-    mockExecSync.mockReturnValue('/some/other/path/copilot\n' as any);
+    mockExecFileSync.mockReturnValue('/some/other/path/copilot\n' as any);
     expect(provider.resolveBinaryPath()).toBe('/some/other/path/copilot');
   });
 });
@@ -166,13 +167,13 @@ describe('validatePrerequisites', () => {
 
   it('returns true when binary found via which', () => {
     mockExistsSync.mockReturnValue(false);
-    mockExecSync.mockReturnValue('/resolved/copilot\n' as any);
+    mockExecFileSync.mockReturnValue('/resolved/copilot\n' as any);
     expect(provider.validatePrerequisites()).toBe(true);
   });
 
   it('returns false when binary not found anywhere', () => {
     mockExistsSync.mockReturnValue(false);
-    mockExecSync.mockImplementation(() => { throw new Error('not found'); });
+    mockExecFileSync.mockImplementation(() => { throw new Error('not found'); });
     expect(provider.validatePrerequisites()).toBe(false);
   });
 });

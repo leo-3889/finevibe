@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { captureInitialContext, markFreshSession, onAlert, dismissInsight, _resetForTesting } from './session-insights.js';
+import { captureInitialContext, markFreshSession, onAlert, dismissInsight, _resetForTesting, _trackedCountForTesting } from './session-insights.js';
 import { appState, _resetForTesting as resetState } from './state.js';
 
 // Mock the window.finevibe API
@@ -395,5 +395,15 @@ describe('session-insights', () => {
       captureInitialContext(session.id, makeContextWindow(20));
       expect(alerts).toHaveLength(0);
     });
+  });
+
+  it('drops a removed session even when nobody subscribed to alerts (OPEN-187)', () => {
+    const projectId = setupProject();
+    const session = appState.addSession(projectId, 'Session 1')!;
+    markFreshSession(session.id);
+    captureInitialContext(session.id, makeContextWindow(20));
+    expect(_trackedCountForTesting()).toBe(1);
+    appState.removeSession(projectId, session.id);
+    expect(_trackedCountForTesting()).toBe(0);
   });
 });

@@ -149,6 +149,11 @@ describe('expandUserPath Windows ~\\ expansion', () => {
     expect(expandUserPath('~/git/my-project')).toBe(path.join(home, 'git/my-project'));
   });
 
+  it.skipIf(process.platform === 'win32')('keeps a backslash inside a ~/ path on POSIX', () => {
+    platformStub.isWin = false;
+    expect(expandUserPath('~/team\\draft')).toBe(`${home}/team\\draft`);
+  });
+
   it('does not expand ~otheruser on Windows (a ~user path, not a home ref)', () => {
     platformStub.isWin = true;
     expect(expandUserPath('~otheruser\\projects')).toBe('~otheruser\\projects');
@@ -306,6 +311,27 @@ describe('canonicalPath caches (P2-59)', () => {
     invalidateCanonicalPathIfRootsChanged(state([]));
     canonicalRoot(base);
     expect(realpathSync.mock.calls).toHaveLength(4);
+  });
+
+  // OPEN-110: the FIRST observation seeds the baseline and reports no
+  // change. Both caches it guards are empty in that window (lastRootsSignature
+  // is null only before the first call, and the caches start empty then), so
+  // the old unconditional changed=true made the first store:save of every
+  // process drop root-keyed memos that could not hold stale entries.
+  it('first observation seeds the baseline without reporting a change (OPEN-110)', async () => {
+    vi.resetModules();
+    const fresh = await import('./fs-utils');
+    existingFs({ [base]: base });
+    fresh.canonicalRoot(base);
+    expect(realpathSync.mock.calls).toHaveLength(1);
+    expect(fresh.invalidateCanonicalPathIfRootsChanged({ projects: [], profiles: [] })).toBe(false);
+    // The seed did NOT drop the cache the caller just warmed.
+    fresh.canonicalRoot(base);
+    expect(realpathSync.mock.calls).toHaveLength(1);
+    // A genuine delta still fires on the fresh instance.
+    expect(fresh.invalidateCanonicalPathIfRootsChanged({ projects: [{ path: '/mock/p1' }], profiles: [] })).toBe(true);
+    fresh.canonicalRoot(base);
+    expect(realpathSync.mock.calls).toHaveLength(2);
   });
 
   it('target entries expire after the TTL; root entries do not', () => {

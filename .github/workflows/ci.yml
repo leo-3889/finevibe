@@ -27,17 +27,13 @@ jobs:
           node-version: 24
           cache: npm
 
-      # Row 127 (closed 2026-11-04): pointer-check.js resolves every
-      # `path.ts:12` pointer in docs/ against the checked-out tree:
-      # unresolvable, past-EOF, ambiguous (AMBIGUOUS never gates). Node
-      # builtins only (fs/path); the index skips node_modules/dist/build/
-      # coverage/dev: no npm ci, no build needed. Runs in ~0.04s.
-      # HARD gate: all findings cleared (packaging.md cites -> verified
-      # installed-file anchors 2cb4bda7; performance.md spike-script + dist
-      # chunk pointers, FEATURES test pointer, security-boundaries past-EOF
-      # cite all fixed in the sweep). Any red here is a NEW doc rot.
-      - name: Doc pointer check
-        run: node dev/audit/pointer-check.js docs
+      # Two checks, both on Node builtins only, so they run before `npm ci`:
+      # pointer-check.js resolves every `path.ts:12` pointer in docs/ against
+      # the checked-out tree, and docs-manifest.js --check fails when the
+      # committed docs/index.json no longer matches the docs. HARD gate, the
+      # same command as release.yml's `prepare` job.
+      - name: Doc pointer and index check
+        run: npm run docs:check
 
       - name: Install dependencies
         run: npm ci
@@ -46,7 +42,8 @@ jobs:
         # Row 80 pulled forward to every push: `npm run icons` regenerates the
         # tracked build/ masters from assets/icon-source.png, so diffing them
         # right after fails the push that left the committed bytes stale.
-        # release.yml has the same check, but it only fires at release time.
+        # release.yml has the same check, but it fires only on dispatched releases and
+        # dev builds, not on pushes.
         run: npm run build && npm run icons
           && git diff --exit-code -- build/
 
@@ -61,16 +58,34 @@ jobs:
         # restore step is needed afterwards.
         run: npm rebuild better-sqlite3
 
-      - name: Run tests
-        run: npm test
-
-      # OPEN-5: the coverage floor in vitest.config.ts `thresholds` was
-      # documented (CLAUDE.md "Build and checks") but nothing enforced it.
-      # This is the only step that reads those thresholds, so the floor is
-      # checked here. Runs after `Run tests` in the same job: it reuses the
-      # better-sqlite3 Node-ABI rebuild above (the sqlite-backed suites would
-      # self-skip otherwise) and adds no parallel job to the matrix. Expect
-      # roughly a second full-suite wall time per leg; the floor is a ratchet,
-      # so a red here means coverage dropped below the documented minimum.
-      - name: Coverage floor
+      # The one unit-suite run of this job: `test:coverage` is the whole suite
+      # plus the v8 floor in vitest.config.ts `thresholds`, so a separate
+      # `npm test` would only run the same files twice. A red here is a failing
+      # test or coverage below the floor; the log says which.
+      - name: Run tests and coverage floor
         run: npm run test:coverage
+
+  # Contained E2E (docs/testing.md): launches the real app inside a Docker
+  # container, asserting the sessions header against a seeded scrambled profile.
+  # Ubuntu-only: the container is Linux (no ConPTY/Win32 surface, no Windows
+  # image), so it is a single leg, not part of the matrix. ADVISORY for now
+  # (continue-on-error): it reports on every PR but does not fail the merge,
+  # until the harness has a CI track record.
+  e2e:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # The runner script needs nothing from npm: the image's own `npm ci`
+      # provides the dependencies, so the host tree is only copied in.
+      - name: Contained E2E
+        run: npm run test:e2e:docker

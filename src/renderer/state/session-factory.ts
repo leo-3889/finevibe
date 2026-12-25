@@ -1,6 +1,7 @@
 import { LEAD_CHARTER_MAX_BYTES, type ProjectLead, type ProjectRecord, type ProviderId, type SessionRecord } from '../../shared/types.js';
 import type { ShareMode } from '../../shared/sharing-types.js';
 import { t } from '../i18n.js';
+import { pinProjectTabs } from './layout-state.js';
 
 interface BaseOpts {
   id?: string;
@@ -55,17 +56,6 @@ export function buildBrowserTabSession(opts: BaseOpts & { name: string; url?: st
     name,
     type: 'browser-tab',
     browserTabUrl: url,
-    cliSessionId: null,
-    createdAt,
-  };
-}
-
-export function buildProjectTabSession(opts: BaseOpts & { projectName: string }): SessionRecord {
-  const { projectName, id = crypto.randomUUID(), createdAt = new Date().toISOString() } = opts;
-  return {
-    id,
-    name: `${projectName} - Overview`,
-    type: 'project-tab',
     cliSessionId: null,
     createdAt,
   };
@@ -194,6 +184,9 @@ export function attachSessionToProject(
   opts: { addToSwarm?: boolean; activate?: boolean } = {},
 ): SessionRecord {
   project.sessions.push(session);
+  // The pinned project tools (kanban, team) lead the strip; a new
+  // session always lands after them.
+  pinProjectTabs(project);
   if (opts.activate !== false) project.activeSessionId = session.id;
   if (opts.addToSwarm && project.layout.mode === 'swarm') {
     project.layout.splitPanes.push(session.id);

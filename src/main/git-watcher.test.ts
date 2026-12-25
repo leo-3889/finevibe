@@ -26,8 +26,7 @@ vi.mock('./platform', () => ({
 // git-watcher resolves the git binary through git-status's probe; the suite
 // pins the resolved name so the probe never spawns via the execFile mock.
 vi.mock('./git-status', () => ({
-  gitBinaryPath: () => 'git',
-  ensureGitProbe: vi.fn(),
+  getGitBinary: async () => 'git',
 }));
 
 import * as path from 'path';
@@ -428,6 +427,32 @@ describe('watcher resilience', () => {
       .find((w) => w.path === path.join(root, '.git'))!
       .errorHandlers.forEach((h) => h(Object.assign(new Error('again'), { code: 'EMFILE' })));
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each(['ENOSPC', 'EMFILE'])('Linux: a watch refused with %s falls back to the rescan', async (code) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    platform.isLinux = true;
+    const root = path.join('/proj');
+    installTree({ [root]: [] });
+    mockWatch.mockImplementation(() => { throw Object.assign(new Error('limit'), { code }); });
+    stubGitRevParse(path.join(root, '.git'));
+    const win = makeWin();
+    await startGitWatcher(win as never, root);
+    expect(warn).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2300);
+    expect(win.webContents.send).toHaveBeenCalledWith('git:changed');
+  });
+
+  it('Linux: a folder that is gone arms no rescan', async () => {
+    platform.isLinux = true;
+    const root = path.join('/proj');
+    installTree({ [root]: [] });
+    mockWatch.mockImplementation(() => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); });
+    stubGitRevParse(path.join(root, '.git'));
+    const win = makeWin();
+    await startGitWatcher(win as never, root);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(win.webContents.send).not.toHaveBeenCalled();
   });
 
   it('Linux ENOSPC warns with the inotify-limit text', async () => {

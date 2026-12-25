@@ -23,6 +23,7 @@ const { hostState, joinShareMock, appStateListeners, appStateMock, remoteTerm, l
     onAuthFailed: ReturnType<typeof vi.fn>;
     __fireInit: ((d: unknown) => void) | null;
     __fireDisconnect: (() => void) | null;
+    __fireData: ((p: string) => void) | null;
     __fireResize: ((cols: number, rows: number) => void) | null;
     __fireEnd: (() => void) | null;
     __fireAuthFailed: ((reason: string) => void) | null;
@@ -66,7 +67,7 @@ const { hostState, joinShareMock, appStateListeners, appStateMock, remoteTerm, l
       if (!appStateListeners.has(ev)) appStateListeners.set(ev, []);
       appStateListeners.get(ev)!.push(cb);
     }),
-    addRemoteSession: vi.fn(() => ({ id: 'remote-local-id' })),
+    addRemoteSession: vi.fn((): { id: string } | null => ({ id: 'remote-local-id' })),
   };
   const remoteTerm = {
     createRemoteTerminalPane: vi.fn(),
@@ -374,6 +375,8 @@ describe('joinRemoteSession failure handling', () => {
       __fireDisconnect: null as (() => void) | null,
       __fireData: null as ((p: string) => void) | null,
       __fireResize: null as ((cols: number, rows: number) => void) | null,
+      __fireEnd: null as (() => void) | null,
+      __fireAuthFailed: null as ((reason: string) => void) | null,
     };
     return handle;
   }

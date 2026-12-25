@@ -10,44 +10,54 @@ import {
   renderUnsupportedGuard,
   getInspectedProviderId,
 } from './session-inspector-utils.js';
+import { t } from '../i18n.js';
 
 // --- Costs View ---
 
 export function renderCosts(container: HTMLElement): void {
-  if (renderUnsupportedGuard(container, 'costTracking', 'Cost tracking')) return;
+  if (renderUnsupportedGuard(container, 'costTracking', t('sessionInspector.costTracking'))) return;
 
   const events = getEvents(inspectorState.inspectedSessionId!);
 
   if (events.length === 0) {
-    container.innerHTML = `<div class="inspector-empty">${emptyMessage('No events yet')}</div>`;
+    // pi-lens-ignore: no-inner-html — static markup; locale strings and numbers only
+    container.innerHTML = `<div class="inspector-empty">${emptyMessage('events')}</div>`;
     return;
   }
 
-  // Summary bar — scan backwards without copying the array
+  // Summary bar — scan backwards without copying the array.
+  // OPEN-124: found flags, not 0-value sentinels — a genuine zero-cost or
+  // zero-token snapshot is indistinguishable from "not found" otherwise.
   let totalCost = 0;
   let totalTokens = 0;
+  let foundCost = false;
+  let foundTokens = false;
   for (let i = events.length - 1; i >= 0; i--) {
-    if (totalCost === 0 && events[i].cost_snapshot) {
+    if (!foundCost && events[i].cost_snapshot) {
       totalCost = events[i].cost_snapshot!.total_cost_usd;
+      foundCost = true;
     }
-    if (totalTokens === 0 && events[i].context_snapshot) {
+    if (!foundTokens && events[i].context_snapshot) {
       totalTokens = events[i].context_snapshot!.total_tokens;
+      foundTokens = true;
     }
-    if (totalCost !== 0 && totalTokens !== 0) break;
+    if (foundCost && foundTokens) break;
   }
 
   const summary = document.createElement('div');
   summary.className = 'inspector-summary';
+  // pi-lens-ignore: no-inner-html — static markup; locale labels and numbers only
   summary.innerHTML = `
-    <div class="inspector-summary-item"><span class="inspector-summary-label">Total Cost</span><span class="inspector-summary-value">$${totalCost.toFixed(4)}</span></div>
-    <div class="inspector-summary-item"><span class="inspector-summary-label">Total Tokens</span><span class="inspector-summary-value">${formatTokenCount(totalTokens)}</span></div>
+    <div class="inspector-summary-item"><span class="inspector-summary-label">${t('sessionInspector.totalCost')}</span><span class="inspector-summary-value">$${totalCost.toFixed(4)}</span></div>
+    <div class="inspector-summary-item"><span class="inspector-summary-label">${t('sessionInspector.totalTokens')}</span><span class="inspector-summary-value">${formatTokenCount(totalTokens)}</span></div>
   `;
   container.appendChild(summary);
 
   // Cost table
   const table = document.createElement('table');
   table.className = 'inspector-table';
-  table.innerHTML = '<thead><tr><th>#</th><th>Event</th><th>Tool</th><th>Cost Delta</th><th>Cumulative</th></tr></thead>';
+  // pi-lens-ignore: no-inner-html — static header row; locale labels only
+  table.innerHTML = `<thead><tr><th>#</th><th>${t('sessionInspector.colEvent')}</th><th>${t('sessionInspector.colTool')}</th><th>${t('sessionInspector.colCostDelta')}</th><th>${t('sessionInspector.colCumulative')}</th></tr></thead>`;
   const tbody = document.createElement('tbody');
 
   // Attribute each cost delta to the nearest preceding tool event,
@@ -76,13 +86,21 @@ export function renderCosts(container: HTMLElement): void {
   for (const row of toolRows) {
     if (row.delta === 0 && row.cumulative === 0) continue;
     const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td>${row.index + 1}</td>
-      <td>${badgeLabel(row.type)}</td>
-      <td>${row.tool ? escapeHtml(row.tool) : '-'}</td>
-      <td>+$${row.delta.toFixed(4)}</td>
-      <td>$${row.cumulative.toFixed(4)}</td>
-    `;
+    // OPEN-123/PA-34: built with textContent, not innerHTML -- badgeLabel and
+    // the tool name need no escaping in a text sink, and the numerics are
+    // toFixed output. EN rendering is byte-identical to the old template.
+    const cellTexts = [
+      String(row.index + 1),
+      badgeLabel(row.type),
+      row.tool || '-',
+      `+$${row.delta.toFixed(4)}`,
+      `$${row.cumulative.toFixed(4)}`,
+    ];
+    for (const text of cellTexts) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      tr.appendChild(td);
+    }
     tbody.appendChild(tr);
   }
 
@@ -96,7 +114,8 @@ export function renderTools(container: HTMLElement): void {
   const stats = getToolStats(inspectorState.inspectedSessionId!);
 
   if (stats.length === 0) {
-    container.innerHTML = `<div class="inspector-empty">${emptyMessage('No tool calls yet')}</div>`;
+    // pi-lens-ignore: no-inner-html — static markup; locale string only
+    container.innerHTML = `<div class="inspector-empty">${emptyMessage('toolCalls')}</div>`;
     return;
   }
 
@@ -105,12 +124,14 @@ export function renderTools(container: HTMLElement): void {
 
   const table = document.createElement('table');
   table.className = 'inspector-table';
-  table.innerHTML = `<thead><tr><th>Tool</th><th>Calls</th><th>Failures</th><th>Rate</th>${showCost ? '<th>Cost</th>' : ''}</tr></thead>`;
+  // pi-lens-ignore: no-inner-html — static header row; locale labels only
+  table.innerHTML = `<thead><tr><th>${t('sessionInspector.colTool')}</th><th>${t('sessionInspector.colCalls')}</th><th>${t('sessionInspector.colFailures')}</th><th>${t('sessionInspector.colRate')}</th>${showCost ? `<th>${t('sessionInspector.colCost')}</th>` : ''}</tr></thead>`;
   const tbody = document.createElement('tbody');
 
   for (const s of stats) {
     const tr = document.createElement('tr');
     const rate = s.calls > 0 ? ((s.failures / s.calls) * 100).toFixed(0) : '0';
+    // pi-lens-ignore: no-inner-html — tool name escaped; numerics are fixed numeric output
     tr.innerHTML = `
       <td>${escapeHtml(s.tool_name)}</td>
       <td>${s.calls}</td>
@@ -133,6 +154,7 @@ export function renderTools(container: HTMLElement): void {
     const bar = document.createElement('div');
     bar.className = 'inspector-bar-row';
     const pct = (s.calls / maxCalls) * 100;
+    // pi-lens-ignore: no-inner-html — tool name escaped; width is numeric percentage
     bar.innerHTML = `
       <span class="inspector-bar-label">${escapeHtml(s.tool_name)}</span>
       <div class="inspector-bar-track">
@@ -149,12 +171,13 @@ export function renderTools(container: HTMLElement): void {
 // --- Context View ---
 
 export function renderContext(container: HTMLElement): void {
-  if (renderUnsupportedGuard(container, 'contextWindow', 'Context window tracking')) return;
+  if (renderUnsupportedGuard(container, 'contextWindow', t('sessionInspector.contextWindowTracking'))) return;
 
   const history = getContextHistory(inspectorState.inspectedSessionId!);
 
   if (history.length === 0) {
-    container.innerHTML = `<div class="inspector-empty">${emptyMessage('No context data yet')}</div>`;
+    // pi-lens-ignore: no-inner-html — static markup; locale string only
+    container.innerHTML = `<div class="inspector-empty">${emptyMessage('contextData')}</div>`;
     return;
   }
 
@@ -165,12 +188,13 @@ export function renderContext(container: HTMLElement): void {
   gauge.className = 'inspector-context-gauge';
   const pct = latest.usedPercentage;
   const color = pct >= 90 ? 'var(--accent)' : pct >= 70 ? '#f4b400' : '#34a853';
+  // pi-lens-ignore: no-inner-html — static gauge markup; locale label and numbers only
   gauge.innerHTML = `
-    <div class="inspector-gauge-label">Context Window Usage</div>
+    <div class="inspector-gauge-label">${t('sessionInspector.contextWindowUsage')}</div>
     <div class="inspector-gauge-bar">
       <div class="inspector-gauge-fill" style="width: ${pct}%; background: ${color}"></div>
     </div>
-    <div class="inspector-gauge-text">${pct.toFixed(1)}% &middot; ${formatTokenCount(latest.totalTokens)} tokens</div>
+    <div class="inspector-gauge-text">${pct.toFixed(1)}% &middot; ${formatTokenCount(latest.totalTokens)} ${t('sessionInspector.tokensUnit')}</div>
   `;
   container.appendChild(gauge);
 
@@ -203,6 +227,7 @@ export function renderContext(container: HTMLElement): void {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
     svg.setAttribute('class', 'inspector-context-chart');
+    // pi-lens-ignore: no-inner-html — static SVG markup; chart coordinates are numeric
     svg.innerHTML = `
       <!-- Warning bands -->
       <rect x="${padding.left}" y="${padding.top}" width="${chartW}" height="${chartH * 0.05}" fill="rgba(233,69,96,0.1)" />

@@ -1,6 +1,8 @@
 ---
 name: code-auditor
-description: Read-only reviewer for a named area (src/main, src/renderer/components, a docs set, an IPC surface). Use PROACTIVELY for correctness, dead-code, unbounded-state, error-handling and docs-drift review of an explicitly named area, with no writing. Not for implementation, and not for a whole-repo sweep in one run.
+description: Read-only reviewer for a named area (src/main, src/renderer/components, a docs set, an IPC
+surface). Use PROACTIVELY for correctness, dead-code, unbounded-state, error-handling and docs-drift review of
+an explicitly named area, with no writing. Not for implementation, and not for a whole-repo sweep in one run.
 aliases: audit, review, reviewer
 acceptanceRole: read-only
 thinking: high
@@ -11,7 +13,7 @@ tools: read, grep, find, ls, bash
 advertise: true
 excludeTools: subagent
 defaultContext: fresh
-timeoutMs: 1200000
+timeoutMs: 3600000
 defaultProgress: true
 ---
 

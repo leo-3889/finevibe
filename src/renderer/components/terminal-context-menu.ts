@@ -1,5 +1,5 @@
 import type { Terminal } from '@xterm/xterm';
-import { isMac } from '../platform.js';
+import { isLinux, isMac } from '../platform.js';
 import { copyText, pasteIntoTerminal } from './terminal-utils.js';
 import { t } from '../i18n.js';
 
@@ -68,7 +68,7 @@ export function showTerminalContextMenu(
   }
   menu.appendChild(copyItem);
 
-  const pasteItem = makeItem(t('contextMenu.terminal.paste'), isMac ? '⌘V' : 'Ctrl+V');
+  const pasteItem = makeItem(t('contextMenu.terminal.paste'), isMac ? '⌘V' : isLinux ? 'Ctrl+Shift+V' : 'Ctrl+V');
   pasteItem.addEventListener('click', (e) => {
     e.stopPropagation();
     hideTerminalContextMenu();

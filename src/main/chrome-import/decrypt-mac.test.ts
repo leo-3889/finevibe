@@ -44,6 +44,14 @@ describe('decrypt-mac', () => {
     expect(mockExec).toHaveBeenCalledTimes(1);
   });
 
+  it('asks the keychain once per import when it is denied', () => {
+    mockExec.mockImplementation(() => { throw new Error('denied'); });
+    expect(decryptValue(encryptValue('one'))).toBeNull();
+    expect(decryptValue(encryptValue('two'))).toBeNull();
+    expect(mockExec).toHaveBeenCalledTimes(1);
+    expect(getKeyError()).toMatch(/denied/);
+  });
+
   it('returns value as-is when not Chrome-encrypted (no v10 prefix)', () => {
     const plain = Buffer.from('plain-cookie');
     const out = decryptValue(plain);

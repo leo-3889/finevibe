@@ -6,10 +6,11 @@ import { getTerminalTheme } from '../terminal-theme.js';
 import { FitAddon } from '@xterm/addon-fit';
 import type { ShareMode } from '../../shared/sharing-types.js';
 import { appState } from '../state.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachMouseForwardingGate, initTerminalRenderer , releaseTerminalRenderer, writeWithBackpressure} from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachMouseForwardingGate, initTerminalRenderer , releaseTerminalRenderer, showTerminalRenderer, writeWithBackpressure } from './terminal-utils.js';
 import { attachWin32TerminalKeys, unlatchWin32Key } from './win32-terminal-keys.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
 import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-shared.js';
+import { t } from '../i18n.js';
 
 interface RemoteTerminalInstance {
   terminal: Terminal;
@@ -45,10 +46,10 @@ export function createRemoteTerminalPane(
   statusBar.className = 'session-status-bar remote-status-bar';
   const modeLabel = document.createElement('div');
   modeLabel.className = 'remote-mode-label';
-  modeLabel.textContent = `Remote \u00b7 ${mode === 'readonly' ? 'Read-only' : 'Read-write'}`;
+  modeLabel.textContent = mode === 'readonly' ? t('remoteTerminal.modeReadonly') : t('remoteTerminal.modeReadwrite');
   const disconnectBtn = document.createElement('button');
   disconnectBtn.className = 'remote-disconnect-btn';
-  disconnectBtn.textContent = 'Disconnect';
+  disconnectBtn.textContent = t('remoteTerminal.disconnect');
   disconnectBtn.addEventListener('click', () => {
     // Import dynamically to avoid circular dependency
     import('../sharing/share-manager.js').then(({ disconnectRemoteSession }) => {
@@ -162,6 +163,7 @@ export function showRemotePane(sessionId: string, split: boolean): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
   instance.element.classList.remove('hidden');
+  showTerminalRenderer(instance.terminal);
   if (split) {
     instance.element.classList.add('split');
   } else {

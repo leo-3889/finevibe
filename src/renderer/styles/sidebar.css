@@ -86,12 +86,13 @@
 #sidebar.collapsed .sidebar-header-actions,
 #sidebar.collapsed #git-panel,
 #sidebar.collapsed .project-row:not(.active),
+#sidebar.collapsed .project-folder-row,
 #sidebar.collapsed .project-main,
 #sidebar.collapsed .project-session-count,
-#sidebar.collapsed .project-favorite,
 #sidebar.collapsed .project-profile-badge,
 #sidebar.collapsed .project-delete,
 #sidebar.collapsed .project-panel,
+#sidebar.collapsed .project-search,
 #sidebar.collapsed .project-action-btn.panel-toggle {
   display: none;
 }
@@ -123,9 +124,22 @@
 }
 
 #sidebar.collapsed .project-item {
+  position: relative;
   padding: 0;
   background: transparent;
   justify-content: center;
+}
+
+/* The rail keeps the favorite star reachable on the one visible active row
+   (tucked at the avatar's corner so it fits the 58px strip). */
+#sidebar.collapsed .project-favorite {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  opacity: 1;
+  font-size: 11px;
+  line-height: 1;
+  z-index: 1;
 }
 
 /* Project avatar — the mock's `.rav`: gradient tile with a soft purple glow. */
@@ -300,11 +314,28 @@
   text-overflow: ellipsis;
 }
 
+/* Project cell: optional star, then the name. Only the name ellipsizes, so a
+   long project name never truncates the star. */
 .active-session-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   flex-shrink: 0;
+  min-width: 0;
   max-width: 40%;
   font-size: 10.5px;
   color: var(--text-muted);
+}
+
+/* Starred-project marker: the sidebar's gold favorite star (--bookmark). */
+.active-session-favorite {
+  flex-shrink: 0;
+  line-height: 1;
+  color: var(--bookmark);
+}
+
+.active-session-project-name {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -369,6 +400,83 @@
 
 #project-list {
   padding: 4px 10px 8px;
+}
+
+/* Project list search (§31) — sticks to the top of the scrolling sidebar
+   content so it stays reachable in a long list. */
+.project-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  padding: 6px 10px 2px;
+  background: var(--bg-secondary);
+}
+
+.project-search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 26px 6px 10px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+.project-search-input::placeholder {
+  color: var(--text-muted);
+}
+
+.project-search-input:focus {
+  border-color: var(--accent);
+}
+
+.project-search-clear {
+  margin-left: -24px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+}
+
+.project-search-clear:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.project-search-clear.hidden,
+.project-row.hidden {
+  display: none;
+}
+
+.project-item.search-highlight {
+  background: var(--bg-hover);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* While filtering, the active card is a pickable match like any other row. */
+.project-item.active.search-highlight,
+.project-item.active.search-highlight:hover {
+  background: var(--bg-hover);
+}
+
+.project-search-empty {
+  padding: 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 /* Inactive project = compact row. */
@@ -457,8 +565,8 @@
   color: var(--status-completed);
 }
 
-/* Never started in this run (restored, pane never opened) - neutral like idle,
-   but a different glyph, so a dead tab is not mistaken for an exited one. */
+/* Never started in this run (restored, pane never opened) - neutral like ready,
+   but a different glyph, so it is not mistaken for a running CLI. */
 .project-status.stopped {
   color: var(--text-muted);
 }
@@ -596,6 +704,151 @@
 
 .project-item.drag-over-bottom {
   box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+/* Project folders: virtual sidebar groupings (no filesystem meaning). */
+.project-folder-group {
+  margin-top: 2px;
+}
+
+.project-folder-group.hidden {
+  display: none;
+}
+
+/* Member rows indent under their folder header; the collapsed rail keeps
+   the single active row centered, so the indent is expanded-mode only. */
+#sidebar:not(.collapsed) .project-folder-group .project-item {
+  margin-left: 12px;
+}
+
+/* A collapsed folder group hides its member rows, except the active project's
+   row (and its actions/panel) so activating a project in a collapsed folder
+   never makes it disappear from the sidebar. Expanded sidebar only: the
+   collapsed rail keeps the single active row visible. A live search reveals
+   matching members by dropping the .collapsed class (applyProjectFilter). */
+#sidebar:not(.collapsed) .project-folder-group.collapsed .project-row:not(.active) {
+  display: none;
+}
+
+.project-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 10px 12px 10px 9px;
+  color: var(--text-primary);
+  font-size: 14px;
+  background: transparent;
+  border: none;
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-md);
+  user-select: none;
+  cursor: pointer;
+}
+
+.project-folder-toggle {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.project-folder-toggle:hover {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+.project-folder-row.dragging {
+  opacity: 0.4;
+}
+
+.project-folder-row.drag-over-top {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.project-folder-row.drag-over-bottom {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.project-folder-row:hover {
+  background: var(--bg-hover);
+}
+
+.project-folder-glyph {
+  display: inline-flex;
+  color: var(--accent);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.project-folder-glyph svg {
+  width: 20px;
+  height: 20px;
+}
+
+.project-folder-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.project-folder-count {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+/* Favorite marker on a folder header: how many of its members are starred, so
+   a collapsed folder still shows it holds favorites (--bookmark is the star
+   color). */
+.project-folder-favorite {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  background: transparent;
+  color: var(--bookmark);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+/* Per-selector hidden convention: a filter that shows no favorited member
+   hides the pill instead of showing a stale `0`. */
+.project-folder-favorite.hidden {
+  display: none;
+}
+
+.project-folder-rename-input {
+  width: 100%;
+  padding: 4px 6px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* Middle-band highlight: drop will group (project row or folder header). */
+.project-item.drag-over-group,
+.project-folder-row.drag-over-group {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .project-item .project-delete {

@@ -1,4 +1,4 @@
-import { execSync, execFile } from 'child_process';
+import { execFileSync, execFile } from 'child_process';
 import { promisify } from 'util';
 import { getFullPath, getFullPathAsync } from '../pty-manager';
 
@@ -33,10 +33,18 @@ export function getClaudeVersion(binaryPath: string): string | null {
 
   let version: string | null = null;
   try {
-    const out = execSync(`"${binaryPath}" --version`, {
+    // Shell-free probe: the resolved path is argv[0], `--version` a single
+    // argument, so a path with a space or `$` reaches the binary verbatim.
+    // Sole exception: an npm-installed Windows `.cmd` shim, which Node
+    // refuses to spawn without a shell (nodejs/node#45236) - there the quoted
+    // path goes through cmd.exe exactly as the old shell string did.
+    const isCmdShim = process.platform === 'win32' && binaryPath.toLowerCase().endsWith('.cmd');
+    const out = execFileSync(isCmdShim ? `"${binaryPath}"` : binaryPath, ['--version'], {
       env: { ...process.env, PATH: getFullPath() },
       encoding: 'utf-8',
       timeout: 3000,
+      windowsHide: true,
+      shell: isCmdShim,
     });
     const m = out.match(/(\d+\.\d+\.\d+)/);
     if (m) version = m[1];
@@ -68,10 +76,14 @@ export function getClaudeVersionAsync(binaryPath: string): Promise<string | null
   const probe = (async (): Promise<string | null> => {
     let version: string | null = null;
     try {
-      const { stdout } = await execFileP(binaryPath, ['--version'], {
+      // Same `.cmd` shim exception as the sync probe.
+      const isCmdShim = process.platform === 'win32' && binaryPath.toLowerCase().endsWith('.cmd');
+      const { stdout } = await execFileP(isCmdShim ? `"${binaryPath}"` : binaryPath, ['--version'], {
         env: { ...process.env, PATH: await getFullPathAsync() },
         encoding: 'utf-8',
         timeout: 3000,
+        windowsHide: true,
+        shell: isCmdShim,
       });
       const m = String(stdout).match(/(\d+\.\d+\.\d+)/);
       if (m) version = m[1];

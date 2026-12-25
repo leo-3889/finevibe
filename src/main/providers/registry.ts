@@ -48,8 +48,8 @@ export function getAllProviderMetas(): CliProviderMeta[] {
 
 // Availability probes (validatePrerequisites → validateBinaryExists: bin-dir
 // scans, nvm walk, `which`/`npm prefix -g` subprocesses) used to run for all
-// seven providers on every getAvailableProviderIds call (readiness analysis,
-// the provider IPC). The result is cached for the process; the explicit
+// seven providers on every getAvailableProviderIds call (the provider IPC).
+// The result is cached for the process; the explicit
 // invalidation hook below clears it plus the binary probe cache. Call it
 // after provider install/uninstall or a settings change that moves binaries
 // on PATH. registerProvider runs it, so initProviders refreshes at startup.
@@ -64,11 +64,11 @@ export function getAvailableProviderIds(): ProviderId[] {
   return availabilityCache;
 }
 
-/** S4-03: async twin of getAvailableProviderIds — same process cache, probed
- * with the async binary probe (validatePrerequisitesAsync → disk-tier cache
+/** S4-03: async twin of getAvailableProviderIds - same process cache, probed
+ * with the async binary probe (validatePrerequisitesAsync -> disk-tier cache
  * + spawn stages off the main thread). Consumers that run the sync getter
- * afterwards (analyzeReadiness) hit this cache, so warming costs no extra
- * probes. Providers without the twin keep the sync probe, mirroring main.ts. */
+ * afterwards hit this cache, so warming costs no extra probes. Providers
+ * without the twin keep the sync probe, mirroring main.ts. */
 export async function getAvailableProviderIdsAsync(): Promise<ProviderId[]> {
   if (!availabilityCache) {
     const providers = getAllProviders();

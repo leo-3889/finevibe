@@ -1,4 +1,5 @@
 import { getEvents, getCostDeltas } from '../session-inspector-state.js';
+import { t } from '../i18n.js';
 import type { InspectorEvent } from '../../shared/types.js';
 import { inspectorState } from './session-inspector-state-ui.js';
 import {
@@ -219,7 +220,7 @@ function buildTimelineRenderers(ctx: TimelineCtx) {
     // its span closes or gains children.
     const refresh = () => {
       const running = span.isRunning;
-      badge.textContent = running ? 'Agent\u2026' : 'Agent';
+      badge.textContent = running ? t('sessionInspector.agentRunning') : t('sessionInspector.agent');
       if (running) group.classList.add('inspector-agent-running');
       else group.classList.remove('inspector-agent-running');
       const duration = running
@@ -227,7 +228,7 @@ function buildTimelineRenderers(ctx: TimelineCtx) {
         : events[span.stopIdx].timestamp - startEv.timestamp;
       const childCount = countChildEvents(span);
       const parts = [agentLabel(startEv), formatDuration(duration)];
-      if (childCount > 0) parts.push(`${childCount} action${childCount === 1 ? '' : 's'}`);
+      if (childCount > 0) parts.push(childCount === 1 ? t('sessionInspector.actionOne', { count: childCount }) : t('sessionInspector.actionOther', { count: childCount }));
       desc.textContent = parts.join(' \u00B7 ');
     };
     refresh();
@@ -316,60 +317,60 @@ function buildTimelineRenderers(ctx: TimelineCtx) {
     } else if (ev.type === 'user_prompt') {
       desc.textContent = ev.prompt
         ? ev.prompt.replace(/\s+/g, ' ').slice(0, 120)
-        : 'Prompt submitted';
+        : t('sessionInspector.promptSubmitted');
     } else if (ev.type === 'stop') {
-      desc.textContent = 'Response completed';
+      desc.textContent = t('sessionInspector.responseCompleted');
     } else if (ev.type === 'stop_failure') {
-      desc.textContent = ev.error || ev.error_details || 'Response stopped with error';
+      desc.textContent = ev.error || ev.error_details || t('sessionInspector.responseStoppedWithError');
     } else if (ev.type === 'session_start') {
-      desc.textContent = 'Session started';
+      desc.textContent = t('sessionInspector.sessionStarted');
     } else if (ev.type === 'session_end') {
-      desc.textContent = ev.reason ? `Session ended: ${ev.reason}` : 'Session ended';
+      desc.textContent = ev.reason ? t('sessionInspector.sessionEndedReason', { reason: ev.reason }) : t('sessionInspector.sessionEnded');
     } else if (ev.type === 'permission_request') {
-      desc.textContent = 'Waiting for permission';
+      desc.textContent = t('sessionInspector.waitingForPermission');
     } else if (ev.type === 'subagent_start') {
       // Unmatched start (agent still running) — render inline
-      desc.textContent = `Agent started: ${agentLabel(ev)}`;
+      desc.textContent = t('sessionInspector.agentStarted', { name: agentLabel(ev) });
     } else if (ev.type === 'subagent_stop') {
       const duration = findAgentDuration(events, i);
       desc.textContent = duration
-        ? `Agent stopped: ${agentLabel(ev)} (${formatDuration(duration)})`
-        : `Agent stopped: ${agentLabel(ev)}`;
+        ? t('sessionInspector.agentStoppedWithDuration', { name: agentLabel(ev), duration: formatDuration(duration) })
+        : t('sessionInspector.agentStopped', { name: agentLabel(ev) });
     } else if (ev.type === 'notification') {
       desc.textContent = ev.title
         ? `${ev.title}: ${ev.message ?? ''}`.trim()
-        : ev.message || ev.notification_type || 'Notification';
+        : ev.message || ev.notification_type || t('sessionInspector.notification');
     } else if (ev.type === 'pre_compact') {
-      desc.textContent = 'Context compaction starting';
+      desc.textContent = t('sessionInspector.compactionStarting');
     } else if (ev.type === 'post_compact') {
-      desc.textContent = 'Context compaction complete';
+      desc.textContent = t('sessionInspector.compactionComplete');
     } else if (ev.type === 'task_created') {
       const label = ev.task_subject || ev.task_id;
-      desc.textContent = label ? `Task created: ${label}` : 'Task created';
+      desc.textContent = label ? t('sessionInspector.taskCreated', { label }) : t('sessionInspector.taskCreatedPlain');
     } else if (ev.type === 'task_completed') {
       const label = ev.task_subject || ev.task_id;
-      desc.textContent = label ? `Task completed: ${label}` : 'Task completed';
+      desc.textContent = label ? t('sessionInspector.taskCompleted', { label }) : t('sessionInspector.taskCompletedPlain');
     } else if (ev.type === 'worktree_remove') {
-      desc.textContent = ev.worktree_path || 'Worktree removed';
+      desc.textContent = ev.worktree_path || t('sessionInspector.worktreeRemoved');
     } else if (ev.type === 'cwd_changed') {
       // `new_cwd`, not the common `cwd` field — that one is the directory the
       // hook ran in, i.e. the value *before* the change.
-      desc.textContent = ev.new_cwd || 'Working directory changed';
+      desc.textContent = ev.new_cwd || t('sessionInspector.cwdChanged');
     } else if (ev.type === 'file_changed') {
       const p = ev.file_path;
       if (p && ev.event) desc.textContent = `${ev.event}: ${p}`;
-      else desc.textContent = p || 'File changed';
+      else desc.textContent = p || t('sessionInspector.fileChanged');
     } else if (ev.type === 'config_change') {
-      desc.textContent = ev.file_path ? `Config: ${ev.file_path}` : 'Config changed';
+      desc.textContent = ev.file_path ? t('sessionInspector.configWithPath', { path: ev.file_path }) : t('sessionInspector.configChanged');
     } else if (ev.type === 'elicitation') {
-      desc.textContent = ev.message || ev.mcp_server_name || 'Elicitation requested';
+      desc.textContent = ev.message || ev.mcp_server_name || t('sessionInspector.elicitationRequested');
     } else if (ev.type === 'elicitation_result') {
-      desc.textContent = ev.action ? `Elicitation ${ev.action}` : 'Elicitation answered';
+      desc.textContent = ev.action ? t('sessionInspector.elicitationAction', { action: ev.action }) : t('sessionInspector.elicitationAnswered');
     } else if (ev.type === 'instructions_loaded') {
-      desc.textContent = ev.file_path || 'Instructions loaded';
+      desc.textContent = ev.file_path || t('sessionInspector.instructionsLoaded');
     } else if (ev.type === 'teammate_idle') {
       // TeammateIdle carries no agent_id/agent_type, so agentLabel never resolves.
-      desc.textContent = `Teammate idle: ${ev.teammate_name || agentLabel(ev)}`;
+      desc.textContent = t('sessionInspector.teammateIdle', { name: ev.teammate_name || agentLabel(ev) });
     }
 
     // Duration. Prefer the tool's own reported execution time when the hook
@@ -441,7 +442,7 @@ export function renderTimeline(container: HTMLElement): void {
   if (events.length === 0) {
     renderState = null;
     // pi-lens-ignore: no-inner-html — fully static markup, no interpolated data
-    container.innerHTML = `<div class="inspector-empty">${emptyMessage('No events yet')}</div>`;
+    container.innerHTML = `<div class="inspector-empty">${emptyMessage('events')}</div>`;
     return;
   }
 
@@ -459,7 +460,7 @@ export function renderTimeline(container: HTMLElement): void {
   if (startIdx > 0) {
     banner = document.createElement('div');
     banner.className = 'inspector-load-more';
-    banner.textContent = `${startIdx} earlier events not shown`;
+    banner.textContent = t('sessionInspector.earlierEventsNotShown', { count: startIdx });
     list.appendChild(banner);
   }
 
@@ -564,8 +565,7 @@ export function appendTimelineEvents(container: HTMLElement): boolean {
     }
   }
 
-  const { renderEvents, renderEventRow } = buildTimelineRenderers(ctx);
-  void renderEvents; // append walks raw indices itself; renderers are reused
+  const { renderEventRow } = buildTimelineRenderers(ctx);
   const { model } = ctx;
   // Stop events close their group; eventOwner omits them, so reverse-map via stopIdx.
   const stopToAgent = new Map<number, string>();
@@ -681,6 +681,6 @@ function trimWindow(st: TimelineRenderState, startIdx: number): boolean {
   // startIdx past the array keeps the previous object, which the identity
   // check rejects (undefined !== object) — the safe full rebuild.
   st.firstWindowEvent = st.events[startIdx] ?? st.firstWindowEvent;
-  if (st.banner) st.banner.textContent = `${startIdx} earlier events not shown`;
+  if (st.banner) st.banner.textContent = t('sessionInspector.earlierEventsNotShown', { count: startIdx });
   return true;
 }

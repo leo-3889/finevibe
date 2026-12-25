@@ -1,4 +1,4 @@
-import type { ProjectRecord } from '../../shared/types.js';
+import type { ProjectRecord, SessionRecord } from '../../shared/types.js';
 import { isCliSession } from '../session-utils.js';
 import { normalizeTabGroups } from './tab-group-state.js';
 
@@ -37,17 +37,30 @@ type RemovalMode = 'all' | 'right' | 'left' | 'others';
 /** Collect the set of session ids to remove for batch removal operations. */
 export function collectRemovalIds(project: ProjectRecord, mode: RemovalMode, anchorSessionId?: string): string[] {
   if (mode === 'all') return project.sessions.map((s) => s.id);
-  if (mode === 'others' && anchorSessionId) {
-    return project.sessions.filter((s) => s.id !== anchorSessionId).map((s) => s.id);
-  }
-  if ((mode === 'right' || mode === 'left') && anchorSessionId) {
-    const idx = project.sessions.findIndex((s) => s.id === anchorSessionId);
-    if (idx === -1) return [];
-    return mode === 'right'
-      ? project.sessions.slice(idx + 1).map((s) => s.id)
-      : project.sessions.slice(0, idx).map((s) => s.id);
-  }
-  return [];
+  // The anchor can be gone by the time the menu item is clicked: "others" of a
+  // missing tab would be every tab.
+  const idx = project.sessions.findIndex((s) => s.id === anchorSessionId);
+  if (idx === -1) return [];
+  const ids = project.sessions.map((s) => s.id);
+  if (mode === 'right') return ids.slice(idx + 1);
+  if (mode === 'left') return ids.slice(0, idx);
+  return ids.filter((_, i) => i !== idx);
+}
+
+/** Tab types pinned to the front of the strip, in this order. */
+const PINNED_TAB_TYPES: ReadonlyArray<SessionRecord['type']> = ['kanban', 'team'];
+
+/**
+ * Sort project.sessions so the pinned project tools (kanban, team)
+ * always lead the strip. Stable sort: the relative order of every other tab is
+ * untouched.
+ */
+export function pinProjectTabs(project: ProjectRecord): void {
+  const rank = (type: SessionRecord['type']) => {
+    const i = PINNED_TAB_TYPES.indexOf(type);
+    return i === -1 ? PINNED_TAB_TYPES.length : i;
+  };
+  project.sessions.sort((a, b) => rank(a.type) - rank(b.type));
 }
 
 /** Move a session within project.sessions and keep splitPanes order in sync. @returns true if reordered */
@@ -64,5 +77,7 @@ export function reorderSessionInProject(project: ProjectRecord, sessionId: strin
   // Same resync idiom for tab groups: a reorder that pulls a member out of a
   // group's middle detaches it and splits the rest (runs of 1 dissolve).
   normalizeTabGroups(project);
+  // A drag/menu reorder can never land a tab ahead of the pinned tools.
+  pinProjectTabs(project);
   return true;
 }

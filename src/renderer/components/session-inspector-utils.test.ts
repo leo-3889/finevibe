@@ -9,7 +9,7 @@ vi.mock('./terminal-context-menu.js', () => ({
   showTerminalContextMenu: vi.fn(),
 }));
 
-import { createToolInputEl, isMcpToolEvent, parseMcpToolName } from './session-inspector-utils.js';
+import { createToolInputEl, formatRelativeTime, isMcpToolEvent, badgeLabel, parseMcpToolName } from './session-inspector-utils.js';
 
 describe('parseMcpToolName', () => {
   it('parses Claude MCP tool names into server and tool labels', () => {
@@ -54,5 +54,33 @@ describe('createToolInputEl truncation', () => {
   it('leaves short inputs untouched', () => {
     const el = createToolInputEl({ a: 1 });
     expect(el.textContent).toBe(JSON.stringify({ a: 1 }, null, 2));
+  });
+});
+
+// OPEN-129: durations past an hour must not grow unbounded minutes.
+describe('formatRelativeTime', () => {
+  it('formats sub-hour durations as mm:ss', () => {
+    expect(formatRelativeTime(0)).toBe('00:00');
+    expect(formatRelativeTime(65_000)).toBe('01:05');
+  });
+
+  it('adds an hours branch past 59 minutes', () => {
+    expect(formatRelativeTime(3_600_000)).toBe('1:00:00');
+    expect(formatRelativeTime(3_665_000)).toBe('1:01:05');
+  });
+});
+
+// OPEN-123: badgeLabel returns the raw string; escaping belongs to the call
+// sites -- session-inspector-timeline.ts renders it via textContent, and the
+// cost table in session-inspector-views.ts builds its rows with textContent
+// as well (the event type is a narrowed InspectorEventType union). The
+// default must therefore stay un-escaped.
+describe('badgeLabel', () => {
+  it('returns the raw type for unknown event types', () => {
+    expect(badgeLabel('some_future_event')).toBe('some_future_event');
+  });
+
+  it('maps known types to their short labels', () => {
+    expect(badgeLabel('user_prompt')).toBe('Prompt');
   });
 });

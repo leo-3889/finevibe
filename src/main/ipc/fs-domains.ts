@@ -9,7 +9,7 @@
  * Design note (audit row 26): nothing here was closure state. The fs handlers
  * closed over module-level declarations of ipc-handlers.ts, and every one of
  * them is fs-private — the read/enumerate gates, the home-outside consent
- * cache, the project-file enumeration caches and the top-files scan — so they
+ * cache, the project-file enumeration caches — so they
  * MOVE with the handlers instead of arriving as injected getters (a Map passed
  * in as a "getter" is the same coupling with an extra hop). The gate the
  * git/pty side shares, `isWithinKnownProject`, lives in project-gates.ts;
@@ -24,15 +24,14 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { watchDir, unwatchDir, setFileWatcherWindow } from '../file-watcher';
 import { loadState } from '../store';
-import { canonicalPath, canonicalRoot, expandUserPath, resolveUserPath, isBinaryBuffer, isMacPackagePath, BINARY_SNIFF_BYTES, isWithin } from '../fs-utils';
+import { canonicalPath, canonicalRoot, resolveUserPath, isBinaryBuffer, isMacPackagePath, BINARY_SNIFF_BYTES, isWithin } from '../fs-utils';
+import { getGitBinary } from '../git-status';
 import { isMac, isWin } from '../platform';
-import { buildFineVibeIgnoreMatcher } from '../finevibeignore';
 import { getMainWindow } from '../main-window';
 import { isKnownProjectRoot, isWithinKnownProject } from '../project-gates';
 import { safeOn } from './safe-on';
-import { estimateTokens, TOKEN_COUNT_MAX_CHARS } from '../../shared/token-estimate';
 import { detectGitCheckoutUrl } from '../../shared/git-url';
-import type { ReadFileResult, FileStatResult, TopFilesResult, TopFile } from '../../shared/types';
+import type { ReadFileResult, FileStatResult } from '../../shared/types';
 import { boundedSet } from '../bounded-map';
 
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
@@ -40,6 +39,12 @@ const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
 // link is minutes, not seconds; the modal shows a progress state, so this
 // generous bound only bounds hangs.
 const GIT_CLONE_TIMEOUT_MS = 10 * 60_000;
+
+/** `''` resolves to the app's own folder, so a blank path must stop here, before any gate sees it. */
+function givenPath(rawPath: string): string {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) throw new TypeError('No path was given');
+  return rawPath;
+}
 
 /**
  * Envelope for fs handlers that act on a path: resolve it, refuse anything
@@ -53,7 +58,7 @@ async function withProjectPath(
   act: (resolved: string) => Promise<string | void>
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const resolved = path.resolve(targetPath);
+    const resolved = path.resolve(givenPath(targetPath));
     if (!isWithinKnownProject(resolved)) {
       console.warn(`${channel} blocked: ${resolved} is not within a known project`);
       return { ok: false, error: 'Path is not within a known project' };
@@ -253,16 +258,17 @@ const execFileAsync = promisify(execFile);
 async function enumerateProjectFiles(resolvedCwd: string): Promise<string[]> {
   try {
     const { stdout } = await execFileAsync(
-      'git',
-      // core.quotePath=false is load-bearing, exactly as in readiness/utils.ts:
+      await getGitBinary(),
+      // -z prints names as they are; without it git C-quotes a name holding a
+      // quote, tab or backslash. core.quotePath=false is load-bearing:
       // git octal-escapes any non-ASCII path by default ("caf\\303\\251.ts"),
       // and Quick Open then shows the C-quoted spelling and matches nothing on
       // the name the user types (nor on what the file tree offers).
-      ['-c', 'core.quotePath=false', 'ls-files', '--cached', '--others', '--exclude-standard'],
+      ['-c', 'core.quotePath=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
       { cwd: resolvedCwd, encoding: 'utf-8', timeout: 5000 },
     );
     // C2M-08: same cap as the fallback walk; git's own order is kept.
-    return stdout.split('\n').filter(Boolean).slice(0, MAX_PROJECT_FILES);
+    return stdout.split('\0').filter(Boolean).slice(0, MAX_PROJECT_FILES);
   } catch {
     return walkProjectFiles(resolvedCwd);
   }
@@ -271,8 +277,8 @@ async function enumerateProjectFiles(resolvedCwd: string): Promise<string[]> {
 /**
  * The enumeration contract is '/'-separated, project-relative paths — that is
  * what `git ls-files` prints on every OS, and every consumer matches on it:
- * `.finevibeignore` directory patterns (`build/`), Quick Open's path filters,
- * the readiness checkers. `path.relative` yields the NATIVE spelling, so the
+ * `.finevibeignore` directory patterns (`build/`), Quick Open's path filters.
+ * `path.relative` yields the NATIVE spelling, so the
  * fallback walk converts at the single point where a path leaves the walk: on
  * Windows `build\out.js` matched no directory pattern, so an excluded tree was
  * scanned anyway.
@@ -338,9 +344,6 @@ export function invalidateEnumerations(): void {
   enumerateGeneration++;
   enumerateCache.clear();
   enumerateInFlight.clear();
-  // C2M-03: the top-files result is derived from the listing, so a
-  // working-tree change invalidates the token scan's cache with it.
-  topFilesCache.clear();
 }
 
 /** B1: drop every TTL-expired entry from the two persistent enumeration
@@ -352,9 +355,6 @@ export function sweepEnumerationCaches(): void {
   const now = Date.now();
   for (const [cwd, entry] of enumerateCache) {
     if (now - entry.at >= ENUMERATE_TTL_MS) enumerateCache.delete(cwd);
-  }
-  for (const [cwd, entry] of topFilesCache) {
-    if (now - entry.at >= TOP_FILES_TTL_MS) topFilesCache.delete(cwd);
   }
 }
 
@@ -412,28 +412,6 @@ async function getCachedFiles(key: string, loader: () => Promise<string[]>): Pro
   return work;
 }
 
-// UI3-11: top-files scans are whole-repo file reads. Every top-files widget
-// mount/refresh (tab switches, dashboard opens) used to start its own scan,
-// stacking concurrent full reads of the same repo. Concurrent scans of one
-// cwd now share a single walk; the shared result is fully sorted, callers
-// slice to their own limit.
-const topFilesScans = new Map<string, Promise<{ files: TopFile[]; scanned: number; skipped: number }>>();
-
-// C2M-03: the settled scan, cached per cwd with the enumeration TTL: the
-// shared walk deduped only CONCURRENT mounts, so a polling widget re-walked
-// the tree on every mount after the first. CI-08: a walk superseded by
-// invalidateEnumerations() never publishes here (see scanTopFiles).
-const topFilesCache = new Map<string, { at: number; files: TopFile[]; scanned: number; skipped: number }>();
-// B1: same LRU bound as the enumeration cache it derives from.
-export const TOP_FILES_CACHE_MAX = 64;
-const TOP_FILES_TTL_MS = ENUMERATE_TTL_MS;
-
-// C2M-05: the head sample a token estimate is computed from. Mirrors the
-// per-file read budget docs/performance.md gives the other scan paths: the
-// 10 MiB size gate never bounded the ALLOCATION, so a large repo's scan read
-// (and allocated) every file in full, 16-way concurrent.
-const TOKEN_SCAN_READ_BYTES = 1024 * 1024;
-
 /** @internal Test-only: drop every cached/in-flight enumeration. */
 export function _resetEnumerateCacheForTesting(): void {
   invalidateEnumerations();
@@ -445,7 +423,7 @@ export function registerFsDomains(): void {
       // resolveUserPath: the renderer spells this path with `/` joins on
       // Windows (`E:\AI/Acme`), and a mixed spelling must never reach
       // statSync, the gate, or the persisted project path.
-      const expanded = resolveUserPath(filePath);
+      const expanded = resolveUserPath(givenPath(filePath));
       // P2-38: this is fs:exists' existence oracle with a second spelling
       // (the sidebar's pre-project add flow), so it takes the widened home
       // gate. Home + known roots are answered honestly and never prompt;
@@ -489,7 +467,7 @@ export function registerFsDomains(): void {
       if (typeof dirPath !== 'string' || !dirPath.trim()) {
         return { ok: false, error: 'No directory path was given' };
       }
-      const target = resolveUserPath(dirPath);
+      const target = resolveUserPath(givenPath(dirPath));
       if (!isAllowedEnumeratePath(target)
         && !hasHomeOutsideConsent(path.dirname(target))
         && !(await confirmHomeOutsideListingOnce(target))) {
@@ -537,7 +515,10 @@ export function registerFsDomains(): void {
 
   ipcMain.handle('fs:listDirs', async (_event, dirPath: string, prefix?: string) => {
     try {
-      const expanded = expandUserPath(dirPath);
+      // OPEN-106: resolveUserPath, not bare expandUserPath - the renderer
+      // spells Windows paths with `/` joins (`E:\AI/Acme`); the gate and the
+      // readdir must see ONE resolved spelling, like every other fs channel.
+      const expanded = resolveUserPath(givenPath(dirPath));
       // P1-19: fs:listDir's gate widened with the home tree — the
       // pre-project picker starts in home. Enumeration outside home +
       // known roots exists only for the directory picker, so it needs the
@@ -566,7 +547,8 @@ export function registerFsDomains(): void {
 
   ipcMain.handle('fs:listDir', async (_event, dirPath: string) => {
     try {
-      const expanded = expandUserPath(dirPath);
+      // OPEN-106: same resolve step as fs:listDirs (see above).
+      const expanded = resolveUserPath(givenPath(dirPath));
       if (!isAllowedReadPath(expanded)) return [];
       // PA-24: async body — ipcMain.handle, so the renderer API is unchanged;
       // the old readdirSync blocked main on every file-tree expand.
@@ -597,7 +579,12 @@ export function registerFsDomains(): void {
       const target = detectGitCheckoutUrl(url);
       if (!target) return { ok: false, error: 'Unsupported repository URL' };
       const dest = resolveUserPath(destPath);
-      if (!isAllowedEnumeratePath(dest) && !(await confirmHomeOutsideListing(dest))) {
+      // OPEN-105: the CACHED confirm, not the uncached dialog. The clone
+      // destination was just probed by the picker flow (fs:listDirs /
+      // fs:isDirectory named it); an uncached confirm stacked a second
+      // native modal for a consent the user already gave this session - and
+      // a Cancel there denied a destination the probe had already confirmed.
+      if (!isAllowedEnumeratePath(dest) && !(await confirmHomeOutsideListingOnce(dest))) {
         console.warn(`fs:cloneRepo blocked: ${dest} is outside home and not confirmed`);
         return { ok: false, error: 'Clone location is outside your home directory and was not confirmed' };
       }
@@ -611,7 +598,7 @@ export function registerFsDomains(): void {
         }
       }
       try {
-        await execFileAsync('git', ['clone', '--', target.url, dest], { timeout: GIT_CLONE_TIMEOUT_MS });
+        await execFileAsync(await getGitBinary(), ['clone', '--', target.url, dest], { timeout: GIT_CLONE_TIMEOUT_MS });
       } catch (err) {
         const e = err as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
         if (e.code === 'ENOENT') return { ok: false, error: 'git is not installed or not on PATH' };
@@ -662,7 +649,7 @@ export function registerFsDomains(): void {
 
   ipcMain.handle('fs:listFiles', async (_event, cwd: string, query: string) => {
     try {
-      const resolvedCwd = path.resolve(cwd);
+      const resolvedCwd = path.resolve(givenPath(cwd));
       if (!isWithinKnownProject(resolvedCwd)) {
         return [];
       }
@@ -674,106 +661,11 @@ export function registerFsDomains(): void {
     }
   });
 
-  ipcMain.handle('fs:topFilesByTokens', async (_event, cwd: string, limit: number): Promise<TopFilesResult> => {
-    try {
-      const resolvedCwd = path.resolve(cwd);
-      if (!isWithinKnownProject(resolvedCwd)) {
-        return { ok: false };
-      }
-      const clampedLimit = Math.max(1, Math.min(100, Math.floor(limit) || 10));
-      // C2M-03: TTL cache, same contract as the enumeration above - a
-      // polling widget reads a sorted list instead of re-walking the tree.
-      const hit = topFilesCache.get(resolvedCwd);
-      if (hit && Date.now() - hit.at < TOP_FILES_TTL_MS) {
-        topFilesCache.delete(resolvedCwd);
-        topFilesCache.set(resolvedCwd, hit);
-        return { ok: true, files: hit.files.slice(0, clampedLimit), scanned: hit.scanned, skipped: hit.skipped };
-      }
-      // UI3-11: one shared walk per cwd — concurrent widget mounts coalesce.
-      let scan = topFilesScans.get(resolvedCwd);
-      if (!scan) {
-        scan = scanTopFiles(resolvedCwd).finally(() => topFilesScans.delete(resolvedCwd));
-        topFilesScans.set(resolvedCwd, scan);
-      }
-      const { files, scanned, skipped } = await scan;
-      return { ok: true, files: files.slice(0, clampedLimit), scanned, skipped };
-    } catch (err) {
-      console.warn('fs:topFilesByTokens failed:', err);
-      return { ok: false };
-    }
-  });
-
-  async function scanTopFiles(resolvedCwd: string): Promise<{ files: TopFile[]; scanned: number; skipped: number }> {
-    // CI-08: same generation contract as getCachedProjectFiles - a scan that
-    // started before a git:changed invalidation still answers its own caller,
-    // but it is superseded and never repopulates the cleared cache.
-    const gen = enumerateGeneration;
-    const isIgnored = buildFineVibeIgnoreMatcher(resolvedCwd);
-    const relFiles = (await getCachedProjectFiles(resolvedCwd)).filter((rel) => !isIgnored(rel));
-      const results: TopFile[] = [];
-      let scanned = 0;
-      let skipped = 0;
-
-      // Pooled async scan: one fd per file, fstat → sniff → read remainder using the same fd.
-      // Keeps the main loop responsive for PTY traffic during multi-second scans on large repos.
-      const CONCURRENCY = 16;
-      let cursor = 0;
-
-      async function processOne(rel: string): Promise<void> {
-        const abs = path.join(resolvedCwd, rel);
-        let handle: fs.promises.FileHandle;
-        try { handle = await fs.promises.open(abs, 'r'); } catch { skipped++; return; }
-        try {
-          const stat = await handle.stat();
-          if (!stat.isFile() || stat.size > TOKEN_COUNT_MAX_CHARS) { skipped++; return; }
-
-          // C2M-05: bound the READ, not just the file. The token estimate is
-          // a heuristic, so one 1 MiB head sample is enough; a larger file
-          // scales the estimate by size/readBytes. Files ≤ 1 MiB read in
-          // full - byte-identical to the old full slurp.
-          const readLen = Math.min(stat.size, TOKEN_SCAN_READ_BYTES);
-          const buf = Buffer.alloc(readLen);
-          let readBytes = 0;
-          if (readLen > 0) {
-            ({ bytesRead: readBytes } = await handle.read(buf, 0, readLen, 0));
-          }
-          if (isBinaryBuffer(buf.subarray(0, Math.min(readBytes, BINARY_SNIFF_BYTES)))) {
-            skipped++;
-            return;
-          }
-          let tokens = estimateTokens(buf.subarray(0, readBytes).toString('utf-8'));
-          if (readBytes > 0 && readBytes < stat.size) {
-            tokens = Math.round(tokens * (stat.size / readBytes));
-          }
-          results.push({ path: rel, tokens, size: stat.size });
-          scanned++;
-        } finally {
-          await handle.close().catch(() => {});
-        }
-      }
-
-      const workers: Promise<void>[] = [];
-      for (let i = Math.min(CONCURRENCY, relFiles.length); i > 0; i--) {
-        workers.push((async () => {
-          while (cursor < relFiles.length) {
-            const rel = relFiles[cursor++];
-            try { await processOne(rel); } catch { skipped++; }
-          }
-        })());
-      }
-    await Promise.all(workers);
-
-    results.sort((a, b) => b.tokens - a.tokens);
-    const result = { files: results, scanned, skipped };
-    if (gen === enumerateGeneration) {
-      boundedSet(topFilesCache, resolvedCwd, { at: Date.now(), ...result }, TOP_FILES_CACHE_MAX);
-    }
-    return result;
-  }
-
   ipcMain.handle('fs:exists', async (_event, filePath: string): Promise<boolean> => {
     try {
-      const resolved = path.resolve(filePath);
+      // OPEN-108: the single resolve step - `~`/`%NAME%` expansion plus
+      // normalization; bare path.resolve left a typed `~\...` literal.
+      const resolved = resolveUserPath(givenPath(filePath));
       if (!isAllowedReadPath(resolved)) return false;
       return fs.existsSync(resolved);
     } catch {
@@ -783,7 +675,8 @@ export function registerFsDomains(): void {
 
   ipcMain.handle('fs:stat', async (_event, filePath: string): Promise<FileStatResult> => {
     try {
-      const resolved = path.resolve(filePath);
+      // OPEN-108: same resolve step as fs:exists (see above).
+      const resolved = resolveUserPath(givenPath(filePath));
       if (!isAllowedReadPath(resolved)) {
         return { ok: false };
       }
@@ -797,7 +690,7 @@ export function registerFsDomains(): void {
   ipcMain.handle('fs:readFile', async (_event, filePath: string): Promise<ReadFileResult> => {
     try {
       // Security: resolve to absolute and check it's within a known project directory
-      const resolved = path.resolve(filePath);
+      const resolved = path.resolve(givenPath(filePath));
       if (!isAllowedReadPath(resolved)) {
         console.warn(`fs:readFile blocked: ${resolved} is not within an allowed path`);
         return { ok: false, reason: 'error' };
@@ -847,7 +740,7 @@ export function registerFsDomains(): void {
 
   ipcMain.handle('fs:readImage', async (_event, filePath: string) => {
     try {
-      const resolved = path.resolve(filePath);
+      const resolved = path.resolve(givenPath(filePath));
       if (!isAllowedReadPath(resolved)) {
         console.warn(`fs:readImage blocked: ${resolved} is not within an allowed path`);
         return null;
@@ -895,14 +788,14 @@ export function registerFsDomains(): void {
 
   ipcMain.on('fs:watchDir', safeOn('fs:watchDir', (event, dirPath: string) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    const resolved = path.resolve(dirPath);
+    const resolved = path.resolve(givenPath(dirPath));
     if (!isAllowedReadPath(resolved)) return;
     if (win) setFileWatcherWindow(win);
     watchDir(resolved);
   }));
 
   ipcMain.on('fs:unwatchDir', safeOn('fs:unwatchDir', (_event, dirPath: string) => {
-    const resolved = path.resolve(dirPath);
+    const resolved = path.resolve(givenPath(dirPath));
     // P2-30: mirror fs:watchDir's gate. Unwatch is destructive — the watcher
     // refcounts by path alone, so any frame naming a watched dir silently
     // drops the other frames' refs. A path the watch side refuses must not

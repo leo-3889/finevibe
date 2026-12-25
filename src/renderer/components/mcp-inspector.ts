@@ -1,4 +1,5 @@
 import { renderSchemaForm, type JsonSchema } from './mcp-schema-form.js';
+import { t } from '../i18n.js';
 
 type NavTab = 'tools' | 'resources' | 'prompts';
 
@@ -23,23 +24,34 @@ export function createInspectorPane(sessionId: string): void {
   pane.className = 'mcp-inspector-pane hidden';
   pane.dataset.sessionId = sessionId;
 
-  pane.innerHTML = `
-    <div class="mcp-inspector-header">
-      <input class="mcp-url-input" type="text" placeholder="MCP server URL (e.g. http://localhost:3000/mcp)" />
-      <button class="mcp-connect-btn">Connect</button>
-      <span class="mcp-status disconnected"></span>
-    </div>
-    <div class="mcp-inspector-body">
-      <div class="mcp-inspector-nav">
-        <button class="mcp-nav-tab active" data-tab="tools">Tools <span class="mcp-nav-count">0</span></button>
-        <button class="mcp-nav-tab" data-tab="resources">Resources <span class="mcp-nav-count">0</span></button>
-        <button class="mcp-nav-tab" data-tab="prompts">Prompts <span class="mcp-nav-count">0</span></button>
-      </div>
-      <div class="mcp-inspector-content">
-        <div class="mcp-empty-content">Connect to an MCP server to inspect its capabilities</div>
-      </div>
-    </div>
-  `;
+  // Built with DOM APIs (textContent only) so no locale string can inject markup.
+  const header = el('div', 'mcp-inspector-header');
+  const urlInputEl = el('input', 'mcp-url-input');
+  urlInputEl.type = 'text';
+  urlInputEl.placeholder = t('mcpInspector.urlPlaceholder');
+  const connectBtnEl = el('button', 'mcp-connect-btn');
+  connectBtnEl.textContent = t('mcpInspector.connect');
+  header.append(urlInputEl, connectBtnEl, el('span', 'mcp-status disconnected'));
+
+  const body = el('div', 'mcp-inspector-body');
+  const nav = el('div', 'mcp-inspector-nav');
+  const tabs: Array<[NavTab, string]> = [
+    ['tools', 'mcpInspector.tabTools'],
+    ['resources', 'mcpInspector.tabResources'],
+    ['prompts', 'mcpInspector.tabPrompts'],
+  ];
+  tabs.forEach(([tabId, labelKey], i) => {
+    const btn = el('button', 'mcp-nav-tab' + (i === 0 ? ' active' : ''));
+    btn.dataset.tab = tabId;
+    btn.append(document.createTextNode(t(labelKey) + ' '), el('span', 'mcp-nav-count'));
+    (btn.lastChild as HTMLElement).textContent = '0';
+    nav.appendChild(btn);
+  });
+
+  const contentEl = el('div', 'mcp-inspector-content');
+  setNotice(contentEl, 'mcp-empty-content', t('mcpInspector.emptyPrompt'));
+  body.append(nav, contentEl);
+  pane.append(header, body);
 
   const instance: McpInspectorInstance = {
     element: pane,
@@ -87,7 +99,7 @@ export function createInspectorPane(sessionId: string): void {
   for (const tab of navTabs) {
     tab.addEventListener('click', () => {
       instance.activeTab = (tab as HTMLElement).dataset.tab as NavTab;
-      navTabs.forEach(t => t.classList.remove('active'));
+      navTabs.forEach(el => el.classList.remove('active'));
       tab.classList.add('active');
       renderContent(sessionId, instance, content);
     });
@@ -104,7 +116,7 @@ async function doConnect(
   content: HTMLElement,
 ): Promise<void> {
   btn.disabled = true;
-  btn.textContent = 'Connecting...';
+  btn.textContent = t('mcpInspector.connecting');
   dot.className = 'mcp-status connecting';
 
   const result = await window.finevibe.mcp.connect(sessionId, url);
@@ -112,7 +124,7 @@ async function doConnect(
   if (result.success) {
     instance.connected = true;
     instance.url = url;
-    btn.textContent = 'Disconnect';
+    btn.textContent = t('mcpInspector.disconnect');
     dot.className = 'mcp-status connected';
     urlInput.disabled = true;
     await refreshLists(sessionId, instance, content);
@@ -120,8 +132,9 @@ async function doConnect(
     if (instances.get(sessionId) !== instance) return;
   } else {
     dot.className = 'mcp-status disconnected';
-    btn.textContent = 'Connect';
-    content.innerHTML = `<div class="mcp-error">Connection failed: ${esc(result.error || 'Unknown error')}</div>`;
+    btn.textContent = t('mcpInspector.connect');
+    const errorText = result.error || t('mcpInspector.unknownError');
+    setNotice(content, 'mcp-error', t('mcpInspector.connectionFailed', { error: errorText }));
   }
   btn.disabled = false;
 }
@@ -139,12 +152,27 @@ async function doDisconnect(
   instance.toolsList = [];
   instance.resourcesList = [];
   instance.promptsList = [];
-  btn.textContent = 'Connect';
+  btn.textContent = t('mcpInspector.connect');
   dot.className = 'mcp-status disconnected';
   const urlInput = instance.element.querySelector('.mcp-url-input') as HTMLInputElement;
   urlInput.disabled = false;
   updateCounts(instance);
-  content.innerHTML = '<div class="mcp-empty-content">Disconnected</div>';
+  setNotice(content, 'mcp-empty-content', t('mcpInspector.disconnected'));
+}
+
+/** Tiny element factory: class assignment only, text via textContent by callers. */
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  return node;
+}
+
+/** Swap a container's contents for a single notice div (no innerHTML, no XSS). */
+function setNotice(container: HTMLElement, className: string, text: string): void {
+  const div = document.createElement('div');
+  div.className = className;
+  div.textContent = text;
+  container.replaceChildren(div);
 }
 
 async function refreshLists(sessionId: string, instance: McpInspectorInstance, content: HTMLElement): Promise<void> {
@@ -171,10 +199,10 @@ function updateCounts(instance: McpInspectorInstance): void {
 }
 
 function renderContent(sessionId: string, instance: McpInspectorInstance, content: HTMLElement): void {
-  content.innerHTML = '';
+  content.replaceChildren();
 
   if (!instance.connected) {
-    content.innerHTML = '<div class="mcp-empty-content">Connect to an MCP server to inspect its capabilities</div>';
+    setNotice(content, 'mcp-empty-content', t('mcpInspector.emptyPrompt'));
     return;
   }
 
@@ -193,7 +221,7 @@ function renderContent(sessionId: string, instance: McpInspectorInstance, conten
 
 function renderToolsList(sessionId: string, instance: McpInspectorInstance, tools: unknown[], container: HTMLElement): void {
   if (tools.length === 0) {
-    container.innerHTML = '<div class="mcp-empty-content">No tools available</div>';
+    setNotice(container, 'mcp-empty-content', t('mcpInspector.noTools'));
     return;
   }
 
@@ -203,9 +231,13 @@ function renderToolsList(sessionId: string, instance: McpInspectorInstance, tool
 
     const header = document.createElement('div');
     header.className = 'mcp-card-header';
-    header.innerHTML = `<span class="mcp-card-name">${esc(tool.name)}</span>`;
+    const nameSpan = el('span', 'mcp-card-name');
+    nameSpan.textContent = tool.name;
+    header.appendChild(nameSpan);
     if (tool.description) {
-      header.innerHTML += `<span class="mcp-card-desc">${esc(tool.description)}</span>`;
+      const descSpan = el('span', 'mcp-card-desc');
+      descSpan.textContent = tool.description;
+      header.appendChild(descSpan);
     }
 
     const body = document.createElement('div');
@@ -227,16 +259,16 @@ function renderToolsList(sessionId: string, instance: McpInspectorInstance, tool
 
         const execBtn = document.createElement('button');
         execBtn.className = 'mcp-exec-btn';
-        execBtn.textContent = 'Execute';
+        execBtn.textContent = t('mcpInspector.execute');
 
         const resultPre = document.createElement('pre');
         resultPre.className = 'mcp-result hidden';
 
         execBtn.addEventListener('click', async () => {
           execBtn.disabled = true;
-          execBtn.textContent = 'Executing...';
+          execBtn.textContent = t('mcpInspector.executing');
           resultPre.classList.remove('hidden');
-          resultPre.textContent = 'Loading...';
+          resultPre.textContent = t('mcpInspector.loading');
 
           const args = formRef ? formRef.getValues() : {};
           const res = await window.finevibe.mcp.callTool(sessionId, tool.name, args);
@@ -246,7 +278,7 @@ function renderToolsList(sessionId: string, instance: McpInspectorInstance, tool
           if (instances.get(sessionId) !== instance) return;
           resultPre.textContent = JSON.stringify(res.success ? res.data : { error: res.error }, null, 2);
           execBtn.disabled = false;
-          execBtn.textContent = 'Execute';
+          execBtn.textContent = t('mcpInspector.execute');
         });
 
         body.appendChild(execBtn);
@@ -262,7 +294,7 @@ function renderToolsList(sessionId: string, instance: McpInspectorInstance, tool
 
 function renderResourcesList(sessionId: string, instance: McpInspectorInstance, resources: unknown[], container: HTMLElement): void {
   if (resources.length === 0) {
-    container.innerHTML = '<div class="mcp-empty-content">No resources available</div>';
+    setNotice(container, 'mcp-empty-content', t('mcpInspector.noResources'));
     return;
   }
 
@@ -272,9 +304,15 @@ function renderResourcesList(sessionId: string, instance: McpInspectorInstance, 
 
     const header = document.createElement('div');
     header.className = 'mcp-card-header';
-    header.innerHTML = `<span class="mcp-card-name">${esc(resource.name)}</span><span class="mcp-card-uri">${esc(resource.uri)}</span>`;
+    const nameSpan = el('span', 'mcp-card-name');
+    nameSpan.textContent = resource.name;
+    const uriSpan = el('span', 'mcp-card-uri');
+    uriSpan.textContent = resource.uri;
+    header.append(nameSpan, uriSpan);
     if (resource.description) {
-      header.innerHTML += `<span class="mcp-card-desc">${esc(resource.description)}</span>`;
+      const descSpan = el('span', 'mcp-card-desc');
+      descSpan.textContent = resource.description;
+      header.appendChild(descSpan);
     }
 
     const body = document.createElement('div');
@@ -286,7 +324,7 @@ function renderResourcesList(sessionId: string, instance: McpInspectorInstance, 
       if (!isOpen && body.children.length === 0) {
         const resultPre = document.createElement('pre');
         resultPre.className = 'mcp-result';
-        resultPre.textContent = 'Loading...';
+        resultPre.textContent = t('mcpInspector.loading');
         body.appendChild(resultPre);
 
         const res = await window.finevibe.mcp.readResource(sessionId, resource.uri);
@@ -305,7 +343,7 @@ function renderResourcesList(sessionId: string, instance: McpInspectorInstance, 
 
 function renderPromptsList(sessionId: string, instance: McpInspectorInstance, prompts: unknown[], container: HTMLElement): void {
   if (prompts.length === 0) {
-    container.innerHTML = '<div class="mcp-empty-content">No prompts available</div>';
+    setNotice(container, 'mcp-empty-content', t('mcpInspector.noPrompts'));
     return;
   }
 
@@ -315,9 +353,13 @@ function renderPromptsList(sessionId: string, instance: McpInspectorInstance, pr
 
     const header = document.createElement('div');
     header.className = 'mcp-card-header';
-    header.innerHTML = `<span class="mcp-card-name">${esc(prompt.name)}</span>`;
+    const nameSpan = el('span', 'mcp-card-name');
+    nameSpan.textContent = prompt.name;
+    header.appendChild(nameSpan);
     if (prompt.description) {
-      header.innerHTML += `<span class="mcp-card-desc">${esc(prompt.description)}</span>`;
+      const descSpan = el('span', 'mcp-card-desc');
+      descSpan.textContent = prompt.description;
+      header.appendChild(descSpan);
     }
 
     const body = document.createElement('div');
@@ -354,16 +396,16 @@ function renderPromptsList(sessionId: string, instance: McpInspectorInstance, pr
 
         const execBtn = document.createElement('button');
         execBtn.className = 'mcp-exec-btn';
-        execBtn.textContent = 'Run';
+        execBtn.textContent = t('mcpInspector.run');
 
         const resultPre = document.createElement('pre');
         resultPre.className = 'mcp-result hidden';
 
         execBtn.addEventListener('click', async () => {
           execBtn.disabled = true;
-          execBtn.textContent = 'Running...';
+          execBtn.textContent = t('mcpInspector.running');
           resultPre.classList.remove('hidden');
-          resultPre.textContent = 'Loading...';
+          resultPre.textContent = t('mcpInspector.loading');
 
           const args: Record<string, string> = {};
           if (argInputs) {
@@ -376,7 +418,7 @@ function renderPromptsList(sessionId: string, instance: McpInspectorInstance, pr
           if (instances.get(sessionId) !== instance) return;
           resultPre.textContent = JSON.stringify(res.success ? res.data : { error: res.error }, null, 2);
           execBtn.disabled = false;
-          execBtn.textContent = 'Run';
+          execBtn.textContent = t('mcpInspector.run');
         });
 
         body.appendChild(execBtn);
@@ -445,10 +487,4 @@ export async function disconnectInspector(sessionId: string): Promise<void> {
   // Request teardown even while a connect is still pending.
   await window.finevibe.mcp.disconnect(sessionId);
   instance.connected = false;
-}
-
-function esc(s: string): string {
-  const el = document.createElement('span');
-  el.textContent = s;
-  return el.innerHTML;
 }

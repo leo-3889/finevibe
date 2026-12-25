@@ -2,11 +2,14 @@ import { vi, describe, it, expect, beforeEach } from 'vitest';
 
 // The P4 copy itself is covered in legacy-transcript-copy.test; here a copy
 // "fails", so a resume names the launch-dir file it found.
-vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null }));
+vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null, launchDirCopiedFiles: () => new Set<string>(), findLegacyTranscriptInUnmarkedDirs: () => null }));
 vi.mock('fs', () => ({
   existsSync: vi.fn(),
   mkdirSync: vi.fn(),
   writeFileSync: vi.fn(),
+  // getConfig walks the agent dir with the sync safe-read helpers.
+  readdirSync: vi.fn(() => { throw new Error('ENOENT'); }),
+  readFileSync: vi.fn(() => { throw new Error('ENOENT'); }),
   promises: {
     readFile: vi.fn(),
     // discoverTranscripts(): listLaunchSessionDirs() lists the launch base and
@@ -47,6 +50,8 @@ import { startPiBoltSessionWatcher, registerPendingPiBoltSession, unregisterPiBo
 import { PiBoltProvider, _resetCachedPath } from './pi-bolt-provider';
 import { findTranscriptPathSync, findTranscriptPathInFlatDir, scanTranscriptSessionsRoot, scanFlatSessionDir, readTranscriptStatusSync, readSessionExitReasonSync, readTranscriptTitleWithSessionInfoSync } from './pi-compatible-transcripts';
 const mockReadFile = vi.mocked(fs.promises.readFile);
+const mockReadFileSync = vi.mocked(fs.readFileSync as unknown as (p: string) => string);
+const mockReaddirSync = vi.mocked(fs.readdirSync as unknown as (p: string) => string[]);
 // The mock fs implements the read subset discovery uses; the real signatures
 // are wider (PathLike). Type the handle against that subset.
 const mockReaddir = vi.mocked(fs.promises.readdir as unknown as (p: string) => Promise<string[]>);
@@ -61,6 +66,10 @@ const mockScanFlatSessionDir = vi.mocked(scanFlatSessionDir);
 
 /** userData served by test/electron-stub.ts — 'electron' is aliased to it in vitest.config.ts. */
 const MOCK_USER_DATA = '/mock/app-path';
+/** The agent dir Pi-Bolt shares with Pi (~/.pi/agent). */
+const AGENT_DIR = path.join('/mock/home', '.pi', 'agent');
+/** Normalize host separators for path comparisons in mocked fs answers. */
+const n = (p: string) => p.replace(/\\/g, '/');
 /** The session-report extension path every launch passes with `-e`. */
 const EXT = path.join(MOCK_USER_DATA, 'cli-extensions', 'finevibe-session-report.ts');
 /** The exclusive per-launch session dir a UI session id maps to (launch-session-dir.ts). */
@@ -76,6 +85,10 @@ beforeEach(() => {
   // base lists empty and the flat scan yields nothing unless a test prepends.
   mockReaddir.mockResolvedValue([]);
   mockScanFlatSessionDir.mockResolvedValue([]);
+  // Re-arm the safe-read defaults: clearAllMocks keeps implementations, so a
+  // per-test mockImplementation would otherwise leak into the next case.
+  mockReadFileSync.mockReset().mockImplementation(() => { throw new Error('ENOENT'); });
+  mockReaddirSync.mockReset().mockImplementation(() => { throw new Error('ENOENT'); });
 });
 
 describe('meta', () => {
@@ -91,7 +104,6 @@ describe('meta', () => {
     expect(caps.costTracking).toBe(false);
     expect(caps.polledStatus).toBe(true);
     expect(caps.hookStatus).toBe(false);
-    expect(caps.configReading).toBe(true);
     expect(caps.shiftEnterNewline).toBe(false);
     expect(caps.pendingPromptTrigger).toBe('startup-arg');
     expect(caps.systemPromptInjection).toBe(true);
@@ -213,7 +225,7 @@ describe('buildArgs', () => {
 
   it('keeps an initial prompt starting with option characters as one argument', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', initialPrompt: '--foo' }))
-      .toEqual(['-e', EXT, '--foo']);
+      .toEqual(['-e', EXT, ' --foo']);
   });
 
   it('a fresh launch pins no id and passes no --session-dir: the CLI store and the report own it', () => {
@@ -306,9 +318,33 @@ describe('getConfig', () => {
 
   it('returns an empty config when mcp.json is missing', async () => {
     mockReadFile.mockRejectedValueOnce(new Error('ENOENT'));
-    await expect(provider.getConfig('/some/path')).resolves.toEqual({
-      mcpServers: [], agents: [], skills: [], commands: [],
-    });
+    const config = await provider.getConfig('/some/path');
+    expect(config).toEqual({ mcpServers: [], agents: [], skills: [], commands: [] });
+    // Pi-Bolt shares Pi's agent tree and reader: nothing is declared unread.
+    expect(config.unreadSections).toBeUndefined();
+  });
+
+  it('reads skills, prompt commands and agents from the shared agent dir as user scope', async () => {
+    mockReaddirSync.mockImplementation(((dirPath: string) => {
+      if (n(String(dirPath)) === n(path.join(AGENT_DIR, 'skills'))) return ['skill-a'];
+      if (n(String(dirPath)) === n(path.join(AGENT_DIR, 'prompts'))) return ['cmd-a.md'];
+      if (n(String(dirPath)) === n(path.join(AGENT_DIR, 'agents'))) return ['agent-a.md'];
+      throw new Error('ENOENT');
+    }) as never);
+    mockReadFileSync.mockImplementation(((inputPath: string) => {
+      const file = n(String(inputPath));
+      if (file === n(path.join(AGENT_DIR, 'skills', 'skill-a', 'SKILL.md'))) return '---\nname: SkillA\n---\n';
+      if (file === n(path.join(AGENT_DIR, 'prompts', 'cmd-a.md'))) return '---\nname: CmdA\ndescription: Ship it\n---\n';
+      if (file === n(path.join(AGENT_DIR, 'agents', 'agent-a.md'))) return '---\nname: AgentA\n---\n';
+      throw new Error('ENOENT');
+    }) as never);
+
+    const config = await provider.getConfig('/project');
+    expect(config.skills[0].scope).toBe('user');
+    expect(config.commands).toEqual([
+      { name: 'CmdA', description: 'Ship it', scope: 'user', filePath: path.join(AGENT_DIR, 'prompts', 'cmd-a.md') },
+    ]);
+    expect(config.agents[0].scope).toBe('user');
   });
 });
 

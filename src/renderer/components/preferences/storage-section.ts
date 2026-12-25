@@ -141,6 +141,9 @@ export function createStorageSection(ctx: PreferencesContext): SectionController
         void window.finevibe.storage.clear().then(
           () => {
             if (statusEl) statusEl.textContent = t('storage.cleared');
+            // OPEN-226: success must not leave the button dead for the rest of
+            // the visit — re-enable it; the fresh scan below re-reports state.
+            if (clearBtn) clearBtn.disabled = false;
             void refreshScan();
           },
           () => {

@@ -22,14 +22,17 @@ There is **no hot reload** — changes require a full rebuild and app restart.
 
 ## Testing
 
-All four checks below must pass before a change is complete:
+All five checks below must pass before a change is complete:
 
 ```bash
 npm run build               # Compile all three targets (main, preload, renderer)
 npm test                    # Run all tests once
-npx tsc -p tsconfig.renderer.json --noEmit   # Renderer typecheck
+npm run typecheck           # All four TypeScript projects (app and tests)
+npm run docs:check          # Code references in docs/ still resolve
 git diff --check            # No whitespace errors in the diff
 ```
+
+`npm run test:gates` runs docs check, typecheck and the suite with its coverage floor in one go.
 
 Vitest conveniences:
 
@@ -73,7 +76,7 @@ still attached.
 
 ## Documentation
 
-The contract docs (providers, hosts, session lifecycle, security boundaries, performance,
+The contract docs (providers, session lifecycle, security boundaries, performance,
 UI conventions, packaging, feature reference) are indexed in
 [docs/README.md](docs/README.md). A change that invalidates a claim in one of them updates
 that doc in the same commit.
@@ -82,27 +85,29 @@ that doc in the same commit.
 
 Releases are cut by the `Release` workflow (`workflow_dispatch` on
 `.github/workflows/release.yml`); it bumps the version, generates
-`CHANGELOG.md`, tags, and publishes installers for macOS, Linux (deb +
-AppImage) and Windows. See [docs/packaging.md](docs/packaging.md) for the
+`CHANGELOG.md`, tags, and publishes installers for Linux (deb +
+AppImage) and Windows, plus macOS when the `apple` input is on. See [docs/packaging.md](docs/packaging.md) for the
 artifact matrix, deb build requirements (Linux-only), and how to build an
 ad-hoc Ubuntu package without releasing.
 
 ## Pull Request Workflow
 
-**Before you start:** for anything beyond a small bugfix, typo, or doc change, please open an issue (or comment on an existing one) first to confirm the change is wanted and agree on the approach. This saves you from building something we can't merge.
+**Before you start:** for anything beyond a small bugfix, typo, or doc change, please open a draft PR that
+describes the idea first, to confirm the change is wanted and agree on the approach. This saves you from
+building something we can't merge.
 
 1. Fork the repository
 2. Create a feature branch from `main`
 3. Make your changes and add tests where appropriate
-4. Run all four checks from [Testing](#testing) — `npm run build`, `npm test`, the renderer typecheck (`npx tsc -p tsconfig.renderer.json --noEmit`), and `git diff --check` — to verify nothing is broken
+4. Run all five checks from [Testing](#testing) to verify nothing is broken
 5. Open a PR against `main`
 
 ## Reporting Issues
 
-We use [GitHub issue templates](https://github.com/elirantutia/vibeyard/issues/new/choose) to streamline reports. Pick the template that fits:
+Issues are turned off on this fork. What to do instead:
 
-- **Bug Report** — for something broken or not working as expected. The template asks for your OS, FineVibe version, CLI provider/version, reproduction steps, and expected vs actual behavior.
-- **Feature Request** — for suggesting a new feature or improvement. Describe the idea, motivation, and any alternatives you've considered.
-- **Documentation Issue** — for reporting errors, gaps, or unclear sections in the docs.
-
-Blank issues are disabled — please use one of the templates above.
+- **The problem also happens in upstream Vibeyard** — report it with
+  [upstream's issue templates](https://github.com/elirantutia/vibeyard/issues/new/choose).
+- **The problem is only in FineVibe** — open a pull request here, a draft that describes the problem is fine.
+  Say which OS, FineVibe version, CLI provider and version, and the steps to reproduce it.
+- **A security problem** — follow [SECURITY.md](SECURITY.md), never a public issue or PR.

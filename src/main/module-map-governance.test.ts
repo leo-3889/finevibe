@@ -22,7 +22,9 @@
  *
  * Scanner contract (see scanModuleCollections): declarations are flagged only
  * at ZERO indentation at line start, which is what keeps function bodies,
- * comment text and template-literal content out of the hits.
+ * comment text and template-literal content out of the hits. An optional
+ * `export ` prefix is allowed: `export const` module-level collections are
+ * still process-lifetime and must be reviewed too (OPEN-30).
  */
 import { readFileSync } from 'fs';
 import { execFileSync } from 'child_process';
@@ -34,13 +36,14 @@ import { describe, expect, it } from 'vitest';
  * Zero-indent `const|let|var NAME[: Type] = new Map/Set[<...>](`.
  * `[^\n]*\(` after `\b` absorbs generic type arguments (`new Map<string,
  * Map<string, number>>()`), and the word boundary keeps look-alikes
- * (`new MongoClient()`, `new SetUp()`) out. `export const` is NOT matched:
- * the contract is exactly the zero-indent `const|let|var` line start.
+ * (`new MongoClient()`, `new SetUp()`) out. An optional `export ` prefix IS
+ * matched (OPEN-30): the contract is a zero-indent `[export] const|let|var`
+ * line start.
  */
 export function scanModuleCollections(source: string): string[] {
   const hits: string[] = [];
   for (const line of source.split(/\r?\n/)) {
-    const m = /^(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*new\s+(Map|Set)\b[^\n]*\(/.exec(line);
+    const m = /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*new\s+(Map|Set)\b[^\n]*\(/.exec(line);
     if (m) hits.push(m[1]);
   }
   return hits;
@@ -86,8 +89,9 @@ const ALLOWLIST: Record<string, string> = {
   'metaCache@launch-session-dir.ts': 'capped:META_CACHE_MAX (FIFO evict oldest dir meta)',
   'gitWatchedRoots@ipc/git-domains.ts': 'capped:MAX_GIT_WATCHED_ROOTS (FIFO evict oldest root; row 26 slice 6 repath from ipc-handlers.ts)',
   'foldsCaseByDir@settings-guard.ts': 'capped:FOLDS_CASE_BY_DIR_MAX (FIFO evict oldest probed dir)',
-  'statusTailCache@providers/pi-compatible-transcripts.ts': 'capped:MAX_STATUS_TAIL_CACHE (FIFO evict oldest tail)',
+  'statusTailCache@providers/pi-compatible-transcripts.ts': 'capped:MAX_STATUS_TAIL_CACHE (LRU evict oldest tail)',
   'textCache@session-deep-search.ts': 'capped:MAX_CACHE_ENTRIES + MAX_CACHE_CHARS (LRU evict oldest)',
+  'discoveryCache@session-deep-search.ts': 'capped:MAX_DISCOVERY_CACHE_ENTRIES (FIFO evict oldest; TTL revalidation; one key per provider id)',
   'gateRootCanonicalByPath@store.ts': 'capped:GATE_ROOT_CANONICAL_MAX (FIFO, PA-08 memo)',
   'reviewedSessions@lead-review.ts': 'capped:LEAD_REVIEWED_SESSIONS_MAX (FIFO evict oldest reviewed-session id; one review per session, keys are UI session ids)',
 
@@ -107,31 +111,29 @@ const ALLOWLIST: Record<string, string> = {
   'knownSessionIds@hook-status.ts': 'teardown: unregisterSession deletes; stop clears',
   'outsideHomeConsent@ipc/fs-domains.ts': 'capped:OUTSIDE_HOME_CONSENT_MAX (FIFO evict oldest consent answer)',
   'enumerateCache@ipc/fs-domains.ts': 'capped:ENUMERATE_CACHE_MAX (LRU + TTL; cleared by invalidateEnumerations)',
-  'topFilesCache@ipc/fs-domains.ts': 'capped:TOP_FILES_CACHE_MAX (LRU + TTL; cleared by invalidateEnumerations)',
   'protectedLaunchDirs@launch-session-dir.ts': 'teardown: one dir per launch this process; lives for the process (documented)',
   'connections@mcp-client.ts': 'teardown: deleted when the connection closes; cleared on shutdown',
   'ptys@pty-manager.ts': 'teardown: deleted on PTY exit/kill',
   'spawningInFlight@pty-manager.ts': 'teardown: spawnPty finally owns the delete',
-  'entries@session-transcript-sync.ts': 'teardown: deleted per pane stop; cleared on stopAll',
-  'profileInstallMemo@settings-guard.ts': 'teardown: per-profile mtime memo; cleared on consent/settings reset',
+  'entries@session-transcript-sync.ts': 'teardown: unregisterTranscriptSync deletes the entry per pane stop; surviving entries live until process exit (no stopAll exists)',
+  'profileInstallMemo@settings-guard.ts': 'teardown: per-profile install memo, self-invalidating (keyed on settings.json mtime); resetProfileInstallMemo is test-only',
 
   // transient: keys mark work in flight and are deleted by the work itself.
   'fullDecodes@codex-session-watcher.ts': 'transient: decode in flight; deleted in finally',
   'outsideHomeConsentInFlight@ipc/fs-domains.ts': 'transient: shared dialog promise; deleted on settle',
   'enumerateInFlight@ipc/fs-domains.ts': 'transient: shared walk promise; deleted by its owner run',
-  'topFilesScans@ipc/fs-domains.ts': 'transient: shared scan promise; deleted on settle',
   'pendingKills@pty-manager.ts': 'transient: spawn-completion marker; consumed on spawn (inline 100 safety cap)',
   'inFlight@session-deep-search.ts': 'transient: shared read promise; deleted on settle',
 
   // bounded-by-construction: keys can only come from a small fixed set.
   'MAC_PACKAGE_EXTENSIONS@fs-utils.ts': 'bounded-by-construction: fixed extension list',
+  'PATH_ENV_NAMES@fs-utils.ts': 'bounded-by-construction: fixed literal Windows/POSIX env-var name list',
   'IGNORE_SEGMENTS@git-watcher.ts': 'bounded-by-construction: fixed segment list',
   'GIT_DIR_FILES@git-watcher.ts': 'bounded-by-construction: fixed file list',
   'prunedBases@launch-session-dir.ts': 'bounded-by-construction: one add per project base, sweep-once marker',
   'states@log-throttle.ts': 'bounded-by-construction: keyed by the 4-member ConsoleMethodName union',
   'providers@providers/registry.ts': 'bounded-by-construction: the fixed provider registry',
   'probeCache@providers/resolve-binary.ts': 'bounded-by-construction: keyed by known CLI binary names; TTL + invalidateBinaryCache',
-  'TEXT_EXTENSIONS@readiness/checkers/context-optimization.ts': 'bounded-by-construction: fixed extension list',
   'lastPruneAt@session-deep-search.ts': 'bounded-by-construction: keyed by provider id (fixed set)',
 };
 
@@ -193,8 +195,11 @@ describe('module-level Map/Set governance (B3)', () => {
       expect(scanModuleCollections(src)).toEqual([]);
     });
 
-    it('is scoped to zero-indent const|let|var (export const is out of contract)', () => {
-      expect(scanModuleCollections('export const SHARED = new Map<string, string>();\n')).toEqual([]);
+    it('matches zero-indent [export] const|let|var declarations (OPEN-30)', () => {
+      expect(scanModuleCollections('export const SHARED = new Map<string, string>();\n')).toEqual(['SHARED']);
+      expect(scanModuleCollections('let COUNTERS = new Set<string>();\n')).toEqual(['COUNTERS']);
+      // Indented declarations stay out of contract (function bodies).
+      expect(scanModuleCollections('  export const HIDDEN = new Map();\n')).toEqual([]);
     });
   });
 

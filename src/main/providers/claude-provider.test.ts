@@ -13,6 +13,7 @@ vi.mock('os', () => ({
 
 vi.mock('child_process', () => ({
   execSync: vi.fn(),
+  execFileSync: vi.fn(),
   execFile: vi.fn(),
 }));
 
@@ -56,7 +57,7 @@ vi.mock('./agent-files', async () => {
 });
 
 import * as fs from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { ClaudeProvider, _resetCachedPath } from './claude-provider';
 import { isManagedMcpConfigDir } from '../claude-cli';
 import { validateSettings as guardValidateSettings, reinstallSettings as guardReinstallSettings } from '../settings-guard';
@@ -66,7 +67,7 @@ import { invalidateBinaryCache } from './resolve-binary';
 
 const mockExistsSync = vi.mocked(fs.existsSync);
 const mockStatSync = vi.mocked(fs.statSync);
-const mockExecSync = vi.mocked(execSync);
+const mockExecFileSync = vi.mocked(execFileSync);
 const fileStat = { isFile: () => true } as fs.Stats;
 
 let provider: ClaudeProvider;
@@ -78,7 +79,7 @@ beforeEach(() => {
   // (probe answers) leaked into this case and answered its resolution
   // probes. Reset to factory defaults, then establish the shared baseline.
   mockStatSync.mockReset();
-  mockExecSync.mockReset();
+  mockExecFileSync.mockReset();
   mockExistsSync.mockReset();
   mockStatSync.mockImplementation(() => { throw new Error('ENOENT'); });
   _resetCachedPath();
@@ -99,7 +100,7 @@ describe('meta', () => {
     expect(caps.costTracking).toBe(true);
     expect(caps.contextWindow).toBe(true);
     expect(caps.hookStatus).toBe(true);
-    expect(caps.configReading).toBe(true);
+    expect(caps.mcpWritable).toBe(true);
     expect(caps.shiftEnterNewline).toBe(true);
     expect(caps.pendingPromptTrigger).toBe('startup-arg');
     expect(caps.planModeArg).toBe('--permission-mode plan');
@@ -125,12 +126,12 @@ describe('resolveBinaryPath', () => {
   });
 
   it(`falls back to ${isWin ? 'where' : 'which'} claude when no candidate exists`, () => {
-    mockExecSync.mockReturnValue('/some/other/path/claude\n' as any);
+    mockExecFileSync.mockReturnValue('/some/other/path/claude\n' as any);
     expect(provider.resolveBinaryPath()).toBe('/some/other/path/claude');
   });
 
   it('falls back to bare "claude" when both candidate and which fail', () => {
-    mockExecSync.mockImplementation(() => { throw new Error('not found'); });
+    mockExecFileSync.mockImplementation(() => { throw new Error('not found'); });
     expect(provider.resolveBinaryPath()).toBe('claude');
   });
 
@@ -140,10 +141,10 @@ describe('resolveBinaryPath', () => {
       throw new Error('ENOENT');
     });
     provider.resolveBinaryPath();
-    const probesAfterFirst = mockExecSync.mock.calls.length;
+    const probesAfterFirst = mockExecFileSync.mock.calls.length;
     // P2-26: cache hit = one stat, zero subprocess re-probes.
     expect(provider.resolveBinaryPath()).toBe(firstCandidate);
-    expect(mockExecSync).toHaveBeenCalledTimes(probesAfterFirst);
+    expect(mockExecFileSync).toHaveBeenCalledTimes(probesAfterFirst);
   });
 
   it('re-resolves when the cached binary disappears', () => {
@@ -153,7 +154,7 @@ describe('resolveBinaryPath', () => {
     });
     provider.resolveBinaryPath();
     mockStatSync.mockImplementation(() => { throw new Error('ENOENT'); });
-    mockExecSync.mockReturnValue('/some/other/path/claude\n' as any);
+    mockExecFileSync.mockReturnValue('/some/other/path/claude\n' as any);
     expect(provider.resolveBinaryPath()).toBe('/some/other/path/claude');
   });
 });
@@ -173,13 +174,13 @@ describe('validatePrerequisites', () => {
 
   it('returns ok when binary found via which', () => {
     mockExistsSync.mockReturnValue(false);
-    mockExecSync.mockReturnValue('/resolved/claude\n' as any);
+    mockExecFileSync.mockReturnValue('/resolved/claude\n' as any);
     expect(provider.validatePrerequisites()).toBe(true);
   });
 
   it('returns not ok when binary not found anywhere', () => {
     mockExistsSync.mockReturnValue(false);
-    mockExecSync.mockImplementation(() => { throw new Error('not found'); });
+    mockExecFileSync.mockImplementation(() => { throw new Error('not found'); });
     expect(provider.validatePrerequisites()).toBe(false);
   });
 });

@@ -3,8 +3,7 @@ import type { ProviderId, TabGroupRecord } from '../../../shared/types.js';
 import { findGroupForSession, isGroupableTab, TAB_GROUP_DWELL_MS } from '../../state/tab-group-state.js';
 import { getStatus, getBackgroundTasks, showsBackgroundWork, STATUS_GLYPH, type SessionStatus } from '../../session-activity.js';
 import { isUnread } from '../../session-unread.js';
-import { hasUnreadInProject as hasGithubUnread } from '../../github-unread.js';
-import { ICON_KANBAN, ICON_TEAM, ICON_OVERVIEW } from '../../icons.js';
+import { ICON_KANBAN, ICON_TEAM } from '../../icons.js';
 import { showShareDialog } from '../share-dialog.js';
 import { isSharing } from '../../sharing/peer-host.js';
 import { endShare } from '../../sharing/share-manager.js';
@@ -67,6 +66,11 @@ function canDropToGroup(project: ProjectRecord, target: SessionRecord): boolean 
   return !!dragged && isGroupableTab(dragged) && isGroupableTab(target);
 }
 
+// OPEN-149: ids interpolated into `[data-session-id="..."]` selectors are
+// runtime-generated crypto.randomUUID() UUIDs ([0-9a-f-] only - see
+// state/session-factory.ts, and sharing/share-manager.ts for a remote tab: the
+// host's own id is never used), so no escaping is needed; hand-edited state.json
+// is the only (out-of-contract) source of a quote-bearing id.
 function highlightGroupDrop(project: ProjectRecord, tab: HTMLElement, target: SessionRecord): void {
   tab.classList.add('drag-over-group');
   const group = findGroupForSession(project, target.id);
@@ -97,7 +101,6 @@ function buildTooltip(status: SessionStatus, cliSessionId?: string, sessionId?: 
 
 function tabDisplayName(project: ProjectRecord, session: SessionRecord): string {
   switch (session.type) {
-    case 'project-tab': return t('tab.title.overview', { name: project.name });
     case 'kanban': return t('tab.title.kanban', { name: project.name });
     case 'team': return t('tab.title.team', { name: project.name });
     default: return session.name;
@@ -111,20 +114,19 @@ function tabNamePrefix(session: SessionRecord, project?: ProjectRecord): string 
     case 'file-reader': return '<span class="tab-file-badge">FILE</span> ';
     case 'remote-terminal': return '<span class="tab-remote-badge">P2P</span> ';
     case 'browser-tab': return '<span class="tab-browser-badge">WEB</span> ';
-    // Lead badge (team-lead-persona-plan M1 UI): the overview tab only, and only
-    // while the lead is enabled — a project without `lead` renders the exact
-    // prefix it rendered before the feature existed.
-    case 'project-tab': {
+    // Lead badge (team-lead-persona-plan M1 UI): the surviving pinned project tab
+    // (kanban), only while the lead is enabled.
+    case 'kanban': {
       const lead = project?.lead?.enabled
         ? `<span class="tab-lead-badge" title="${esc(t('tab.leadBadgeTooltip', { name: project.lead.name }))}">${esc(t('tab.leadBadge'))}</span> `
         : '';
-      return `${lead}<span class="tab-project-badge">${ICON_OVERVIEW}</span> `;
+      return `${lead}<span class="tab-kanban-badge">${ICON_KANBAN}</span> `;
     }
-    case 'kanban': return `<span class="tab-kanban-badge">${ICON_KANBAN}</span> `;
     case 'team': return `<span class="tab-team-badge">${ICON_TEAM}</span> `;
     default: {
       if (!hasMultipleAvailableProviders()) return '';
-      // The prefix lands in tab.innerHTML (line ~375 escapes only the name).
+      // The prefix lands in tab.innerHTML (render()'s tab template escapes
+      // only the display name via esc()).
       // providerId comes from persisted state.json, which is user-editable,
       // so only registry-known ids may reach the img attributes.
       const rawId = session.providerId || 'claude';
@@ -141,7 +143,6 @@ function tabTitle(_project: ProjectRecord, session: SessionRecord, status: Sessi
     case 'file-reader': return t('tab.tooltip.file', { name: session.fileReaderPath || session.name });
     case 'remote-terminal': return t('tab.tooltip.remote', { name: session.remoteHostName || session.name });
     case 'browser-tab': return t('tab.tooltip.browser', { url: session.browserTabUrl || t('tab.tooltip.browserNew') });
-    case 'project-tab': return t('tab.tooltip.projectTools');
     case 'kanban': return t('tab.tooltip.kanbanBoard');
     case 'team': return t('tab.tooltip.team');
     default: return buildTooltip(status, session.cliSessionId ?? undefined, session.id);
@@ -154,7 +155,7 @@ function statusDotClass(status: SessionStatus, sessionId: string): string {
 }
 
 function startRename(tab: HTMLElement, project: ProjectRecord, session: SessionRecord): void {
-  if (session.type === 'kanban' || session.type === 'project-tab' || session.type === 'team') return;
+  if (session.type === 'kanban' || session.type === 'team') return;
   const nameSpan = tab.querySelector('.tab-name') as HTMLElement;
   if (nameSpan.querySelector('input')) return;
 
@@ -312,7 +313,7 @@ function showTabContextMenu(x: number, y: number, project: ProjectRecord, sessio
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
-  const renamable = session.type !== 'kanban' && session.type !== 'project-tab' && session.type !== 'team';
+  const renamable = session.type !== 'kanban' && session.type !== 'team';
   const renameItem = document.createElement('div');
   renameItem.className = `tab-context-menu-item${renamable ? '' : ' disabled'}`;
   renameItem.textContent = t('contextMenu.tab.rename');
@@ -437,9 +438,6 @@ function showTabContextMenu(x: number, y: number, project: ProjectRecord, sessio
 
   menu.appendChild(renameItem);
 
-  menu.appendChild(moveLeftItem);
-  menu.appendChild(moveRightItem);
-
   const tabGroup = findGroupForSession(project, session.id);
   if (tabGroup) {
     // Rename group / Ungroup from any member tab, behind a separator.
@@ -519,6 +517,11 @@ function showTabContextMenu(x: number, y: number, project: ProjectRecord, sessio
     });
   }
 
+  // OPEN-171: the move items sit next to their separator (which divides the
+  // move group from the share/inspect block) instead of trailing rename far
+  // above an unrelated separator.
+  menu.appendChild(moveLeftItem);
+  menu.appendChild(moveRightItem);
   const moveSeparator = document.createElement('div');
   moveSeparator.className = 'tab-context-menu-separator';
   menu.appendChild(moveSeparator);
@@ -601,11 +604,10 @@ export function render(): void {
     const isFileReader = session.type === 'file-reader';
     const isRemoteTab = session.type === 'remote-terminal';
     const isBrowserTab = session.type === 'browser-tab';
-    const isProjectTab = session.type === 'project-tab';
-    const unread = !isActive && (isProjectTab ? hasGithubUnread(project.id) : isUnread(session.id));
+    const unread = !isActive && isUnread(session.id);
     const isKanban = session.type === 'kanban';
     const isTeam = session.type === 'team';
-    const isSpecial = isMcp || isDiff || isFileReader || isRemoteTab || isBrowserTab || isProjectTab || isKanban || isTeam;
+    const isSpecial = isMcp || isDiff || isFileReader || isRemoteTab || isBrowserTab || isKanban || isTeam;
     const sharing = isSharing(session.id);
     const displayName = tabDisplayName(project, session);
     tab.className = `tab-item${isActive ? ' active' : ''}${unread ? ' unread' : ''}${sharing ? ' tab-sharing' : ''}${isRemoteTab ? ' tab-remote' : ''}${sessionGroup ? ' in-group' : ''}`;
@@ -848,7 +850,7 @@ function patchTabActivation(project: ProjectRecord, sessionId: string): void {
     const isActive = sid === sessionId;
     el.classList.toggle('active', isActive);
     const s = byId.get(sid);
-    const unread = !!s && !isActive && (s.type === 'project-tab' ? hasGithubUnread(project.id) : isUnread(s.id));
+    const unread = !!s && !isActive && isUnread(s.id);
     el.classList.toggle('unread', unread);
   }
   const activeTab = tabListEl.querySelector<HTMLElement>(`.tab-item[data-session-id="${sessionId}"]`);
@@ -880,7 +882,7 @@ export function patchUnread(): boolean {
     const sid = tab.dataset.sessionId ?? '';
     const s = byId.get(sid);
     if (!s) return false;
-    const unread = sid !== project.activeSessionId && (s.type === 'project-tab' ? hasGithubUnread(project.id) : isUnread(s.id));
+    const unread = sid !== project.activeSessionId && isUnread(s.id);
     tab.classList.toggle('unread', unread);
   }
   return true;

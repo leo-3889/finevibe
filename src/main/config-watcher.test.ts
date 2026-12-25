@@ -232,6 +232,14 @@ describe('config-watcher', () => {
     expect(watchDirCallbacks.has('/projects/test/.codex/skills')).toBe(true);
   });
 
+  it('watches the gemini agent and command folders', () => {
+    startConfigWatcher(createMockWin(), '/gemini-project', 'gemini');
+    for (const root of ['/home/testuser', '/gemini-project']) {
+      expect(watchDirCallbacks.has(`${root}/.gemini/agents`)).toBe(true);
+      expect(watchDirCallbacks.has(`${root}/.gemini/commands`)).toBe(true);
+    }
+  });
+
   it('restarts watchers when switching providers for the same project', () => {
     const win = createMockWin();
     startConfigWatcher(win, '/projects/test');

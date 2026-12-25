@@ -305,9 +305,10 @@ function appendEmpty(container: HTMLElement, depth: number): void {
  * Build the DOM nodes for one entry: a row, plus (for directories) its adjacent
  * `.file-tree-children` subcontainer. The row carries `data-entry-path` so the
  * reconciler can locate it; a directory row's subcontainer is always its
- * immediate next sibling.
+ * immediate next sibling. Exported as a test seam for the dragstart pin
+ * (OPEN-71); the reconciler below is the only production caller.
  */
-function createEntry(projectId: string, depth: number, entry: DirEntry): HTMLElement[] {
+export function createEntry(projectId: string, depth: number, entry: DirEntry): HTMLElement[] {
   const row = makeRow(depth, entry, projectId);
   row.dataset.entryPath = entry.path;
 

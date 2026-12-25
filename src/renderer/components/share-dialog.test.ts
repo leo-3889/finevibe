@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Mock peer-host before importing share-dialog
-const mockIsSharing = vi.fn(() => false);
-const mockIsConnected = vi.fn(() => false);
+const mockIsSharing = vi.fn((..._args: unknown[]) => false);
+const mockIsConnected = vi.fn((..._args: unknown[]) => false);
 vi.mock('../sharing/peer-host.js', () => ({
   isSharing: (...args: unknown[]) => mockIsSharing(...args),
   isConnected: (...args: unknown[]) => mockIsConnected(...args),
@@ -94,7 +94,7 @@ beforeEach(() => {
 
 function findButton(text: string): Record<string, unknown> | undefined {
   return createdElements.find(
-    (el) => el.textContent === text && (el as HTMLElement).className !== undefined
+    (el) => el.textContent === text && (el as unknown as HTMLElement).className !== undefined
   );
 }
 

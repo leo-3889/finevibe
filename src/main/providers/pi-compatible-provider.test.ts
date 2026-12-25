@@ -1,11 +1,12 @@
-import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 
-vi.mock('fs', () => ({
-  existsSync: vi.fn(),
-  mkdirSync: vi.fn(),
-  writeFileSync: vi.fn(),
-  promises: { readFile: vi.fn() },
-}));
+// Real fs (no partial mock): the OPEN-90 config-resource tests build fixtures
+// in a temp dir, and nothing in the resume/search suites ever relied on the
+// old existsSync/mkdirSync stubs (every fs consumer on those paths is mocked
+// at module level below).
 vi.mock('../pty-manager', () => ({ getFullPath: () => '/usr/local/bin:/usr/bin' }));
 vi.mock('./resolve-binary', () => ({
   resolveBinary: vi.fn(() => '/bin/pi'),
@@ -34,6 +35,15 @@ vi.mock('./pi-compatible-transcripts', () => ({
   readSessionExitReasonSync: vi.fn(),
   sessionDirOverride: vi.fn(() => undefined),
 }));
+// Test seam for OPEN-72c: the default matches the real fallback (default root
+// only, profiles unavailable); individual tests expand it with profile roots.
+vi.mock('./transcript-utils', async () => {
+  const actual = await vi.importActual<typeof import('./transcript-utils')>('./transcript-utils');
+  return {
+    ...actual,
+    collectProfileRoots: vi.fn((_providerId: string, defaultRoot: string) => new Map([[defaultRoot, undefined]])),
+  };
+});
 vi.mock('../session-report-extension', () => ({
   ensureSessionReportExtension: () => '/mock/ext/finevibe-session-report.ts',
   sessionReportPath: (dir: string) => `${dir}/session-report.ndjson`,
@@ -44,11 +54,14 @@ vi.mock('../legacy-transcript-copy', () => ({
   copyLegacyTranscriptSync: vi.fn(),
   copyLegacyLaunchTranscripts: vi.fn(async () => ({ dirs: 1, copied: 2, pending: 0 })),
   isLaunchDirCopied: vi.fn(() => false),
+  launchDirCopiedFiles: vi.fn(() => new Set<string>()),
+  findLegacyTranscriptInUnmarkedDirs: vi.fn(() => null),
 }));
 
-import { createPiCompatibleProvider } from './pi-compatible-provider';
-import { findTranscriptPathInFlatDir, findTranscriptPathSync } from './pi-compatible-transcripts';
-import { copyLegacyTranscriptSync, copyLegacyLaunchTranscripts, isLaunchDirCopied } from '../legacy-transcript-copy';
+import { createPiCompatibleProvider, MAX_NPM_SKILL_PACKAGES } from './pi-compatible-provider';
+import { findTranscriptPathInFlatDir, findTranscriptPathSync, scanFlatSessionDir, sessionDirOverride } from './pi-compatible-transcripts';
+import { collectProfileRoots } from './transcript-utils';
+import { copyLegacyTranscriptSync, copyLegacyLaunchTranscripts, isLaunchDirCopied, launchDirCopiedFiles, findLegacyTranscriptInUnmarkedDirs } from '../legacy-transcript-copy';
 import { listLaunchSessionDirs } from '../launch-session-dir';
 
 /**
@@ -93,6 +106,11 @@ beforeEach(() => {
     (file: string) => `/mock/agent/sessions/--proj--/${file.split('/').pop()}`
   );
   vi.mocked(isLaunchDirCopied).mockReset().mockReturnValue(false);
+  vi.mocked(launchDirCopiedFiles).mockReset().mockReturnValue(new Set<string>());
+  vi.mocked(findLegacyTranscriptInUnmarkedDirs).mockReset().mockReturnValue(null);
+  vi.mocked(collectProfileRoots).mockReset().mockImplementation(
+    (_providerId: string, defaultRoot: string) => new Map([[defaultRoot, undefined]])
+  );
   provider = new TranscriptProvider();
 });
 
@@ -240,6 +258,192 @@ describe('getTranscriptPath order', () => {
     expect(findTranscriptPathSync).not.toHaveBeenCalled();
   });
 });
+describe('OPEN-72a: resume falls back to any unmarked legacy dir', () => {
+  it('copies a legacy transcript found outside the known dirs instead of dead-ending on the bare id', () => {
+    // No sourceSessionDir, transcript lives in some other pre-move row's dir
+    // the boot copy has not reached yet: the broad scan is the last candidate
+    // before the bare id.
+    vi.mocked(findLegacyTranscriptInUnmarkedDirs).mockReturnValue('/mock/pi-sessions/ui-old/x_cli-9.jsonl');
+    provider.onSessionResumed!('ui-new', '/proj', {} as never, undefined, 'cli-9');
+    expect(findLegacyTranscriptInUnmarkedDirs).toHaveBeenCalledWith(
+      '/mock/pi-sessions', 'cli-9', '/proj', ['/mock/pi-sessions/ui-new'],
+    );
+    expect(copyLegacyTranscriptSync).toHaveBeenCalledWith('/mock/pi-sessions/ui-old/x_cli-9.jsonl', '/mock/agent', true);
+    expect(provider.buildArgs({ sessionId: 'ui-new', cliSessionId: 'cli-9', isResume: true, extraArgs: '' }))
+      .toEqual(['-e', EXT, '--session', '/mock/agent/sessions/--proj--/x_cli-9.jsonl']);
+  });
+
+  it('a dir-holding provider (OMP) never runs the broad scan', () => {
+    const Omp = createPiCompatibleProvider({
+      id: 'omp', displayName: 'OMP', binaryName: 'omp', watcher: watcher as never,
+      sessionsRoot: () => '/mock/omp/sessions', readTitle: () => null, resumeFlag: '--resume',
+      readsSettingsSessionDir: false, copiesLegacyTranscripts: false, discoverSharedRoots: true,
+    });
+    new Omp().onSessionResumed!('ui-o', '/proj', {} as never, undefined, 'cli-o');
+    expect(findLegacyTranscriptInUnmarkedDirs).not.toHaveBeenCalled();
+  });
+});
+
+describe('OPEN-72b: search skips files an incomplete copy pass already stored', () => {
+  it('filters copied basenames out of a partial launch dir and keeps the rest', async () => {
+    vi.mocked(listLaunchSessionDirs).mockResolvedValueOnce([{ dir: '/mock/pi-sessions/partial', mtimeMs: 1 }]);
+    vi.mocked(launchDirCopiedFiles).mockReturnValue(new Set(['2026-01-01_copied.jsonl']));
+    vi.mocked(scanFlatSessionDir).mockResolvedValue([
+      { cliSessionId: 'copied', transcriptPath: '/mock/pi-sessions/partial/2026-01-01_copied.jsonl' },
+      { cliSessionId: 'kept', transcriptPath: '/mock/pi-sessions/partial/2026-01-02_kept.jsonl' },
+    ]);
+    const result = await provider.discoverTranscripts();
+    expect(result.descriptors.map((d) => d.transcriptPath)).toEqual(['/mock/pi-sessions/partial/2026-01-02_kept.jsonl']);
+  });
+});
+
+describe('OPEN-72c: global search scans every profile override folder', () => {
+  // A factory whose sessionsRoot honours configDir, so a profile root maps
+  // back to its own agent dir the way production does (the shared factory
+  // above pins one constant root).
+  const ProfileAware = createPiCompatibleProvider({
+    id: 'pi', displayName: 'Pi', binaryName: 'pi', watcher: watcher as never,
+    sessionsRoot: (cd?: string) => (cd ? path.join(cd, 'sessions') : '/mock/agent/sessions'),
+    readTitle: () => null, resumeFlag: '--session', readsSettingsSessionDir: true,
+    copiesLegacyTranscripts: false, discoverSharedRoots: true,
+  });
+
+  it('scans a profile agent dir override, tagged with its profile', async () => {
+    vi.mocked(collectProfileRoots).mockReturnValue(new Map([
+      ['/mock/agent/sessions', undefined],
+      ['/mock/profile-agent/sessions', 'p1'],
+    ]));
+    // Normalize separators: path.dirname yields backslashes on Windows.
+    vi.mocked(sessionDirOverride).mockImplementation((agentDir: string) =>
+      String(agentDir).replace(/\\/g, '/') === '/mock/profile-agent' ? '/mock/profile-flat' : undefined);
+    const scanned: Array<[string, string | undefined]> = [];
+    vi.mocked(scanFlatSessionDir).mockImplementation(async (dir: string, profileId) => {
+      scanned.push([dir, profileId]);
+      return [];
+    });
+    await new ProfileAware().discoverTranscripts();
+    expect(scanned).toContainEqual(['/mock/profile-flat', 'p1']);
+  });
+
+  it('scans one folder once when the env override resolves every agent dir to it', async () => {
+    vi.mocked(collectProfileRoots).mockReturnValue(new Map([
+      ['/mock/agent/sessions', undefined],
+      ['/mock/profile-agent/sessions', 'p1'],
+    ]));
+    vi.mocked(sessionDirOverride).mockReturnValue('/mock/env-flat');
+    const scanned: string[] = [];
+    vi.mocked(scanFlatSessionDir).mockImplementation(async (dir: string) => { scanned.push(dir); return []; });
+    await provider.discoverTranscripts();
+    expect(scanned).toEqual(['/mock/env-flat']);
+  });
+});
+
+describe('OPEN-90: config reader walks the documented resource sources', () => {
+  let fixture: string;
+  const ConfigReader = createPiCompatibleProvider({
+    id: 'pi', displayName: 'Pi', binaryName: 'pi', watcher: watcher as never,
+    sessionsRoot: () => '/mock/agent/sessions', readTitle: () => null, resumeFlag: '--session',
+    readsSettingsSessionDir: true, copiesLegacyTranscripts: false, discoverSharedRoots: false,
+    mcpConfigDir: () => fixture,
+  });
+
+  beforeEach(() => {
+    fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'fv-open90-'));
+  });
+  afterEach(() => {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  });
+
+  function writeSkill(baseDir: string, name: string): string {
+    const skillDir = path.join(baseDir, name);
+    fs.mkdirSync(skillDir, { recursive: true });
+    const file = path.join(skillDir, 'SKILL.md');
+    fs.writeFileSync(file, `---\nname: ${name}\ndescription: desc-${name}\n---\n# ${name}\n`);
+    return file;
+  }
+
+  function writeCommand(file: string, name: string): void {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${name}\ndescription: desc-${name}\n---\n# ${name}\n`);
+  }
+
+  const reader = (): InstanceType<typeof ConfigReader> => new ConfigReader();
+
+  it('resolves the settings.json skills/prompts arrays (relative paths, both scopes when trusted)', async () => {
+    const project = path.join(fixture, 'proj');
+    fs.mkdirSync(project, { recursive: true });
+    fs.mkdirSync(path.join(fixture, 'extra-skills'), { recursive: true });
+    writeSkill(path.join(fixture, 'extra-skills'), 'user-array-skill');
+    writeCommand(path.join(fixture, 'extra-prompt.md'), 'user-array-command');
+    fs.writeFileSync(path.join(fixture, 'settings.json'), JSON.stringify({
+      skills: ['extra-skills', 'missing-dir', 42],
+      prompts: ['extra-prompt.md'],
+    }));
+    fs.writeFileSync(path.join(fixture, 'trust.json'), JSON.stringify({ [project]: true }));
+    fs.mkdirSync(path.join(project, '.pi'), { recursive: true });
+    writeSkill(path.join(project, '.pi', 'proj-skills'), 'project-array-skill');
+    writeCommand(path.join(project, '.pi', 'proj-prompt.md'), 'project-array-command');
+    fs.writeFileSync(path.join(project, '.pi', 'settings.json'), JSON.stringify({
+      skills: ['proj-skills'],
+      prompts: ['proj-prompt.md'],
+    }));
+    const config = await reader().getConfig(project, fixture);
+    expect(config.skills.map((s) => [s.name, s.scope])).toContainEqual(['user-array-skill', 'user']);
+    expect(config.skills.map((s) => [s.name, s.scope])).toContainEqual(['project-array-skill', 'project']);
+    expect(config.commands.map((c) => [c.name, c.scope])).toContainEqual(['user-array-command', 'user']);
+    expect(config.commands.map((c) => [c.name, c.scope])).toContainEqual(['project-array-command', 'project']);
+  });
+
+  it('walks ancestor .agents/skills of a trusted project, stopping at the git root', async () => {
+    const repo = path.join(fixture, 'repo');
+    const project = path.join(repo, 'sub', 'proj');
+    fs.mkdirSync(project, { recursive: true });
+    fs.mkdirSync(path.join(repo, '.git'));
+    writeSkill(path.join(repo, '.agents', 'skills'), 'git-root-skill');
+    writeSkill(path.join(fixture, '.agents', 'skills'), 'above-git-root-skill');
+    fs.writeFileSync(path.join(fixture, 'trust.json'), JSON.stringify({ [project]: true }));
+    const config = await reader().getConfig(project, fixture);
+    const names = config.skills.map((s) => s.name);
+    expect(names).toContain('git-root-skill');
+    expect(names).not.toContain('above-git-root-skill');
+    const gitRootSkill = config.skills.find((s) => s.name === 'git-root-skill')!;
+    expect(gitRootSkill.scope).toBe('project');
+    // The walk itself is bounded even without a git root.
+    const wandered = path.join(fixture, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r');
+    fs.mkdirSync(wandered, { recursive: true });
+    const untrusted = await reader().getConfig(wandered, fixture);
+    expect(untrusted.skills.map((s) => s.name)).not.toContain('git-root-skill');
+  });
+
+  it('scans npm-package skills bounded: direct packages only, capped, no dependency recursion', async () => {
+    const nodeModules = path.join(fixture, 'npm', 'node_modules');
+    writeSkill(path.join(nodeModules, 'aaa-pkg', 'skills'), 'npm-package-skill');
+    writeSkill(path.join(nodeModules, '@scope', 'pkg-b', 'skills'), 'scoped-npm-skill');
+    // A dependency of aaa-pkg: never walked (no recursion into package deps).
+    writeSkill(path.join(nodeModules, 'aaa-pkg', 'node_modules', 'dep-pkg', 'skills'), 'dep-skill');
+    // Beyond the cap (alphabetical): @scope/pkg-b + aaa-pkg + zz-000..zz-061
+    // fill the 64-package budget; zz-062 and zz-063 must not be scanned.
+    for (let i = 0; i < MAX_NPM_SKILL_PACKAGES + 2; i++) {
+      const label = String(i).padStart(3, '0');
+      writeSkill(path.join(nodeModules, `zz-${label}`, 'skills'), `zz-skill-${label}`);
+    }
+    const config = await reader().getConfig(path.join(fixture, 'proj'), fixture);
+    const names = config.skills.map((s) => s.name);
+    expect(names).toContain('npm-package-skill');
+    expect(names).toContain('scoped-npm-skill');
+    expect(names).not.toContain('dep-skill');
+    expect(names).toContain('zz-skill-061');
+    expect(names).not.toContain('zz-skill-062');
+    expect(names).not.toContain('zz-skill-063');
+  });
+
+  it('a missing agent dir yields empty sections, never a throw', async () => {
+    const config = await reader().getConfig(path.join(fixture, 'gone'), path.join(fixture, 'gone-agent'));
+    expect(config.skills).toEqual([]);
+    expect(config.commands).toEqual([]);
+  });
+});
+
 describe('ephemeral runs (lead review)', () => {
   it('noSession adds --no-session on a fresh launch and never on a resume', () => {
     const p = new TranscriptProvider();

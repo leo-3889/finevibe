@@ -7,7 +7,18 @@ import { showConfirmModal } from '../modal.js';
 import { renderBoard } from './board-view.js';
 import { t } from '../../i18n.js';
 
-export function createColumnElement(column: BoardColumn, tasks: BoardTask[], totalCount?: number): HTMLElement {
+// OPEN-208: `projectId` identifies the project whose board this column belongs
+// to (the pane's own project, resolved by board-view via
+// getKanbanProjectIdForElement). Every mutation triggered from this element's
+// DOM threads it to the board-state mutators, so a background pane's column
+// menu can never act on the active project's board. Omitted = active project
+// (standalone Kanban pane/board callers keep working).
+export function createColumnElement(
+  column: BoardColumn,
+  tasks: BoardTask[],
+  totalCount?: number,
+  projectId?: string,
+): HTMLElement {
   const el = document.createElement('div');
   el.className = 'board-column';
   el.dataset.columnId = column.id;
@@ -23,7 +34,7 @@ export function createColumnElement(column: BoardColumn, tasks: BoardTask[], tot
   const titleSpan = document.createElement('span');
   titleSpan.className = 'column-title';
   titleSpan.textContent = column.title;
-  titleSpan.addEventListener('dblclick', () => startInlineRename(titleSpan, column));
+  titleSpan.addEventListener('dblclick', () => startInlineRename(titleSpan, column, projectId));
 
   const countSpan = document.createElement('span');
   countSpan.className = 'column-count';
@@ -39,7 +50,7 @@ export function createColumnElement(column: BoardColumn, tasks: BoardTask[], tot
   header.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    showColumnContextMenu(e.clientX, e.clientY, column);
+    showColumnContextMenu(e.clientX, e.clientY, column, projectId);
   });
 
   // Cards area (drop zone)
@@ -61,7 +72,7 @@ export function createColumnElement(column: BoardColumn, tasks: BoardTask[], tot
   }
 
   for (const task of tasks) {
-    cardsArea.appendChild(createCardElement(task));
+    cardsArea.appendChild(createCardElement(task, projectId));
   }
 
   // Add task button at bottom
@@ -69,7 +80,7 @@ export function createColumnElement(column: BoardColumn, tasks: BoardTask[], tot
   addBtn.className = 'board-column-add';
   addBtn.textContent = t('board.addTaskButton');
   addBtn.addEventListener('click', () => {
-    showTaskModal('create', undefined, column.id);
+    showTaskModal('create', undefined, column.id, undefined, projectId);
   });
 
   el.appendChild(header);
@@ -79,8 +90,8 @@ export function createColumnElement(column: BoardColumn, tasks: BoardTask[], tot
   return el;
 }
 
-function showColumnContextMenu(x: number, y: number, column: BoardColumn): void {
-  const board = getBoard();
+function showColumnContextMenu(x: number, y: number, column: BoardColumn, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
 
   const sorted = [...board.columns].sort((a, b) => a.order - b.order);
@@ -94,17 +105,17 @@ function showColumnContextMenu(x: number, y: number, column: BoardColumn): void 
       // Trigger inline rename on the column title
       const colEl = document.querySelector(`.board-column[data-column-id="${column.id}"]`);
       const titleSpan = colEl?.querySelector('.column-title') as HTMLElement | null;
-      if (titleSpan) startInlineRename(titleSpan, column);
+      if (titleSpan) startInlineRename(titleSpan, column, projectId);
     }},
-    { label: t('contextMenu.column.addAfter'), action: () => addColumn(t('board.newColumnDefaultTitle'), column.id) },
-    { label: t('contextMenu.column.moveLeft'), action: () => moveColumn(column.id, -1), disabled: isFirst },
-    { label: t('contextMenu.column.moveRight'), action: () => moveColumn(column.id, 1), disabled: isLast },
-    { label: t('contextMenu.column.delete'), danger: true, action: () => confirmDeleteColumn(column), disabled: !canDelete },
+    { label: t('contextMenu.column.addAfter'), action: () => addColumn(t('board.newColumnDefaultTitle'), column.id, projectId) },
+    { label: t('contextMenu.column.moveLeft'), action: () => moveColumn(column.id, -1, projectId), disabled: isFirst },
+    { label: t('contextMenu.column.moveRight'), action: () => moveColumn(column.id, 1, projectId), disabled: isLast },
+    { label: t('contextMenu.column.delete'), danger: true, action: () => confirmDeleteColumn(column, projectId), disabled: !canDelete },
   ]);
 }
 
-function moveColumn(columnId: string, direction: -1 | 1): void {
-  const board = getBoard();
+function moveColumn(columnId: string, direction: -1 | 1, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
 
   const sorted = [...board.columns].sort((a, b) => a.order - b.order);
@@ -115,20 +126,20 @@ function moveColumn(columnId: string, direction: -1 | 1): void {
 
   // Swap
   [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
-  reorderColumns(ids);
+  reorderColumns(ids, projectId);
 }
 
-function confirmDeleteColumn(column: BoardColumn): void {
-  const board = getBoard();
+function confirmDeleteColumn(column: BoardColumn, projectId?: string): void {
+  const board = getBoard(projectId);
   const taskCount = board?.tasks.filter(t => t.columnId === column.id).length ?? 0;
-  const inboxTitle = getColumnByBehavior('inbox')?.title ?? t('board.columnHint.backlogFallback');
+  const inboxTitle = getColumnByBehavior('inbox', projectId)?.title ?? t('board.columnHint.backlogFallback');
   const message = taskCount > 0
     ? t('board.deleteColumnConfirmWithTasks', { title: column.title, taskCount, inboxTitle })
     : t('board.deleteColumnConfirmEmpty', { title: column.title });
-  showConfirmModal(t('board.deleteColumnConfirmTitle'), message, () => deleteColumn(column.id));
+  showConfirmModal(t('board.deleteColumnConfirmTitle'), message, () => deleteColumn(column.id, projectId));
 }
 
-function startInlineRename(titleSpan: HTMLElement, column: BoardColumn): void {
+function startInlineRename(titleSpan: HTMLElement, column: BoardColumn, projectId?: string): void {
   if (titleSpan.querySelector('input')) return;
 
   const input = document.createElement('input');
@@ -140,19 +151,28 @@ function startInlineRename(titleSpan: HTMLElement, column: BoardColumn): void {
   titleSpan.appendChild(input);
   input.select();
 
-  const commit = () => {
-    const value = input.value.trim();
+  // OPEN-221: mirror showInlineTagInput's committed/isConnected guards
+  // (board-view.ts): Escape restores without committing, and a board-changed
+  // rebuild that removes the input must not commit the typed value via the
+  // resulting blur.
+  let committed = false;
+
+  const commit = (value: string | null) => {
+    if (committed || !input.isConnected) return;
+    committed = true;
+    input.remove();
     titleSpan.textContent = column.title;
-    if (value && value !== column.title) {
-      renameColumn(column.id, value);
+    const trimmed = (value ?? column.title).trim();
+    if (trimmed && trimmed !== column.title) {
+      renameColumn(column.id, trimmed, projectId);
     } else {
       renderBoard();
     }
   };
 
-  input.addEventListener('blur', commit);
+  input.addEventListener('blur', () => commit(input.value));
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
-    if (e.key === 'Escape') { input.value = column.title; input.blur(); }
+    if (e.key === 'Enter') { e.preventDefault(); commit(input.value); }
+    if (e.key === 'Escape') { commit(null); }
   });
 }

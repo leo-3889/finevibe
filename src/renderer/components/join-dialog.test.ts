@@ -29,7 +29,8 @@ function pinInput(): HTMLInputElement {
   return document.querySelector('.share-pin-input') as HTMLInputElement;
 }
 function joinBtn(): HTMLButtonElement {
-  return [...document.querySelectorAll('.share-actions button')].find((b) => /Join|Connecting/.test(b.textContent ?? '')) as HTMLButtonElement;
+  // i18n is mocked as t(key) => 'T:' + key, so button text carries the key.
+  return [...document.querySelectorAll('.share-actions button')].find((b) => /joinDialog\.(join|connecting)/.test(b.textContent ?? '')) as HTMLButtonElement;
 }
 function statusText(): string {
   return document.querySelector('.share-status')?.textContent ?? '';
@@ -87,7 +88,7 @@ describe('join-dialog (J-matrix #7)', () => {
     (document.querySelectorAll('.share-code')[0] as HTMLTextAreaElement).value = '  ';
     joinBtn().click();
     await Promise.resolve();
-    expect(statusText()).toBe('Please paste the connection code from the host.');
+    expect(statusText()).toBe('T:joinDialog.needOffer');
     expect(mockedJoin).not.toHaveBeenCalled();
   });
 
@@ -99,29 +100,29 @@ describe('join-dialog (J-matrix #7)', () => {
     pinInput().value = 'k'.repeat(32);
     (document.querySelectorAll('.share-code')[0] as HTMLTextAreaElement).value = 'OFFER';
     joinBtn().click();
-    expect(joinBtn().textContent).toBe('Connecting...');
+    expect(joinBtn().textContent).toBe('T:joinDialog.connecting');
     expect(joinBtn().disabled).toBe(true);
     await Promise.resolve();
     await Promise.resolve();
     const answer = document.querySelectorAll('.share-code')[1] as HTMLTextAreaElement;
     expect(answer.value).toBe('ANSWER-CODE');
-    expect(statusText()).toBe('Send the response code to the host. The session will appear once they connect.');
-    const close = [...document.querySelectorAll('.share-actions button')].find((b) => b.textContent === 'Close');
+    expect(statusText()).toBe('T:joinDialog.sendResponse');
+    const close = [...document.querySelectorAll('.share-actions button')].find((b) => b.textContent === 'T:joinDialog.close');
     expect(close).toBeDefined();
   });
 
   it('a DecryptionError names the share key and re-enables Join', async () => {
     const { DecryptionError } = await import('../sharing/share-crypto');
-    mockedJoin.mockRejectedValue(new DecryptionError('bad key'));
+    mockedJoin.mockRejectedValue(new DecryptionError());
     showJoinDialog();
     pinInput().value = 'k'.repeat(32);
     (document.querySelectorAll('.share-code')[0] as HTMLTextAreaElement).value = 'OFFER';
     joinBtn().click();
     await Promise.resolve();
     await Promise.resolve();
-    expect(statusText()).toBe('Could not decrypt connection code. Check the share key and try again.');
+    expect(statusText()).toBe('T:joinDialog.decryptError');
     expect(joinBtn().disabled).toBe(false);
-    expect(joinBtn().textContent).toBe('Join');
+    expect(joinBtn().textContent).toBe('T:joinDialog.join');
   });
 
   it('a generic error surfaces its message and re-enables Join', async () => {
@@ -132,14 +133,14 @@ describe('join-dialog (J-matrix #7)', () => {
     joinBtn().click();
     await Promise.resolve();
     await Promise.resolve();
-    expect(statusText()).toBe('Error: webrtc offline');
+    expect(statusText()).toBe('T:joinDialog.errorPrefix: webrtc offline');
     expect(joinBtn().disabled).toBe(false);
   });
 
   it('cancel closes and unbinds the dismiss handler', () => {
     showJoinDialog();
     const unbind = mockedBind.mock.results[0].value as ReturnType<typeof vi.fn>;
-    const cancel = [...document.querySelectorAll('.share-actions button')].find((b) => b.textContent === 'Cancel')!;
+    const cancel = [...document.querySelectorAll<HTMLElement>('.share-actions button')].find((b) => b.textContent === 'T:joinDialog.cancel')!;
     cancel.click();
     expect(dialog()).toBeNull();
     expect(unbind).toHaveBeenCalled();

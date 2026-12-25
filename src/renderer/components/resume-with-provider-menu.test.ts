@@ -34,7 +34,7 @@ function provider(id: ProviderId, displayName: string): CliProviderMeta {
   return {
     id,
     displayName,
-    capabilities: { hooks: true } as CliProviderMeta['capabilities'],
+    capabilities: { hooks: true } as unknown as CliProviderMeta['capabilities'],
   } as CliProviderMeta;
 }
 

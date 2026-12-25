@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import type { ProjectRecord, TeamMember } from '../../../shared/types.js';
 
 const closeModal = vi.fn();
-const pushModal = vi.fn(() => vi.fn());
+const pushModal = vi.fn((..._args: unknown[]) => vi.fn());
 vi.mock('../modal.js', () => ({
   closeModal: () => closeModal(),
   registerModalCleanup: (fn: () => void) => fn,
@@ -59,7 +59,7 @@ async function show(projectId = 'p-1') {
 
 describe('member-sessions-modal', () => {
   it('shows the empty state when the member has nothing', async () => {
-    projects = [{ id: 'p-1', name: 'P', path: '/p', sessions: [] } as ProjectRecord];
+    projects = [{ id: 'p-1', name: 'P', path: '/p', sessions: [] } as unknown as ProjectRecord];
     await show();
     expect(document.querySelector('.team-sessions-empty')).not.toBeNull();
   });
@@ -110,12 +110,49 @@ describe('member-sessions-modal', () => {
   });
 
   it('returns silently for an unknown project and hides the confirm button', async () => {
-    projects = [{ id: 'p-1', name: 'P', path: '/p', sessions: [] } as ProjectRecord];
+    projects = [{ id: 'p-1', name: 'P', path: '/p', sessions: [] } as unknown as ProjectRecord];
     await show('nope');
     expect(closeModal).not.toHaveBeenCalled();
     await show();
     expect(closeModal).toHaveBeenCalledTimes(1);
     expect((document.getElementById('modal-confirm') as HTMLButtonElement).style.display).toBe('none');
     expect(document.getElementById('modal-overlay')!.classList.contains('hidden')).toBe(false);
+  });
+});
+
+describe('member-sessions-modal tool filter', () => {
+  it("lists only the given tool's live and archived sessions; a session with no provider is Claude Code", async () => {
+    projects = [{
+      id: 'p-1', name: 'P', path: '/p',
+      sessions: [
+        session({ id: 'bolt-live', name: 'BoltLive', teamMemberId: 'm-1', providerId: 'pi-bolt' }),
+        session({ id: 'claude-live', name: 'ClaudeLive', teamMemberId: 'm-1', providerId: 'claude' }),
+      ],
+      sessionHistory: [
+        { id: 'h1', cliSessionId: 'c1', teamMemberId: 'm-1', providerId: 'pi-bolt', name: 'BoltOld', createdAt: '2026-01-01T00:00:00.000Z', closedAt: '2026-01-02T00:00:00.000Z' },
+        { id: 'h2', cliSessionId: 'c2', teamMemberId: 'm-1', name: 'LegacyOld', createdAt: '2026-01-01T00:00:00.000Z', closedAt: '2026-01-02T00:00:00.000Z' },
+      ],
+    } as unknown as ProjectRecord];
+    const { showMemberSessionsModal } = await import('./member-sessions-modal.js');
+    showMemberSessionsModal(member, 'p-1', 'pi-bolt');
+    const rows = document.querySelector('.team-sessions-list')!.textContent!;
+    expect(rows).toContain('BoltLive');
+    expect(rows).toContain('BoltOld');
+    expect(rows).not.toContain('ClaudeLive');
+    expect(rows).not.toContain('LegacyOld');
+    expect(document.getElementById('modal-title')!.textContent).toBe('team.sessions.titleForTool');
+
+    showMemberSessionsModal(member, 'p-1', 'claude');
+    const claudeRows = document.querySelector('.team-sessions-list')!.textContent!;
+    expect(claudeRows).toContain('ClaudeLive');
+    expect(claudeRows).toContain('LegacyOld');
+    expect(claudeRows).not.toContain('Bolt');
+  });
+
+  it('names the tool in the empty state', async () => {
+    projects = [{ id: 'p-1', name: 'P', path: '/p', sessions: [session({ id: 'x', teamMemberId: 'm-1', providerId: 'claude' })] } as ProjectRecord];
+    const { showMemberSessionsModal } = await import('./member-sessions-modal.js');
+    showMemberSessionsModal(member, 'p-1', 'pi-bolt');
+    expect(document.querySelector('.team-sessions-empty')?.textContent).toBe('team.sessions.emptyForTool');
   });
 });

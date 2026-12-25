@@ -22,7 +22,7 @@ import * as os from 'os';
 import { listImportableLegacyProjects } from '../legacy-import';
 import { createAppMenu } from '../menu';
 import { getLastDiskHealth } from '../disk-health';
-import { checkForUpdates, quitAndInstall } from '../auto-updater';
+import { loadAutoUpdater } from '../auto-updater-lazy';
 
 export interface LeafDomainDeps {
   /** Live read of the known project paths (store state), as `registerIpcHandlers` sees it. */
@@ -50,6 +50,6 @@ export function registerLeafDomains(deps: LeafDomainDeps): void {
     createAppMenu(debugMode);
   });
 
-  ipcMain.handle('update:checkNow', () => checkForUpdates());
-  ipcMain.handle('update:install', () => quitAndInstall());
+  ipcMain.handle('update:checkNow', async () => (await loadAutoUpdater()).checkForUpdates());
+  ipcMain.handle('update:install', async () => (await loadAutoUpdater()).quitAndInstall());
 }

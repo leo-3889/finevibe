@@ -5,6 +5,9 @@ type UnreadChangeCallback = () => void;
 
 const unreadSessions = new Set<string>();
 const listeners: UnreadChangeCallback[] = [];
+// OPEN-176: entries linger for sessions that end without a session-removed
+// event (crash/reload). Accepted tradeoff: bounded by sessions seen per app
+// lifetime (renderer-side), and a stale id can never match a new session.
 const prevStatus = new Map<string, SessionStatus>();
 let readPending = false;
 // PA-11: N background→completed transitions land in one status burst; without
@@ -58,7 +61,9 @@ function notifyNow(): void {
     clearTimeout(notifyTimer);
     notifyTimer = null;
   }
-  for (const cb of listeners) cb();
+  // Snapshot, same hazard as flushListeners: a subscriber that unsubscribes
+  // during this pass must not splice a later listener out of the live array.
+  for (const cb of [...listeners]) cb();
 }
 
 /**

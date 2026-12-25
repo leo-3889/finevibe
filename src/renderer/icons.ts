@@ -1,7 +1,6 @@
 // Shared SVG icons used by both the sidebar project actions and the tab bar, so
-// the same concept (Overview / Kanban / Sessions / Team / Files) renders
-// identically in both places. Single source of truth — edit here, not in
-// sidebar.ts.
+// the same concepts (Kanban / Sessions / Team / Files) render identically in both
+// places. Single source of truth - edit here, not in sidebar.ts.
 //
 // Thin stroke-based (Lucide) outlines on a 24×24 grid — the glyphs from the
 // "Studio" design system's active-project menu. The browser icon stays
@@ -11,8 +10,6 @@ const STROKE_ICON = (body: string): string =>
   `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 
 // Project menu — exact glyphs from the Studio design system.
-export const ICON_OVERVIEW = STROKE_ICON('<rect x="4" y="4" width="16" height="16" rx="2.4"/><path d="M4 11h16M11 11v9"/>');
-
 export const ICON_KANBAN = STROKE_ICON('<rect x="4" y="4" width="16" height="16" rx="2.4"/><path d="M9 7v6M15 7v9"/>');
 
 export const ICON_SESSIONS = STROKE_ICON('<circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 1.5"/>');

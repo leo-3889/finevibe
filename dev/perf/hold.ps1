@@ -1,6 +1,7 @@
 param([int]$Ms = 2500, [string]$Flag = '')
 # Holds the Win32 clipboard open for $Ms ms, modelling rdprclip.exe-style
-# contention (todos/archives/plans/clipboard-paste-latency-plan.md section 7, P0-2 Windows).
+# contention (closed clipboard paste-latency plan, section 7, P0-2 Windows;
+# its archive is gitignored, local-only).
 # A6 temp discipline: writes no fixed %TEMP% paths - the only artifact is the
 # caller-supplied -Flag sentinel (clipbench.ps1 keeps it inside its own scratch
 # dir); release + flag removal are guaranteed by the finally below.

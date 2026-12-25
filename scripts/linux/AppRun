@@ -1,0 +1,29 @@
+#!/bin/sh
+# Entry point of the AppImage. Replaces the one electron-builder generates
+# (package.json build.linux.extraFiles copies it over), for two reasons:
+#  - that one starts the app without --no-sandbox unless the desktop entry passes
+#    it, so a double-click, a terminal start and the updater's restart all abort
+#    where unprivileged user namespaces are restricted (Ubuntu 24.04 and later);
+#  - it exports PATH, XDG_DATA_DIRS and GSETTINGS_SCHEMA_DIR entries of the
+#    mounted image, which then reach every terminal the app opens.
+APPDIR="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+export APPDIR
+
+# electron-updater starts the new file with this set only to let it register
+# itself; it must not open a window.
+[ -z "$APPIMAGE_EXIT_AFTER_INSTALL" ] || exit 0
+
+# Bundled fallbacks (libnotify, libXss, ...). src/main/platform.ts takes this out
+# of the environment again before anything else is started.
+export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# Chromium needs a user namespace or a setuid helper, and a file inside an
+# AppImage can never be setuid. Keep the sandbox wherever a namespace works.
+# The sysctl is read first: Ubuntu grants /usr/bin/unshare an exception that the
+# app does not get, so the probe alone would say yes there.
+if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] ||
+  ! LD_LIBRARY_PATH='' unshare -Ur true 2>/dev/null; then
+  set -- --no-sandbox "$@"
+fi
+
+exec "$APPDIR/finevibe" "$@"

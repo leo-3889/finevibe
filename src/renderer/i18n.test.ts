@@ -8,7 +8,7 @@ import { _resetForTesting, getLocale, onLocaleChange, setLocale, t } from './i18
 // making it a genuine en-only key for this suite. The locale-parity test below
 // reads the REAL files via vi.importActual, so the mock cannot mask drift.
 vi.mock('./locales/zh-CN.json', async (importOriginal) => {
-  const actual = await importOriginal<{ default: { board: { title: string }; sidebar: { removeConfirm: Record<string, string> } } }>();
+  const actual = await importOriginal<{ default: { board: { title?: string }; sidebar: { removeConfirm: Record<string, string> } } }>();
   const zh = structuredClone(actual.default);
   delete zh.board.title;
   delete zh.sidebar.removeConfirm.withDataMessage;

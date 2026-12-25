@@ -127,7 +127,7 @@ export function createAboutSection(): SectionController {
         t('about.communitySuffix'),
       );
 
-      const debug = toggleRow('pref-debug-mode', t('about.debugModeLabel'), appState.preferences.debugMode);
+      const debug = toggleRow('pref-debug-mode', t('about.debugModeLabel'), debugModeCheckbox?.checked ?? appState.preferences.debugMode);
       const debugRow = debug.row;
       debugModeCheckbox = debug.checkbox;
 

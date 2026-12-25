@@ -86,9 +86,10 @@ export function readCookies(cookiesDbPath: string): CookieReadResult {
             // P2-49: keep the first reason so the import can report why
             // rows are missing instead of claiming an empty success.
             keyError ??= result.keyError;
-            continue;
           }
-          plain = result.text ?? '';
+          // A keyring warning can come with a value that did decrypt: keep it.
+          if (result.text === null) continue;
+          plain = result.text;
         } catch (err) {
           keyError ??= (err as Error).message;
           continue;

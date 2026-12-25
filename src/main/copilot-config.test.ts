@@ -33,7 +33,9 @@ describe('getCopilotConfig', () => {
       mcpServers: [],
       agents: [],
       skills: [],
+      // Custom prompts are UNVERIFIED for Copilot CLI: declared unread.
       commands: [],
+      unreadSections: ['commands'],
     });
   });
 
@@ -183,8 +185,9 @@ describe('getCopilotConfig', () => {
     ]);
   });
 
-  it('always returns empty commands (copilot has no custom slash commands)', () => {
+  it('always returns empty commands and declares them unread', () => {
     const config = getCopilotConfig('/project');
     expect(config.commands).toEqual([]);
+    expect(config.unreadSections).toEqual(['commands']);
   });
 });

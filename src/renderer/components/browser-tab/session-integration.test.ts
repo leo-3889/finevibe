@@ -12,7 +12,7 @@ const dismissFlow = vi.fn();
 const dismissDraw = vi.fn();
 const hideDrawError = vi.fn();
 const showDrawError = vi.fn();
-const captureScreenshotPath = vi.fn<[BrowserTabInstance], Promise<string | null>>();
+const captureScreenshotPath = vi.fn<(instance: BrowserTabInstance) => Promise<string | null>>();
 
 let projectSessions: Array<{ id: string; name: string; type?: string }> = [];
 let activeProjectValue: { id: string; sessions: typeof projectSessions } | null = { id: 'proj-1', sessions: projectSessions };

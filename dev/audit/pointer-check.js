@@ -3,6 +3,12 @@
 // Resolves `path.ts`, `path.ts:12`, `path.ts:12-49`, `dir/{a,b}.ts`, and the
 // bare-basename shorthand docs use (`terminal-theme.ts` → src/renderer/terminal-theme.ts).
 // Reports: unresolvable code pointers, pointers past EOF, ambiguous basenames.
+// Drift rules (OPEN-63 + OPEN-141): a backticked UPPER_SNAKE constant before a
+// cite must appear on the cited line(s); a backticked camelCase/PascalCase
+// identifier (function/helper name, e.g. `boardReferencesMember`) is drift only
+// when it is DECLARED IN THE CITED FILE and the cited lines hold neither the
+// identifier nor its declaration line. Identifiers not declared in the cited
+// file are cross-references to their own module - skipped.
 // Usage: node dev/audit/pointer-check.js [docsDir=docs]
 'use strict';
 const fs = require('fs');
@@ -26,17 +32,38 @@ function fileLines(p) {
 // holds it. The constant is the nearest backticked one BEFORE the cite on the
 // same doc line (a table row or a sentence), at most 80 chars back, with no
 // file reference or `:N` shorthand in between (that names another target).
-// Cites without one keep the EOF-only check.
+// OPEN-141: same window logic guards backticked camelCase/PascalCase
+// identifiers (function/helper names) - drift only when the identifier is
+// declared in the cited file and no cited line holds it. A name declared
+// elsewhere is a cross-reference, not drift. Cites without either keep the
+// EOF-only check.
 const CONST_RE = /`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)`/g;
+// At least one internal case transition, so prose words and UPPER_SNAKE names never match.
+const IDENT_RE = /`([A-Za-z][A-Za-z0-9]*(?:[A-Z][A-Za-z0-9]*)+)`/g;
 const CITE_RE = /`[\w./-]+\.(?:ts|tsx|js|json|yml|yaml|sh|py)(?::\d+(?:[-,]\d+)*)?`/g;
-function constantBefore(line, citeIndex) {
+// Nearest backticked token matching `re` before a cite, at most 80 chars back,
+// killed by any intervening file reference or `:N` shorthand (another target).
+function backtickedBefore(line, citeIndex, re) {
   const window = line.slice(Math.max(0, citeIndex - 80), citeIndex);
   let last = null;
-  for (const m of window.matchAll(CONST_RE)) last = m;
+  for (const m of window.matchAll(re)) last = m;
   if (!last) return null;
   const between = window.slice(last.index + last[0].length);
   if (/`[\w./-]+\.(?:ts|tsx|js)\b|`:\d/.test(between)) return null;
   return last[1];
+}
+function constantBefore(line, citeIndex) {
+  return backtickedBefore(line, citeIndex, CONST_RE);
+}
+function identifierBefore(line, citeIndex) {
+  return backtickedBefore(line, citeIndex, IDENT_RE);
+}
+function declaresIdent(line, ident) {
+  const esc = ident.replace(/\$/g, '\\$');
+  return new RegExp(`\\b(?:export\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:function|class|const|let|var|interface|type|enum|abstract\\s+class)\\s+${esc}\\b`).test(line) ||
+    new RegExp(`^\\s*(?:public|private|protected|static|async|get|set|\\*)\\s+${esc}\\s*[(<:]`).test(line) ||
+    new RegExp(`^\\s*(?:async\\s+)?${esc}\\s*[<(]`).test(line) ||
+    new RegExp(`^\\s*${esc}\\s*:\\s*(?:async\\s*)?(?:function|\\()`).test(line);
 }
 
 function citedLines(rangePart) {
@@ -107,9 +134,15 @@ function walkDocs(dir) {
     const text = fs.readFileSync(p, 'utf8');
     const cites = [];
     text.split(/\r?\n/).forEach((line, i) => {
-      for (const m of line.matchAll(CITE_RE)) cites.push({ raw: m[0], docLine: i + 1, constant: constantBefore(line, m.index) });
+      for (const m of line.matchAll(CITE_RE)) {
+        cites.push({
+          raw: m[0], docLine: i + 1,
+          constant: constantBefore(line, m.index),
+          identifier: identifierBefore(line, m.index),
+        });
+      }
     });
-    for (const { raw, docLine, constant } of cites) {
+    for (const { raw, docLine, constant, identifier } of cites) {
       const spec = raw.replace(/`/g, '');
       const [filePart, rangePart] = spec.split(':');
       for (const cand of expandBraces(filePart)) {
@@ -130,11 +163,17 @@ function walkDocs(dir) {
         const len = linesOf(r.file);
         const max = Math.max(...rangePart.split(/[-,]/).map(Number));
         if (max > len) { stale.push(`${path.relative(root, p)}: ${spec} — ${r.file} has ${len} lines`); continue; }
-        const src = constant && fileLines(r.file);
-        if (src && !citedLines(rangePart).some((k) => (src[k - 1] || '').includes(constant))) {
+        const lines = citedLines(rangePart);
+        const src = fileLines(r.file);
+        if (src && constant && !lines.some((k) => (src[k - 1] || '').includes(constant))) {
           const decl = new RegExp(`\\b(?:const|let|var)\\s+${constant}\\b`);
           const at = src.findIndex((l) => decl.test(l));
           drift.push(`${path.relative(root, p)}:${docLine}: ${spec} (${constant}) — ${at >= 0 ? `declared at ${r.file}:${at + 1}` : `not declared in ${r.file}`}`);
+          continue;
+        }
+        if (src && identifier && !lines.some((k) => (src[k - 1] || '').includes(identifier))) {
+          const at = src.findIndex((l) => declaresIdent(l, identifier));
+          if (at >= 0) drift.push(`${path.relative(root, p)}:${docLine}: ${spec} (${identifier}) — declared at ${r.file}:${at + 1}, not on any cited line`);
         }
       }
     }

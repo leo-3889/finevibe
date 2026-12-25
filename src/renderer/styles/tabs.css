@@ -103,7 +103,7 @@
   animation: pulse 1.2s ease-in-out infinite;
 }
 
-.tab-status.idle {
+.tab-status.ready {
   color: var(--text-muted);
 }
 

@@ -124,6 +124,7 @@ export class PersistEngine {
    * trailing save for 200 ms past teardown.
    */
   flush(): void {
+    if (!this.isLoaded()) return;
     this.persistFrameToken++;
     this.persistFrameScheduled = false;
     if (this.persistTimer !== null) {
@@ -140,6 +141,7 @@ export class PersistEngine {
    * can only tear down after the write is on disk.
    */
   flushSync(): void {
+    if (!this.isLoaded()) return;
     this.persistFrameToken++;
     this.persistFrameScheduled = false;
     if (this.persistTimer !== null) {

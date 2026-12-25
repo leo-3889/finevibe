@@ -22,6 +22,18 @@ const MAX_CACHE_CHARS = 8 * 1024 * 1024;
 const PRUNE_MIN_INTERVAL_MS = 30_000;
 const lastPruneAt = new Map<string, number>();
 
+// OPEN-26: discovery is query- and scope-independent, yet every keystroke's
+// search re-walked every provider's transcript tree. Memoise ONLY settled
+// SUCCESSFUL walks: complete (no failed root), not aborted, did not throw.
+// A failure or an abort must re-walk next time; an incomplete walk must not
+// poison the cache (it would prune/serve a partial corpus). Keyed by
+// provider.meta.id - at most one entry per provider, so the FIFO cap of 16
+// is headroom, not a policy; TTL bounds staleness (new transcripts appear
+// within DISCOVERY_TTL_MS of a search that triggers a walk).
+export const DISCOVERY_TTL_MS = 30_000;
+export const MAX_DISCOVERY_CACHE_ENTRIES = 16;
+const discoveryCache = new Map<string, { at: number; discovery: TranscriptDiscovery }>();
+
 /** Claim this provider's prune slot; false while the last sweep is still fresh. */
 function claimPruneSlot(providerId: string, now: number): boolean {
   const last = lastPruneAt.get(providerId);
@@ -57,7 +69,12 @@ export function _resetForTesting(): void {
   drainReadQueue();
   inFlight.clear();
   lastPruneAt.clear();
+  discoveryCache.clear();
 }
+
+// A stalled read (offline network share) never settles and cannot be cancelled.
+// Without a limit, four of them hold every permit until the app restarts.
+export const READ_DEADLINE_MS = 15_000;
 
 let activeReads = 0;
 /** Queued reads resolve true on a permit hand-off, false when an abort drains the queue. */
@@ -139,8 +156,19 @@ async function getCachedIndex(provider: CliProvider, transcriptPath: string, sig
   // completes for the cache and every remaining waiter.
   const work = (async () => {
     await acquireRead();
-    try { return await readIndex(provider, transcriptPath, undefined, version); }
-    finally { releasePermit(); }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        readIndex(provider, transcriptPath, undefined, version),
+        // Past the limit this pass skips the transcript; a late result still lands in the cache.
+        new Promise<CacheEntry>((resolve) => {
+          timer = setTimeout(() => resolve({ text: '', textLower: '', cwd: '', mtime: 0 }), READ_DEADLINE_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      releasePermit();
+    }
   })();
   inFlight.set(key, work);
   try { return await raceAbort(work, signal); } finally { if (inFlight.get(key) === work) inFlight.delete(key); }
@@ -304,6 +332,39 @@ async function preflightTranscripts(
   return preflighted;
 }
 
+/**
+ * OPEN-26: the provider's discovery, memoised per provider.meta.id for
+ * DISCOVERY_TTL_MS. Returns null when the walk failed or the caller aborted
+ * mid-walk - both re-walk next time. Only a complete, settled, non-aborted
+ * walk is cached; the stale entry is dropped BEFORE the walk so a failure
+ * never leaves the old one to serve past its TTL.
+ */
+async function discoverWithCache(
+  provider: CliProvider,
+  signal?: AbortSignal,
+): Promise<TranscriptDiscovery | null> {
+  const key = provider.meta.id;
+  const now = Date.now();
+  const cached = discoveryCache.get(key);
+  if (cached && now - cached.at < DISCOVERY_TTL_MS) return cached.discovery;
+  discoveryCache.delete(key);
+  let discovery: TranscriptDiscovery;
+  try { discovery = await provider.discoverTranscripts!(signal); }
+  catch { return null; }
+  // An aborted walk is not a settled success: never cache it (the audit
+  // predicate), even when the provider completed the walk anyway.
+  if (signal?.aborted) return discovery;
+  if (discovery.complete) {
+    discoveryCache.set(key, { at: Date.now(), discovery });
+    while (discoveryCache.size > MAX_DISCOVERY_CACHE_ENTRIES) {
+      const oldest = discoveryCache.keys().next().value;
+      if (oldest === undefined) break;
+      discoveryCache.delete(oldest);
+    }
+  }
+  return discovery;
+}
+
 interface ResolvedScope {
   roots: string[];
   /** `claudeProjectSlug` of each root; '' for the filesystem root, which rules nothing out. */
@@ -318,8 +379,8 @@ async function searchOneProvider(
   signal?: AbortSignal,
 ): Promise<DeepSearchResult[]> {
   if (!provider.discoverTranscripts || !provider.indexTranscript || signal?.aborted) return [];
-  let discovery: TranscriptDiscovery;
-  try { discovery = await provider.discoverTranscripts(signal); } catch { return []; }
+  const discovery = await discoverWithCache(provider, signal);
+  if (!discovery) return [];
   if (signal?.aborted) return [];
   const allDescriptors = discovery.descriptors;
   // Narrow before reading any file: a known cwd decides now. Claude descriptors carry

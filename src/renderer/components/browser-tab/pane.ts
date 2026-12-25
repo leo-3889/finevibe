@@ -1,4 +1,5 @@
 import { appState } from '../../state.js';
+import { t } from '../../i18n.js';
 import { shortcutManager, displayKeys } from '../../shortcuts.js';
 import { BROWSER_DEFAULT_PARTITION } from '../../../shared/types.js';
 import { showChromeImportModal } from '../chrome-import-modal.js';
@@ -56,29 +57,29 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
   const backBtn = document.createElement('button');
   backBtn.className = 'browser-nav-btn';
   backBtn.textContent = '\u25C0';
-  backBtn.title = 'Back';
+  backBtn.title = t('browser.pane.back');
 
   const fwdBtn = document.createElement('button');
   fwdBtn.className = 'browser-nav-btn';
   fwdBtn.textContent = '\u25B6';
-  fwdBtn.title = 'Forward';
+  fwdBtn.title = t('browser.pane.forward');
 
   const reloadBtn = document.createElement('button');
   reloadBtn.className = 'browser-nav-btn browser-reload-btn';
   reloadBtn.textContent = '\u21BB';
   const reloadKeys = displayKeys(shortcutManager.getKeys('browser-reload'));
   const hardReloadKeys = displayKeys(shortcutManager.getKeys('browser-hard-reload'));
-  reloadBtn.title = `Reload (${reloadKeys}) \u2014 Shift-click or ${hardReloadKeys} for hard reload`;
+  reloadBtn.title = t('browser.pane.reloadTooltip', { keys: reloadKeys, hardKeys: hardReloadKeys });
 
   const urlInput = document.createElement('input');
   urlInput.className = 'browser-url-input';
   urlInput.type = 'text';
-  urlInput.placeholder = 'Enter URL (e.g. localhost:3000)';
+  urlInput.placeholder = t('browser.pane.urlPlaceholder');
   urlInput.value = url || '';
 
   const goBtn = document.createElement('button');
   goBtn.className = 'browser-go-btn';
-  goBtn.textContent = 'Go';
+  goBtn.textContent = t('browser.pane.go');
 
   // Viewport picker button + dropdown
   const viewportWrapper = document.createElement('div');
@@ -86,8 +87,8 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const viewportBtn = document.createElement('button');
   viewportBtn.className = 'browser-viewport-btn';
-  viewportBtn.textContent = 'Responsive';
-  viewportBtn.title = 'Change viewport size';
+  viewportBtn.textContent = t('browser.pane.responsive');
+  viewportBtn.title = t('browser.pane.viewportTooltip');
 
   const viewportDropdown = document.createElement('div');
   viewportDropdown.className = 'browser-viewport-dropdown';
@@ -107,7 +108,7 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const customItem = document.createElement('div');
   customItem.className = 'browser-viewport-item browser-viewport-item-custom';
-  customItem.textContent = 'Custom\u2026';
+  customItem.textContent = t('browser.pane.custom');
   viewportDropdown.appendChild(customItem);
 
   const customForm = document.createElement('div');
@@ -131,7 +132,7 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const customApplyBtn = document.createElement('button');
   customApplyBtn.className = 'browser-viewport-custom-apply';
-  customApplyBtn.textContent = 'Apply';
+  customApplyBtn.textContent = t('browser.pane.apply');
 
   customForm.appendChild(customWInput);
   customForm.appendChild(customSep);
@@ -144,32 +145,32 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const inspectBtn = document.createElement('button');
   inspectBtn.className = 'browser-inspect-btn';
-  inspectBtn.textContent = 'Inspect Element';
+  inspectBtn.textContent = t('browser.pane.inspectElement');
 
   const recordBtn = document.createElement('button');
   recordBtn.className = 'browser-record-btn';
-  recordBtn.textContent = '\u25CF Record';
-  recordBtn.title = 'Record browser flow';
+  recordBtn.textContent = `\u25CF ${t('browser.pane.record')}`;
+  recordBtn.title = t('browser.pane.recordTooltip');
 
   const drawBtn = document.createElement('button');
   drawBtn.className = 'browser-draw-btn';
-  drawBtn.textContent = 'Draw';
-  drawBtn.title = 'Draw on page and send annotated screenshot to AI';
+  drawBtn.textContent = t('browser.pane.draw');
+  drawBtn.title = t('browser.pane.drawTooltip');
 
   const session = appState.findSessionWithProject(sessionId)?.session;
   const isIsolated = !!session?.browserIsolated;
 
   const isolationBtn = document.createElement('button');
   isolationBtn.className = 'browser-isolation-btn';
-  isolationBtn.textContent = isIsolated ? 'Isolated' : 'Shared';
+  isolationBtn.textContent = isIsolated ? t('browser.pane.isolated') : t('browser.pane.shared');
   isolationBtn.title = isIsolated
-    ? 'This tab has its own cookie jar — imported cookies and logins are not visible. Click to switch to shared.'
-    : 'This tab uses the shared cookie jar with imported Chrome data. Click to isolate this tab.';
+    ? t('browser.pane.isolationTooltipIsolated')
+    : t('browser.pane.isolationTooltipShared');
 
   const importBtn = document.createElement('button');
   importBtn.className = 'browser-import-btn';
-  importBtn.textContent = 'Import…';
-  importBtn.title = 'Import cookies from Chrome';
+  importBtn.textContent = t('browser.pane.import');
+  importBtn.title = t('browser.pane.importTooltip');
 
   toolbar.appendChild(backBtn);
   toolbar.appendChild(fwdBtn);
@@ -202,7 +203,7 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const ntpSubtitle = document.createElement('div');
   ntpSubtitle.className = 'browser-ntp-subtitle';
-  ntpSubtitle.textContent = 'Enter a URL above to start browsing';
+  ntpSubtitle.textContent = t('browser.pane.ntpSubtitle');
   newTabPage.appendChild(ntpSubtitle);
 
   const ntpLinks = document.createElement('div');
@@ -251,19 +252,19 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
   const instructionInput = document.createElement('textarea');
   instructionInput.className = 'inspect-instruction-input';
   instructionInput.rows = 3;
-  instructionInput.placeholder = 'Describe what you want to do\u2026';
+  instructionInput.placeholder = t('browser.pane.describePlaceholder');
 
   const submitGroup = document.createElement('div');
   submitGroup.className = 'inspect-submit-group';
 
   const submitBtn = document.createElement('button');
   submitBtn.className = 'inspect-submit-btn';
-  submitBtn.textContent = 'Send to AI';
+  submitBtn.textContent = t('browser.pane.sendToAi');
 
   const customBtn = document.createElement('button');
   customBtn.className = 'inspect-dropdown-btn';
   customBtn.textContent = '▼';
-  customBtn.title = 'More options — pick a session or create new';
+  customBtn.title = t('browser.pane.moreOptionsTooltip');
 
   submitGroup.appendChild(submitBtn);
   submitGroup.appendChild(customBtn);
@@ -277,7 +278,7 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
   inspectAttachDimsCheckbox.type = 'checkbox';
   inspectAttachDimsCheckbox.checked = true;
   const inspectAttachDimsText = document.createElement('span');
-  inspectAttachDimsText.textContent = 'Attach browser dimensions to the instructions';
+  inspectAttachDimsText.textContent = t('browser.pane.attachDims');
   inspectAttachDimsRow.appendChild(inspectAttachDimsCheckbox);
   inspectAttachDimsRow.appendChild(inspectAttachDimsText);
   inspectPanel.appendChild(inspectAttachDimsRow);
@@ -291,7 +292,7 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const drawHeader = document.createElement('div');
   drawHeader.className = 'inspect-tag-line';
-  drawHeader.textContent = 'Draw on the page, then describe what you want.';
+  drawHeader.textContent = t('browser.pane.drawHeader');
   drawPanel.appendChild(drawHeader);
 
   const drawControlsRow = document.createElement('div');
@@ -300,24 +301,24 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
   const drawInstructionInput = document.createElement('textarea');
   drawInstructionInput.className = 'inspect-instruction-input';
   drawInstructionInput.rows = 3;
-  drawInstructionInput.placeholder = 'Describe what you want to do\u2026';
+  drawInstructionInput.placeholder = t('browser.pane.describePlaceholder');
 
   const drawSubmitGroup = document.createElement('div');
   drawSubmitGroup.className = 'inspect-submit-group';
 
   const drawClearBtn = document.createElement('button');
   drawClearBtn.className = 'inspect-clear-btn';
-  drawClearBtn.textContent = 'Clear';
-  drawClearBtn.title = 'Clear drawing';
+  drawClearBtn.textContent = t('browser.pane.clear');
+  drawClearBtn.title = t('browser.pane.clearDrawingTooltip');
 
   const drawSubmitBtn = document.createElement('button');
   drawSubmitBtn.className = 'inspect-submit-btn';
-  drawSubmitBtn.textContent = 'Send to AI';
+  drawSubmitBtn.textContent = t('browser.pane.sendToAi');
 
   const drawCustomBtn = document.createElement('button');
   drawCustomBtn.className = 'inspect-dropdown-btn';
   drawCustomBtn.textContent = '▼';
-  drawCustomBtn.title = 'More options — pick a session or create new';
+  drawCustomBtn.title = t('browser.pane.moreOptionsTooltip');
 
   drawSubmitGroup.appendChild(drawSubmitBtn);
   drawSubmitGroup.appendChild(drawCustomBtn);
@@ -336,7 +337,7 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
   drawAttachDimsCheckbox.type = 'checkbox';
   drawAttachDimsCheckbox.checked = true;
   const drawAttachDimsText = document.createElement('span');
-  drawAttachDimsText.textContent = 'Attach browser dimensions to the instructions';
+  drawAttachDimsText.textContent = t('browser.pane.attachDims');
   drawAttachDimsRow.appendChild(drawAttachDimsCheckbox);
   drawAttachDimsRow.appendChild(drawAttachDimsText);
   drawPanel.appendChild(drawAttachDimsRow);
@@ -358,11 +359,11 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const flowLabel = document.createElement('span');
   flowLabel.className = 'flow-panel-label';
-  flowLabel.textContent = 'Flow (0 steps)';
+  flowLabel.textContent = t('browser.pane.flowLabel', { count: 0 });
 
   const flowClearBtn = document.createElement('button');
   flowClearBtn.className = 'flow-panel-clear-btn';
-  flowClearBtn.textContent = 'Clear';
+  flowClearBtn.textContent = t('browser.pane.clear');
 
   flowHeader.appendChild(flowLabel);
   flowHeader.appendChild(flowClearBtn);
@@ -378,7 +379,7 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const flowInstructionInput = document.createElement('textarea');
   flowInstructionInput.className = 'flow-instruction-input';
-  flowInstructionInput.placeholder = 'Describe what to do with this flow\u2026';
+  flowInstructionInput.placeholder = t('browser.pane.flowDescribePlaceholder');
   flowInstructionInput.rows = 2;
 
   const flowSubmitGroup = document.createElement('div');
@@ -386,12 +387,12 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
 
   const flowSubmitBtn = document.createElement('button');
   flowSubmitBtn.className = 'inspect-submit-btn';
-  flowSubmitBtn.textContent = 'Send to AI';
+  flowSubmitBtn.textContent = t('browser.pane.sendToAi');
 
   const flowCustomBtn = document.createElement('button');
   flowCustomBtn.className = 'inspect-dropdown-btn';
   flowCustomBtn.textContent = '▼';
-  flowCustomBtn.title = 'More options — pick a session or create new';
+  flowCustomBtn.title = t('browser.pane.moreOptionsTooltip');
 
   flowSubmitGroup.appendChild(flowSubmitBtn);
   flowSubmitGroup.appendChild(flowCustomBtn);
@@ -410,9 +411,9 @@ export function createBrowserTabPane(sessionId: string, url?: string): void {
   flowPickerMenu.className = 'flow-picker-menu';
 
   const pickerOptions: { label: string; sub: string; action: FlowPickerAction }[] = [
-    { label: 'Click',          sub: 'Navigate without recording', action: 'click' },
-    { label: 'Record',         sub: 'Capture without clicking',   action: 'record' },
-    { label: 'Click + Record', sub: 'Click and add step',         action: 'click-and-record' },
+    { label: t('browser.pane.pickerClick'), sub: t('browser.pane.pickerClickSub'), action: 'click' },
+    { label: t('browser.pane.pickerRecord'), sub: t('browser.pane.pickerRecordSub'), action: 'record' },
+    { label: t('browser.pane.pickerClickRecord'), sub: t('browser.pane.pickerClickRecordSub'), action: 'click-and-record' },
   ];
   for (const opt of pickerOptions) {
     const item = document.createElement('button');
@@ -779,7 +780,7 @@ function applyIsolationHandoff(
   if (handoff.flowMode) {
     fresh.flowMode = true;
     fresh.recordBtn.classList.add('active');
-    fresh.recordBtn.textContent = '\u25A0 Stop';
+    fresh.recordBtn.textContent = `\u25A0 ${t('browser.pane.stop')}`;
     fresh.inspectBtn.disabled = true;
     fresh.drawBtn.disabled = true;
   }

@@ -207,10 +207,34 @@ export function writeWithBackpressure(terminal: Terminal, sessionId: string | nu
   if (chars >= FLOW_PAUSE_CHARS) requestFlow(terminal, sessionId, true);
 }
 
-export function wrapBracketedPaste(terminal: Terminal, text: string): string {
+const PASTE_START = '\x1b[200~';
+const PASTE_END = '\x1b[201~';
+
+/** Text that carries the end-of-paste code would close the paste early, and
+ * everything after it would reach the CLI as typed keys. Repeated, because
+ * removing one code can join the pieces of another. */
+function stripPasteCodes(text: string): string {
+  let out = text;
+  for (let prev = ''; out !== prev;) {
+    prev = out;
+    out = out.replace(/(?:\x1b\[|\x9b)20[01]~/g, '');
+  }
+  return out;
+}
+
+/** The same guard for a paste xterm wrapped itself (plain-text paste): it
+ * arrives as one `onData` string with the codes at both ends. */
+export function cleanXtermPaste(data: string): string {
+  if (!data.startsWith(PASTE_START) || !data.endsWith(PASTE_END) || data.length < PASTE_START.length + PASTE_END.length) return data;
+  return PASTE_START + stripPasteCodes(data.slice(PASTE_START.length, -PASTE_END.length)) + PASTE_END;
+}
+
+/** `force`: the CLI is still starting and has not switched the mode on yet. Bare
+ * text would submit a several-line prompt line by line. */
+export function wrapBracketedPaste(terminal: Terminal, text: string, force = false): string {
   // `modes` is public API in @xterm/xterm 6.0.0 (xterm.d.ts:863, same read as
   // terminal-wheel-scroll.ts): the live SM/DECSET flags, no cast needed.
-  return terminal.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text;
+  return force || terminal.modes.bracketedPasteMode ? PASTE_START + stripPasteCodes(text) + PASTE_END : text;
 }
 
 // The byte a terminal receives for Ctrl+V (⌘V delivered as Ctrl+V): DC1.
@@ -508,9 +532,11 @@ export function attachFileDropHandler(
   });
   element.addEventListener('drop', (e: DragEvent) => {
     element.classList.remove('drag-over');
+    // OPEN-128: suppress the browser default (navigate-to-file) even when no
+    // path is extractable — the early return must not leak the default.
+    e.preventDefault();
     const paths = collectDroppedPaths(e.dataTransfer);
     if (paths.length === 0) return;
-    e.preventDefault();
     if (!isReady()) return;
     const { text, refused } = quotePathsForPty(paths);
     if (refused.length > 0) showQuoteRejection(refused);
@@ -521,8 +547,10 @@ export function attachFileDropHandler(
 }
 
 // Every terminal copy goes through the main process rather than
-// navigator.clipboard, so exactly one plain-text flavor reaches the OS clipboard
-// (#160). `source` is the caller's intent, not a mechanism: the main process
+// navigator.clipboard, so every write that lands carries exactly one
+// plain-text flavor (#160) — copies dropped by the budget or the
+// unchanged-skip below, and failed fire-and-forget sends, land nothing.
+// `source` is the caller's intent, not a mechanism: the main process
 // decides what a selection-driven copy means per platform (Linux PRIMARY).
 //
 // P3: the write is fire-and-forget (`ipcRenderer.send` — no promise round
@@ -543,7 +571,58 @@ export function _resetClipboardCopyStateForTesting(): void {
   lastCopied = null;
 }
 
+// TUI box pollution: a full-width TUI (pi-bolt, Claude CLI) draws box borders
+// around the pane and xterm's getSelection() reproduces every line's right
+// padding plus its closing border glyph verbatim, so a copy of prose comes
+// back as prose + hundreds of spaces + a trailing border char. The box-drawing
+// block U+2500-U+257F is stripped here; `copyText` is the single funnel for
+// every clipboard copy path (Ctrl+C / Ctrl+Shift+C / context menu Copy /
+// copy-on-select), so the cleanup lives at the top of that funnel.
+const BOX_DRAWING_RE = /[\u2500-\u257F]/u;
+const VERTICAL_BORDER_RE = /[\u2502\u2503\u2551\u250E\u250F]/u;
+const TRAILING_BOX_RUN_RE = /[\s\u2500-\u257F]+$/u;
+const TRAILING_WS_RE = /\s$/;
+// The lookahead also refuses whitespace: a bare `\s+` backtracks to a shorter
+// whitespace run, and the spec's `(?![box])` then sees a space (not a box glyph)
+// and strips tree connector rows like `│   ├── src/` down to ` ├── src/`.
+const LEADING_BORDER_RE = /^[\u2502\u2503\u2551\u250E\u250F]\s+(?![\s\u2500-\u257F])/u;
+
+export function cleanTerminalSelection(raw: string): string {
+  const kept: string[] = [];
+  for (const rawLine of raw.replace(/\r\n?/g, '\n').split('\n')) {
+    // ponytail: a line with no box glyph and no trailing whitespace is already
+    // clean, so the common plain-prose line skips the classification pass
+    // (measured 106 ms vs 543 ms on a 3.5 MB select-all).
+    if (!BOX_DRAWING_RE.test(rawLine) && !TRAILING_WS_RE.test(rawLine)) {
+      kept.push(rawLine);
+      continue;
+    }
+    const nonWs = rawLine.replace(/\s+/gu, '');
+    if (nonWs !== '' && [...nonWs].every((ch) => BOX_DRAWING_RE.test(ch))) {
+      // Pure-border line: frame/separator rows (all box glyphs, at least one
+      // not a vertical border) are dropped. A line of only vertical borders
+      // is an empty content row inside the box: keep it as '' so paragraph
+      // blank lines survive.
+      if ([...nonWs].some((ch) => !VERTICAL_BORDER_RE.test(ch))) continue;
+      kept.push('');
+      continue;
+    }
+    kept.push(rawLine.replace(TRAILING_BOX_RUN_RE, '').replace(LEADING_BORDER_RE, ''));
+  }
+  // Trim leading/trailing empty lines of the whole result: a selection that
+  // spans the box's top/bottom edges must not start or end with blank lines.
+  let start = 0;
+  let end = kept.length;
+  while (start < end && kept[start] === '') start += 1;
+  while (end > start && kept[end - 1] === '') end -= 1;
+  return kept.slice(start, end).join('\n');
+}
+
 export function copyText(text: string, source: ClipboardSource = 'explicit'): void {
+  // Clean BEFORE the empty check, the selection budget and the unchanged-skip:
+  // the budget and the skip compare cleaned text, so an already-clean copy of
+  // the same prose is still recognized as unchanged.
+  text = cleanTerminalSelection(text);
   if (!text) return;
   const t0 = clipboardTimingOn() ? performance.now() : 0;
   if (source === 'selection' && text.length > SELECTION_COPY_BUDGET_CHARS) {
@@ -793,6 +872,8 @@ interface RendererEntry {
    * retry strands a dead one on the terminal, and browsers cap live contexts.
    */
   webglUnavailable: boolean;
+  /** Gave its context up to a terminal on screen; gets a new one when it is next shown. */
+  parked: boolean;
 }
 
 /**
@@ -803,6 +884,41 @@ interface RendererEntry {
  * `IDisposableWithEvent`, i.e. markers and decorations, not the terminal).
  */
 const managedTerminals = new Map<Terminal, RendererEntry>();
+
+/**
+ * Live WebGL renderers to keep. Chromium allows 16 contexts per page and kills
+ * the oldest beyond that, which `webglUnavailable` then makes permanent: every
+ * terminal past the 16th cost an earlier one its fast renderer for good. Staying
+ * under the limit means the hidden terminal that gives its context up is our
+ * choice, and it gets a new one when it is shown again.
+ */
+export const MAX_WEBGL_TERMINALS = 14;
+
+/**
+ * Dispose a terminal's addon and free its GPU context. xterm's dispose only
+ * drops the canvas, and an unreferenced context counts against Chromium's limit
+ * until it is garbage-collected, so it is released explicitly.
+ */
+function dropWebgl(terminal: Terminal, entry: RendererEntry): void {
+  if (!entry.addon) return;
+  const canvas = terminal.element?.querySelector<HTMLCanvasElement>('.xterm-screen canvas:not(.xterm-link-layer)');
+  entry.addon.dispose();
+  entry.addon = null;
+  // The canvas already holds a webgl2 context, so this returns it, never a new one.
+  canvas?.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
+}
+
+/** Free one context if at the cap: the longest-unshown terminal that is not on screen. */
+function makeRoomForWebgl(): void {
+  const live = [...managedTerminals].filter(([, entry]) => entry.addon);
+  if (live.length < MAX_WEBGL_TERMINALS) return;
+  // Panes are hidden by class, project shells by inline display. When every
+  // holder is on screen nothing is taken away, and Chromium's own limit applies.
+  const victim = live.find(([terminal]) => terminal.element?.closest('.hidden, [style*="display: none"]'));
+  if (!victim) return;
+  dropWebgl(...victim);
+  victim[1].parked = true;
+}
 
 /**
  * Picks the renderer for one terminal from the current preferences.
@@ -824,20 +940,22 @@ const managedTerminals = new Map<Terminal, RendererEntry>();
  */
 function syncTerminalRenderer(terminal: Terminal, entry: RendererEntry): void {
   if (domRendererForced() || appState.preferences.bidiTextEnabled) {
-    entry.addon?.dispose();
-    entry.addon = null;
+    dropWebgl(terminal, entry);
     return;
   }
 
-  if (entry.addon || entry.webglUnavailable) return;
+  if (entry.addon || entry.webglUnavailable || entry.parked) return;
+  makeRoomForWebgl();
   try {
     const addon = new WebglAddon();
     terminal.loadAddon(addon);
     // Context loss stays a one-way fallback: re-creating a WebGL context on a
     // terminal whose GPU context just died is how you lose the next one too.
     addon.onContextLoss(() => {
+      // Already dropped on purpose: that is not a failure.
+      if (entry.addon !== addon) return;
       addon.dispose();
-      if (entry.addon === addon) entry.addon = null;
+      entry.addon = null;
       entry.webglUnavailable = true;
     });
     entry.addon = addon;
@@ -846,16 +964,60 @@ function syncTerminalRenderer(terminal: Terminal, entry: RendererEntry): void {
   }
 }
 
+/** How often streaming output may re-arm xterm's scrollbar hide timer (which runs 500 ms). */
+export const SCROLLBAR_REVEAL_MS = 100;
+
+/**
+ * xterm reveals its overlay scrollbar on every scrolled line, and each reveal
+ * cancels and restarts the timer that hides it again: a clearTimeout and a
+ * setTimeout per line of CLI output. Once per `SCROLLBAR_REVEAL_MS` looks the
+ * same, because the bar stays up for 500 ms after the last reveal. Hover and
+ * drag keep working: they set their own flags, which stop the pending hide.
+ * ponytail: touches xterm internals (_core._viewport._scrollableElement._reveal), verified against @xterm/xterm 6.0.0, re-verify on upgrades. A missing internal leaves xterm as it was.
+ */
+export function throttleScrollbarReveal(terminal: Terminal): void {
+  // SAFETY: `_core` is xterm's runtime internal; every step is optional.
+  const scrollable = (terminal as unknown as {
+    _core?: { _viewport?: { _scrollableElement?: { _reveal?: () => void } } };
+  })._core?._viewport?._scrollableElement;
+  const reveal = scrollable?._reveal;
+  if (!scrollable || !reveal) return;
+  let last = -Infinity;
+  scrollable._reveal = () => {
+    const now = performance.now();
+    if (now - last < SCROLLBAR_REVEAL_MS) return;
+    last = now;
+    reveal.call(scrollable);
+  };
+}
+
 /** Call after terminal.open(). Registers the terminal and applies the preference. */
 export function initTerminalRenderer(terminal: Terminal): void {
-  const entry = managedTerminals.get(terminal) ?? { addon: null, webglUnavailable: false };
+  if (!managedTerminals.has(terminal)) throttleScrollbarReveal(terminal);
+  const entry = managedTerminals.get(terminal) ?? { addon: null, webglUnavailable: false, parked: false };
   managedTerminals.set(terminal, entry);
+  syncTerminalRenderer(terminal, entry);
+}
+
+/**
+ * Call when a terminal comes on screen: marks it the most recently shown and
+ * gives it a WebGL renderer again if `makeRoomForWebgl` took it. No-op before
+ * `initTerminalRenderer`.
+ */
+export function showTerminalRenderer(terminal: Terminal): void {
+  const entry = managedTerminals.get(terminal);
+  if (!entry) return;
+  // Map order is the recency order.
+  managedTerminals.delete(terminal);
+  managedTerminals.set(terminal, entry);
+  entry.parked = false;
   syncTerminalRenderer(terminal, entry);
 }
 
 /** Call before terminal.dispose() so a closed pane doesn't linger in the registry. */
 export function releaseTerminalRenderer(terminal: Terminal): void {
-  managedTerminals.get(terminal)?.addon?.dispose();
+  const entry = managedTerminals.get(terminal);
+  if (entry) dropWebgl(terminal, entry);
   managedTerminals.delete(terminal);
 }
 

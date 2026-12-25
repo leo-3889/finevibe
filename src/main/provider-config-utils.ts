@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { readDirSafe, readFileSafe, readJsonSafe } from './fs-utils';
 import { parseFrontmatter, parseFrontmatterContent } from './frontmatter';
-import type { Agent, McpServer, Skill } from '../shared/types';
+import type { Agent, Command, McpServer, Skill } from '../shared/types';
 
 export function readMcpServersFromJson(filePath: string, scope: 'user' | 'project'): McpServer[] {
   const json = readJsonSafe(filePath);
@@ -60,6 +60,27 @@ export function readSkillsFromDir(dirPath: string, scope: 'user' | 'project'): S
     });
   }
   return skills;
+}
+
+/**
+ * Read `.md` command/prompt-template files from a directory. The name is the
+ * frontmatter `name` or the basename without `.md`; the description is the
+ * frontmatter `description` (empty when absent).
+ */
+export function readCommandsFromDir(dirPath: string, scope: 'user' | 'project'): Command[] {
+  const commands: Command[] = [];
+  for (const file of readDirSafe(dirPath)) {
+    if (!file.endsWith('.md')) continue;
+    const filePath = path.join(dirPath, file);
+    const fm = parseFrontmatter(filePath);
+    commands.push({
+      name: fm.name || file.slice(0, -'.md'.length),
+      description: fm.description || '',
+      scope,
+      filePath,
+    });
+  }
+  return commands;
 }
 
 /**

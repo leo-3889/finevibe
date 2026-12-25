@@ -12,7 +12,10 @@ const listeners: CostChangeCallback[] = [];
 const COST_RE = /\$(\d+\.\d{2,})/g;
 
 export function setCostData(sessionId: string, rawData: CostData): void {
-  const { cost, context_window: ctx, model } = rawData;
+  // The status line JSON is the CLI's: before the first reply either part can be null.
+  const { model } = rawData;
+  const cost: Partial<CostData['cost']> = rawData.cost ?? {};
+  const ctx: Partial<CostData['context_window']> = rawData.context_window ?? {};
 
   const existing = costs.get(sessionId);
   const info: CostInfo = {
@@ -29,7 +32,10 @@ export function setCostData(sessionId: string, rawData: CostData): void {
   if (existing && existing.totalCostUsd === info.totalCostUsd
     && existing.totalInputTokens === info.totalInputTokens
     && existing.totalOutputTokens === info.totalOutputTokens
+    && existing.cacheReadTokens === info.cacheReadTokens
+    && existing.cacheCreationTokens === info.cacheCreationTokens
     && existing.totalDurationMs === info.totalDurationMs
+    && existing.totalApiDurationMs === info.totalApiDurationMs
     && existing.model === info.model) return;
 
   costs.set(sessionId, info);
@@ -139,6 +145,17 @@ export function onChange(callback: CostChangeCallback): () => void {
 /** Restore cost from persisted session data (used on startup, silent — no listeners notified) */
 export function restoreCost(sessionId: string, cost: CostInfo): void {
   costs.set(sessionId, cost);
+}
+
+/**
+ * OPEN-77: the one USD format for list rows (Sessions widgets, history panel,
+ * board cards): cents from $0.01 up, four decimals below a cent so a tiny
+ * non-zero spend never reads as $0.00. Detail views (inspector, status line)
+ * keep their own fixed four-decimal precision.
+ */
+export function formatUsd(n: number): string {
+  if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(2)}`;
 }
 
 export function formatTokens(n: number): string {

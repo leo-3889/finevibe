@@ -266,3 +266,47 @@ describe('projectRenderOrder', () => {
     expect(projects.map((p) => p.id)).toEqual(['a', 'b']);
   });
 });
+
+// OPEN-150: the rename guard in render(). The flags were cleared only by the
+// open input's own keydown/blur handlers, and removing a focused input from
+// the DOM fires neither - a detached input would freeze render() forever.
+// renameEditLive() is the decision the guard now makes on every repaint.
+describe('renameEditLive (OPEN-150)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  function stubSidebarDom(list: FakeElement) {
+    const doc = {
+      getElementById: (id: string) => (id === 'project-list' ? list : new FakeElement()),
+      createElement: () => new FakeElement(),
+      addEventListener: () => {},
+      body: new FakeElement(),
+    };
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('window', { finevibe: {} });
+  }
+
+  it('returns false when no rename is in progress', async () => {
+    stubSidebarDom(new FakeElement());
+    const { renameEditLive } = await import('./sidebar.js');
+    expect(renameEditLive(null, null)).toBe(false);
+  });
+
+  it('returns true while the flagged rename input is still connected', async () => {
+    const list = new FakeElement();
+    list.querySelector = ((sel: string) =>
+      (sel.includes('data-project-id="p1"') ? ({ connected: true } as unknown as Element) : null)) as FakeElement['querySelector'];
+    stubSidebarDom(list);
+    const { renameEditLive } = await import('./sidebar.js');
+    expect(renameEditLive('p1', null)).toBe(true);
+    expect(renameEditLive(null, 'f1')).toBe(false); // a folder id does not match the project selector
+  });
+
+  it('returns false once the input is detached, so render() may recover', async () => {
+    stubSidebarDom(new FakeElement()); // querySelector -> null: input gone
+    const { renameEditLive } = await import('./sidebar.js');
+    expect(renameEditLive('p1', null)).toBe(false);
+    expect(renameEditLive(null, 'f1')).toBe(false);
+  });
+});

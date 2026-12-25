@@ -5,6 +5,7 @@ import { ipcMain, BrowserWindow } from 'electron';
 import { getStatusLineScriptPath } from './hook-status';
 import { HOOK_MARKER, installHooksOnly, installStatusLine, getSupportedHookEvents } from './claude-cli';
 import { readJsonSafe, canonicalPath } from './fs-utils';
+import { hasIdeHook } from './hooks-utils';
 import { loadState, saveState } from './store';
 import { isWin } from './platform';
 import type { Preferences, SettingsValidationResult } from '../shared/types';
@@ -15,6 +16,10 @@ const LEGACY_STATUSLINE_RE = /[/\\]finevibe[/\\]statusline\.(sh|cmd)$/;
 const CANDIDATE_HOOK_EVENTS = [
   'SessionStart', 'UserPromptSubmit', 'PostToolUse',
   'PostToolUseFailure', 'Stop', 'StopFailure', 'PermissionRequest',
+  // OPEN-133: newer CLI hook events; getExpectedHookEvents' version filter
+  // drops them on CLIs that predate support (claude-hook-versions.ts gates
+  // both at 2.1.76), so old installs never see a reinstall loop.
+  'Elicitation', 'ElicitationResult',
 ];
 
 /**
@@ -113,12 +118,11 @@ export function validateSettings(configDir?: string): SettingsValidationResult {
   const detailEvents = expectedHookEvents ?? CANDIDATE_HOOK_EVENTS;
   let hooks: SettingsValidationResult['hooks'] = 'missing';
   const hookDetails: Record<string, boolean> = Object.fromEntries(detailEvents.map(e => [e, false]));
-  const existingHooks = settings.hooks as Record<string, Array<{ hooks?: Array<{ command?: string }> }>> | undefined;
+  const existingHooks = settings.hooks as Record<string, unknown> | undefined;
   if (expectedHookEvents && existingHooks) {
     let found = 0;
     for (const event of expectedHookEvents) {
-      const matchers = existingHooks[event];
-      const installed = matchers?.some(m => m.hooks?.some(h => h.command?.includes(HOOK_MARKER))) ?? false;
+      const installed = hasIdeHook(existingHooks[event], HOOK_MARKER);
       hookDetails[event] = installed;
       if (installed) found++;
     }
@@ -156,6 +160,19 @@ export function shouldWarnStatusLine(
     return false;
   }
   return true;
+}
+
+/**
+ * Whether a recorded decision is the user's Keep of `foreignCommand`. A
+ * declined record with no command freezes onto the current one, as the
+ * install gates do.
+ */
+export function isKeptStatusLine(
+  consent: 'granted' | 'declined' | null | undefined,
+  consentCommand: string | null | undefined,
+  foreignCommand: string | null | undefined,
+): boolean {
+  return consent === 'declined' && (!consentCommand || consentCommand === foreignCommand);
 }
 
 /** Default Claude config dir — the dir app boot and guardedInstall() own. */
@@ -491,6 +508,15 @@ function guardedProfileInstallUncached(configDir: string): void {
  */
 export function reinstallSettings(configDir?: string): void {
   installHooksOnly(configDir);
+
+  // OPEN-246: a Fix for broken hooks must not undo a Keep. No surface offers a
+  // statusLine Fix while the Keep stands, so this call can only be about hooks.
+  const { statusLine, foreignStatusLineCommand } = validateSettings(configDir);
+  if (statusLine === 'foreign') {
+    const { consent, command } = getDirConsent(loadState().preferences, configDir);
+    if (isKeptStatusLine(consent, command, foreignStatusLineCommand)) return;
+  }
+
   installStatusLine(configDir);
 
   if (isDefaultClaudeDir(configDir)) {

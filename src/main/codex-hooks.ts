@@ -4,7 +4,8 @@ import { homedir } from 'os';
 import { STATUS_DIR } from './hook-status';
 import { statusCmd as mkStatusCmd, captureSessionIdCmd as mkCaptureSessionIdCmd, installEventScript, wrapPythonHookCmd, installHookScripts } from './hook-commands';
 import { readFileSafe, readJsonSafe } from './fs-utils';
-import { cleanHooks, isIdeHook, type HookHandler, type HooksConfig } from './hooks-utils';
+import { cleanHooks, hasIdeHook, type HookHandler, type HooksConfig } from './hooks-utils';
+import { tomlTableHeader } from './toml-lines';
 import type { InspectorEventType, SettingsValidationResult } from '../shared/types';
 import { pyLiteral, STDIN_UTF8_GUARD } from '../shared/python';
 
@@ -37,8 +38,9 @@ function isCodexHooksFeatureEnabled(): boolean {
   let inFeatures = false;
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
-    if (/^\[.+\]$/.test(trimmed)) {
-      inFeatures = trimmed === '[features]';
+    const header = tomlTableHeader(line);
+    if (header !== null) {
+      inFeatures = header === 'features';
       continue;
     }
     if (inFeatures && /^codex_hooks\s*=\s*true/.test(trimmed)) {
@@ -65,11 +67,12 @@ function ensureCodexHooksFeatureFlag(): void {
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
-    if (trimmed === '[features]') {
+    const header = tomlTableHeader(lines[i]);
+    if (header === 'features') {
       featuresSectionIdx = i;
       continue;
     }
-    if (featuresSectionIdx !== -1 && /^\[.+\]$/.test(trimmed)) {
+    if (featuresSectionIdx !== -1 && header !== null) {
       break; // entered next section
     }
     if (featuresSectionIdx !== -1 && /^codex_hooks\s*=/.test(trimmed)) {
@@ -106,7 +109,7 @@ function removeCodexHooksFeatureFlag(): void {
   const lines = content.split('\n');
   let featuresSectionIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() === '[features]') {
+    if (tomlTableHeader(lines[i]) === 'features') {
       featuresSectionIdx = i;
       break;
     }
@@ -115,7 +118,7 @@ function removeCodexHooksFeatureFlag(): void {
 
   let nextSectionIdx = lines.length;
   for (let i = featuresSectionIdx + 1; i < lines.length; i++) {
-    if (/^\[.+\]$/.test(lines[i].trim())) {
+    if (tomlTableHeader(lines[i]) !== null) {
       nextSectionIdx = i;
       break;
     }
@@ -207,12 +210,12 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
 `;
     const scriptName = `codex_event_${hookEvent}.py`;
     installEventScript(scriptName, pyCode);
-    return wrapPythonHookCmd(scriptName, pyCode, CODEX_HOOK_MARKER);
+    return wrapPythonHookCmd(scriptName, CODEX_HOOK_MARKER);
   };
 
   // Status-changing events
   const ideEvents: Record<string, string> = {
-    SessionStart: 'waiting',
+    SessionStart: 'ready',
     UserPromptSubmit: 'working',
     PostToolUse: 'working',
     Stop: 'completed',
@@ -271,8 +274,7 @@ export function validateCodexHooks(): SettingsValidationResult {
   let found = 0;
 
   for (const event of EXPECTED_HOOK_EVENTS) {
-    const matchers = existingHooks[event];
-    const installed = matchers?.some(m => m.hooks?.some(h => isIdeHook(h, CODEX_HOOK_MARKER))) ?? false;
+    const installed = hasIdeHook(existingHooks[event], CODEX_HOOK_MARKER);
     hookDetails[event] = installed;
     if (installed) found++;
   }

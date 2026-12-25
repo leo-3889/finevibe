@@ -498,13 +498,8 @@ describe('project-terminal shell cap (C5R-05)', () => {
     querySelectorAll(): HTMLElement[] { return []; }
   }
   class ClickableFakeEl extends ChromeFakeEl {
-    listeners: Record<string, Array<() => void>> = {};
     textContent = '+';
     title = '';
-    addEventListener(type: string, cb: () => void): void {
-      if (!this.listeners[type]) this.listeners[type] = [];
-      this.listeners[type].push(cb);
-    }
   }
 
   let newBtn: ClickableFakeEl;
@@ -542,12 +537,12 @@ describe('project-terminal shell cap (C5R-05)', () => {
     (appState as any).projects = [(appState as any).activeProject];
     initProjectTerminal();
 
-    const clicks = newBtn.listeners['click'] ?? [];
+    const clicks = newBtn.listeners.get('click') ?? [];
     expect(clicks.length).toBe(1);
-    for (let i = 0; i < 50; i++) clicks[0]();
+    for (let i = 0; i < 50; i++) clicks[0]({});
     expect(newBtn.textContent).toBe('+'); // the 50th creation is allowed
 
-    clicks[0](); // the 51st
+    clicks[0]({}); // the 51st
     expect(newBtn.textContent).toBe('50');
     expect(String(newBtn.title)).toContain('Terminal limit reached');
   });

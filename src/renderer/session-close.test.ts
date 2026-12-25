@@ -56,7 +56,7 @@ import {
 beforeEach(() => {
   vi.clearAllMocks();
   uuidCounter = 0;
-  mockGetStatus.mockReturnValue('idle');
+  mockGetStatus.mockReturnValue('ready');
   mockShowsBackgroundWork.mockReturnValue(false);
   _resetForTesting();
 });
@@ -120,7 +120,7 @@ describe('background work', () => {
 });
 
 describe('closeSessionWithConfirm', () => {
-  it.each(['waiting', 'idle', 'completed'] as const)(
+  it.each(['waiting', 'ready', 'completed'] as const)(
     'closes directly when status is %s',
     (status) => {
       const { project, sessions } = seedProject(1);
@@ -215,7 +215,7 @@ describe('closeAllSessionsWithConfirm', () => {
   it('shows singular dialog when exactly one session is working', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[1].id ? 'working' : 'idle',
+      id === sessions[1].id ? 'working' : 'ready',
     );
 
     closeAllSessionsWithConfirm(project.id);
@@ -229,7 +229,7 @@ describe('closeAllSessionsWithConfirm', () => {
   it('shows singular dialog when exactly one session is awaiting input', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[2].id ? 'input' : 'idle',
+      id === sessions[2].id ? 'input' : 'ready',
     );
 
     closeAllSessionsWithConfirm(project.id);
@@ -260,7 +260,7 @@ describe('closeAllSessionsWithConfirm', () => {
     mockGetStatus.mockImplementation((id: string) => {
       if (id === sessions[0].id) return 'working';
       if (id === sessions[1].id) return 'input';
-      return 'idle';
+      return 'ready';
     });
 
     closeAllSessionsWithConfirm(project.id);
@@ -278,7 +278,7 @@ describe('closeOtherSessionsWithConfirm', () => {
     const { project, sessions } = seedProject(3);
     // Mark the kept session as working — should NOT trigger dialog
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'working' : 'idle',
+      id === sessions[0].id ? 'working' : 'ready',
     );
 
     closeOtherSessionsWithConfirm(project.id, sessions[0].id);
@@ -291,7 +291,7 @@ describe('closeOtherSessionsWithConfirm', () => {
   it('ignores input status on the kept session', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'input' : 'idle',
+      id === sessions[0].id ? 'input' : 'ready',
     );
 
     closeOtherSessionsWithConfirm(project.id, sessions[0].id);
@@ -303,7 +303,7 @@ describe('closeOtherSessionsWithConfirm', () => {
   it('prompts when a non-kept session is working', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[1].id ? 'working' : 'idle',
+      id === sessions[1].id ? 'working' : 'ready',
     );
 
     closeOtherSessionsWithConfirm(project.id, sessions[0].id);
@@ -316,7 +316,7 @@ describe('closeOtherSessionsWithConfirm', () => {
   it('prompts when a non-kept session is awaiting input', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[1].id ? 'input' : 'idle',
+      id === sessions[1].id ? 'input' : 'ready',
     );
 
     closeOtherSessionsWithConfirm(project.id, sessions[0].id);
@@ -331,7 +331,7 @@ describe('closeSessionsFromRightWithConfirm', () => {
   it('ignores a working session to the left of the anchor', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'working' : 'idle',
+      id === sessions[0].id ? 'working' : 'ready',
     );
 
     closeSessionsFromRightWithConfirm(project.id, sessions[1].id);
@@ -343,7 +343,7 @@ describe('closeSessionsFromRightWithConfirm', () => {
   it('prompts when a session to the right is working', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[2].id ? 'working' : 'idle',
+      id === sessions[2].id ? 'working' : 'ready',
     );
 
     closeSessionsFromRightWithConfirm(project.id, sessions[1].id);
@@ -356,7 +356,7 @@ describe('closeSessionsFromRightWithConfirm', () => {
   it('prompts when a session to the right is awaiting input', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[2].id ? 'input' : 'idle',
+      id === sessions[2].id ? 'input' : 'ready',
     );
 
     closeSessionsFromRightWithConfirm(project.id, sessions[1].id);
@@ -373,7 +373,7 @@ describe('confirmAppClose', () => {
     appState.addSession(projectA.id, 'A1');
     const projectB = appState.addProject('B', '/b');
     appState.addSession(projectB.id, 'B1');
-    mockGetStatus.mockReturnValue('idle');
+    mockGetStatus.mockReturnValue('ready');
     const onConfirm = vi.fn();
 
     confirmAppClose(onConfirm);
@@ -386,7 +386,7 @@ describe('confirmAppClose', () => {
     const { sessions } = seedProject(2);
     appState.setPreference('confirmCloseWorkingSession', false);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'working' : 'idle',
+      id === sessions[0].id ? 'working' : 'ready',
     );
     const onConfirm = vi.fn();
 
@@ -399,7 +399,7 @@ describe('confirmAppClose', () => {
   it('shows singular dialog when exactly one session is working', () => {
     const { sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[1].id ? 'working' : 'idle',
+      id === sessions[1].id ? 'working' : 'ready',
     );
     const onConfirm = vi.fn();
 
@@ -419,7 +419,7 @@ describe('confirmAppClose', () => {
   it('counts input status as active', () => {
     const { sessions } = seedProject(2);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'input' : 'idle',
+      id === sessions[0].id ? 'input' : 'ready',
     );
     const onConfirm = vi.fn();
 
@@ -441,7 +441,7 @@ describe('confirmAppClose', () => {
       if (id === a1.id) return 'working';
       if (id === b1.id) return 'working';
       if (id === b2.id) return 'input';
-      return 'idle';
+      return 'ready';
     });
     const onConfirm = vi.fn();
 
@@ -457,7 +457,7 @@ describe('confirmAppClose', () => {
   it('does not call onConfirm when user cancels (onConfirm never invoked on dialog)', () => {
     const { sessions } = seedProject(1);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'working' : 'idle',
+      id === sessions[0].id ? 'working' : 'ready',
     );
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
@@ -478,7 +478,7 @@ describe('closeSessionsFromLeftWithConfirm', () => {
   it('ignores a working session to the right of the anchor', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[2].id ? 'working' : 'idle',
+      id === sessions[2].id ? 'working' : 'ready',
     );
 
     closeSessionsFromLeftWithConfirm(project.id, sessions[1].id);
@@ -490,7 +490,7 @@ describe('closeSessionsFromLeftWithConfirm', () => {
   it('prompts when a session to the left is working', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'working' : 'idle',
+      id === sessions[0].id ? 'working' : 'ready',
     );
 
     closeSessionsFromLeftWithConfirm(project.id, sessions[1].id);
@@ -503,7 +503,7 @@ describe('closeSessionsFromLeftWithConfirm', () => {
   it('prompts when a session to the left is awaiting input', () => {
     const { project, sessions } = seedProject(3);
     mockGetStatus.mockImplementation((id: string) =>
-      id === sessions[0].id ? 'input' : 'idle',
+      id === sessions[0].id ? 'input' : 'ready',
     );
 
     closeSessionsFromLeftWithConfirm(project.id, sessions[1].id);
@@ -538,7 +538,7 @@ describe('needsCloseConfirmation', () => {
     appState.setPreference('confirmCloseWorkingSession', true);
     mockGetStatus.mockReturnValue('waiting');
     expect(needsCloseConfirmation(sessions[0].id)).toBe(false);
-    mockGetStatus.mockReturnValue('idle');
+    mockGetStatus.mockReturnValue('ready');
     expect(needsCloseConfirmation('never-started')).toBe(false);
   });
 });

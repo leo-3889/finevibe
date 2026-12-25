@@ -85,6 +85,15 @@ function keychainThrowsLike(code: string) {
   });
 }
 
+/** Drive execFileSync: every probe is KILLED by the 3 s timeout budget (OPEN-116).
+ *  A real execFileSync timeout error carries signal/killed; a genuine miss is a
+ *  non-zero exit with neither. */
+function keychainTimeouts() {
+  execFileSyncMock.mockImplementation(() => {
+    throw Object.assign(new Error('timeout: killed after 3000ms'), { killed: true, signal: 'SIGTERM' });
+  });
+}
+
 
 /** Seed the profile list the keychain probe iterates; the probe reads only
  * providerId/configDir, so a structural cast is enough for the store shape. */
@@ -199,6 +208,19 @@ describe('getKeychainIsolationStatus', () => {
     _resetForTesting();
     getClaudeVersionMock.mockReturnValue('2.1.159');
     expect(getKeychainIsolationStatus().status).toBe('unknown');
+  });
+
+  // OPEN-116: a timeout-killed probe proves nothing about absence. On an old
+  // version it must fall through to 'unknown' (never memoized) instead of
+  // caching a permanent 'unsupported' from one transient `security` hang.
+  it('does not memoize a permanent absent verdict derived from a timed-out probe', () => {
+    profilesWith([{ providerId: 'claude', configDir: '/work' }]);
+    keychainTimeouts();
+    getClaudeVersionMock.mockReturnValue(LAST_UNNAMESPACED_VERSION);
+    expect(getKeychainIsolationStatus().status).toBe('unknown');
+    // Uncached: a later healthy probe can still resolve the verdict.
+    keychainWith(new Set([svc('/work')]));
+    expect(getKeychainIsolationStatus().status).toBe('supported');
   });
 
   it('falls back to version detection when the profile store is unreadable', () => {
@@ -332,5 +354,22 @@ describe('getKeychainIsolationStatusAsync', () => {
     keychainWithAsync(new Set());
     getClaudeVersionAsyncMock.mockRejectedValue(new Error('probe exploded'));
     await expect(getKeychainIsolationStatusAsync()).resolves.toEqual({ status: 'unknown', version: null });
+  });
+
+  // OPEN-116 async lane: a timeout-killed probe must not memoize an
+  // 'unsupported' verdict even on an old version.
+  it('treats a timed-out keychain probe as unknown and memoizes nothing', async () => {
+    profilesWith([{ providerId: 'claude', configDir: '/work' }]);
+    execFileMock.mockImplementation(((
+      _bin: any, _args: any, _opts: any,
+      cb: (err: unknown, stdout?: string) => void,
+    ) => {
+      cb(Object.assign(new Error('timeout: killed after 3000ms'), { killed: true, signal: 'SIGTERM' }));
+    }) as never);
+    getClaudeVersionAsyncMock.mockResolvedValue(LAST_UNNAMESPACED_VERSION);
+    expect((await getKeychainIsolationStatusAsync()).status).toBe('unknown');
+    // Nothing memoized: a later healthy miss can still resolve to a verdict.
+    keychainWithAsync(new Set());
+    expect((await getKeychainIsolationStatusAsync()).status).toBe('unsupported');
   });
 });

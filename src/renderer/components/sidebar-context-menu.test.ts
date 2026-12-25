@@ -48,7 +48,7 @@ vi.mock('../session-activity.js', async (importOriginal) => {
   return { ...actual, onChange: vi.fn() };
 });
 vi.mock('../project-status.js', () => ({
-  getProjectStatus: () => 'idle',
+  getProjectStatus: () => 'stopped',
   projectInitial: (name: string) => name.charAt(0),
 }));
 vi.mock('../discussions-badge.js', () => ({

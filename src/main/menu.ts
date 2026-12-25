@@ -99,8 +99,10 @@ export function createAppMenu(debugMode = false): void {
         // (Select All is a visual no-op, undo/cut land in the textarea). An
         // empty accelerator keeps the label and the click action while
         // claiming no key; these five are the chords a focused PTY needs, and
-        // terminal-utils.ts routes them from there. Redo/pasteAndMatchStyle/
-        // Delete stay claimed: none is a byte a PTY expects.
+        // terminal-utils.ts routes them from there. Redo/pasteAndMatchStyle
+        // stay claimed (their defaults are not bytes a PTY expects), and
+        // Delete claims nothing under Electron 41: the delete role registers
+        // no accelerator, so it is a menu label + click action only.
         //
         // Ordinary inputs keep working: unregistering a MENU accelerator does
         // not disable Chromium's own editing commands. Cmd+C/V/X/Z/A in an

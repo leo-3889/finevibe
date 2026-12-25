@@ -39,7 +39,7 @@ export class CopilotProvider implements CliProvider {
       contextWindow: false,
       hookStatus: true,
       hookScope: 'project',
-      configReading: true,
+      mcpWritable: false,
       shiftEnterNewline: false,
       pendingPromptTrigger: 'startup-arg',
       planModeArg: '--mode plan',

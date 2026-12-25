@@ -70,6 +70,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File dev/perf/hold.ps1 -Ms 2500 -
 Writes no fixed temp paths — the only artifact is the caller-supplied `-Flag`
 sentinel, removed on release (guaranteed by a `finally`).
 
+### renderer-ab.js
+
+Paired A/B of two built renderers (`dist/renderer` copies) in an isolated Electron window. `renderer-ab-preload.js` stubs
+the backend, so it never touches user data, hooks or a CLI. Without a scenario it measures `init` and `fcp`; a scenario
+file is an async function body that returns numbers and drives the page through `window.__bench`.
+
+```
+node_modules/electron/dist/electron.exe dev/perf/renderer-ab.js <A> <B> [pairs] [scenario.js]
+```
+
+Call the Electron binary directly: on Windows `timeout npx electron` leaves the process behind. `BENCH_DEADLINE_S` is the
+hard stop, `BENCH_PROFILE=<file.cpuprofile>` profiles side B, `BENCH_CODECACHE=AB` serves with the V8 code cache. Frame
+pacing hides CPU savings: measure busy main-thread time, not wall time, in a scenario that waits for frames.
+
+### boot-probe-block.js
+
+Longest main-process stall caused by the launch probes (Claude hook gate, cold PATH lookup); see the header of the file.
+
 ## Periodic perf harnesses
 
 Rebuilt W2 harnesses (B4) run in CI via

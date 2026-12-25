@@ -293,6 +293,14 @@ describe('physical-key matching (non-Latin layouts)', () => {
     expect(goto1Calls).toBe(1);
   });
 
+  it('matches a shifted bracket binding: the key arrives as the shifted character', () => {
+    let next = 0;
+    manager.registerHandler('next-session', () => { next++; return true; });
+    expect(manager.matchEvent(new KeyboardEvent('keydown', keyInit({ key: '}', code: 'BracketRight', ctrlKey: true, shiftKey: true })))).toBe(true);
+    expect(next).toBe(1);
+    expect(manager.matchEvent(new KeyboardEvent('keydown', keyInit({ key: '}', code: 'BracketRight', ctrlKey: true })))).toBe(false);
+  });
+
   it('keeps symbol bindings on the e.key comparison', () => {
     // Ctrl+[ is a punctuation binding: it matches the typed '['
     // (Shift+4 on en-US produces e.key '[' with code 'Digit4'), and a
@@ -379,7 +387,10 @@ describe('setOverride mac-menu collision warning (row 117)', () => {
   it('warns for the role-default chords the mac menu keeps (Quit/Redo/…)', async () => {
     const manager = await macManager();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    for (const keys of ['CmdOrCtrl+Q', 'CmdOrCtrl+H', 'CmdOrCtrl+M', 'CmdOrCtrl+Shift+Z', 'CmdOrCtrl+Shift+V', 'CmdOrCtrl+Backspace']) {
+    // OPEN-151: verified against the installed Electron 41.1.0 role table -
+    // hideOthers is Command+Alt+H, pasteAndMatchStyle is Cmd+Option+Shift+V
+    // on mac (eventToAccelerator spelling: Shift before Alt).
+    for (const keys of ['CmdOrCtrl+Q', 'CmdOrCtrl+H', 'CmdOrCtrl+Alt+H', 'CmdOrCtrl+M', 'CmdOrCtrl+Shift+Z', 'CmdOrCtrl+Shift+Alt+V']) {
       manager.setOverride('goto-line', keys);
     }
     expect(warn).toHaveBeenCalledTimes(6);
@@ -404,7 +415,39 @@ describe('setOverride mac-menu collision warning (row 117)', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     // CmdOrCtrl+Shift+E is unclaimed on mac, and on win/linux menu.ts
     // registers no accelerators at all (their menu test pins that).
+    // OPEN-151: Cmd+Backspace is also unclaimed - the Electron 41 `delete`
+    // role carries no accelerator, so the mirror must not warn on it.
     manager.setOverride('close-session', 'CmdOrCtrl+Shift+E');
+    manager.setOverride('close-session', 'CmdOrCtrl+Backspace');
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+});
+
+// OPEN-142: two overrides on the same chord - matchEvent's registration order
+// decides the winner, so the other binding silently never fires. setOverride
+// must make the conflict visible instead.
+describe('setOverride duplicate-key warning (OPEN-142)', () => {
+  let manager: ShortcutManager;
+
+  beforeEach(() => {
+    manager = new ShortcutManager();
+    appState.preferences.keybindings = {};
+  });
+
+  it('warns when the key duplicates another id override', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    appState.preferences.keybindings = { 'close-session': 'CmdOrCtrl+Shift+X' };
+    manager.setOverride('goto-line', 'CmdOrCtrl+Shift+X');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('close-session');
+    warn.mockRestore();
+  });
+
+  it('stays silent when rebinding the same id to its own key', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    appState.preferences.keybindings = { 'close-session': 'CmdOrCtrl+Shift+X' };
+    manager.setOverride('close-session', 'CmdOrCtrl+Shift+X');
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
   });

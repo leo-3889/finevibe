@@ -12,6 +12,10 @@ export function initSettingsGuard(): void {
 
   window.finevibe.settings.onConflictDialog((data) => {
     showStatusLineConflictModal(data.foreignCommand).then((choice) => {
+      // Main has one reply channel for every open prompt and records any answer
+      // but 'replace' as a declined consent. A superseded prompt sends nothing:
+      // the answer to the prompt that replaced it settles both.
+      if (choice === 'dismissed') return;
       window.finevibe.settings.respondConflictDialog(choice);
     });
   });

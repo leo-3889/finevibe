@@ -3,9 +3,10 @@ import { isSpawnRejectedExitReason } from '../shared/constants.js';
 import { initSidebar, promptNewProject } from './components/sidebar.js';
 import { initTabBar } from './components/tab-bar/index.js';
 import { initSplitLayout } from './components/split-layout.js';
+import { startStarredTabPreload } from './components/tab-preload.js';
 import { initKeybindings } from './keybindings.js';
 import { handlePtyData, destroyTerminal, updateCostDisplay, updateContextDisplay, applyThemeToAllTerminals, refreshCostDisplays, rateLimitAccountKey } from './components/terminal-pane.js';
-import { setHookStatus, notifyInterrupt, noteInspectorEvents, setBackgroundTasks } from './session-activity.js';
+import { setHookStatus, notifyInterrupt, noteInspectorEvents, setBackgroundTasks, noteSessionActivity } from './session-activity.js';
 import { parseCost, setCostData, onChange as onCostChange } from './session-cost.js';
 import { applyCliSessionName } from './session-title.js';
 import { setContextData, onChange as onContextChange } from './session-context.js';
@@ -13,11 +14,11 @@ import { setRateLimits, onChange as onRateLimitsChange } from './account-rate-li
 import { initNotificationSound } from './notification-sound.js';
 import { initNotificationDesktop } from './notification-desktop.js';
 import { init as initSessionUnread } from './session-unread.js';
-import { init as initGithubUnread } from './github-unread.js';
 import { initProjectTerminal, handleShellPtyData, handleShellPtyExit, isShellSessionId, applyThemeToAllShells } from './components/project-terminal.js';
 import { syncTerminalRenderers } from './components/terminal-utils.js';
 import { startPolling as startGitPolling } from './git-status.js';
 import { initDebugPanel, logDebugEvent } from './components/debug-panel.js';
+import { rlog } from './log.js';
 import { initGitPanel } from './components/git-panel.js';
 import { initActiveSessions } from './components/active-sessions-panel.js';
 import { initUpdateBanner } from './components/update-banner.js';
@@ -69,9 +70,9 @@ import { confirmAppClose } from './session-close.js';
 // Renderer crash capture (architecture audit 2026-10-28, P2; row 16 closed the
 // import-time gap). Main deliberately installs no uncaughtException handler; the
 // renderer had NO capture at all, so an uncaught error left a dead UI with no
-// trace. `console.error` is the transport: main tees the renderer console into
-// <logs>/finevibe.log, and the debug ring keeps it readable in-app
-// (Ctrl+Shift+D). The wiring below covers runtime; import-evaluation crashes
+// trace. `rlog` is the transport: it keeps the console line and ships the same
+// text to main (`log:write`) for <logs>/finevibe.log, and the debug ring keeps
+// it readable in-app (Ctrl+Shift+D). The wiring below covers runtime; import-evaluation crashes
 // (this module's imports throwing, before any listener here exists) are caught
 // by the nonce'd inline script app-scheme injects into the served index.html,
 // and drained below into the same transport.
@@ -79,7 +80,7 @@ let rendererErrorsReported = 0;
 function reportRendererError(kind: string, detail: string): void {
   // A render loop throwing every frame must not flood the log file.
   if (rendererErrorsReported++ >= 5) return;
-  console.error(`[renderer:${kind}] ${detail}`);
+  rlog('error', `[renderer:${kind}] ${detail}`);
   logDebugEvent('rendererError', detail);
 }
 for (const entry of drainEarlyCrashes()) reportRendererError('early', entry);
@@ -198,6 +199,9 @@ async function main(): Promise<void> {
       handlePtyData(sessionId, data);
       parseCost(sessionId, data);
       scanInterrupted(sessionId, data);
+      // Live CLI output (spinner redraws included): keeps the Stop:working
+      // completion backstop from firing mid-turn (see session-activity.ts).
+      noteSessionActivity(sessionId);
       // Forward to P2P share if active
       if (isSharing(sessionId)) {
         forwardPtyData(sessionId, data);
@@ -320,7 +324,6 @@ async function main(): Promise<void> {
 
   // Initialize components
   initSessionUnread();
-  initGithubUnread();
   initSidebar();
   initTabBar();
   initSplitLayout();
@@ -385,6 +388,7 @@ async function main(): Promise<void> {
 
   // Load persisted state
   await appState.load();
+  if (appState.loadFailed) window.alert(t('common.stateLoadFailed'));
 
 // A trailing throttled persist (state.ts) may be armed at renderer unload;
 // write it out before the renderer dies. This is the guarantee for
@@ -484,6 +488,28 @@ window.addEventListener('beforeunload', () => appState.flushPersistSync());
   // the renderer's timeOrigin, i.e. script start) so a slow launch reads
   // main-side and renderer-side cost in one stream.
   window.finevibe.perf.reportBoot(Math.round(performance.now()));
+  // Background preload of restored CLI tabs in starred projects; the queue
+  // allows at most two loads at once and stays off the boot critical path.
+  startStarredTabPreload();
+
+  // OPEN-28 prereq: the one true paint number. `buffered: true` also catches
+  // FCP when it fired before this module ran (a normal case for an instant
+  // paint); it is reported once and the observer is disconnected.
+  try {
+    const paintObserver = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.name === 'first-contentful-paint') {
+          window.finevibe.perf.reportPaint(Math.round(entry.startTime));
+          paintObserver.disconnect();
+          return;
+        }
+      }
+    });
+    paintObserver.observe({ type: 'paint', buffered: true });
+  } catch {
+    // Paint entries unsupported in this webview - the parse+init echo above
+    // stays the only renderer number; never let measurement kill boot.
+  }
 }
 
 /**

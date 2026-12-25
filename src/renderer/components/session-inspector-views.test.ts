@@ -52,7 +52,14 @@ function container(): HTMLElement {
 }
 
 function rows(el: HTMLElement): string[] {
-  return [...el.querySelectorAll('tbody tr')].map((tr) => tr.textContent!.replace(/\s+/g, ' ').trim());
+  // Per-cell join: renderCosts builds its rows with textContent (no
+  // inter-cell whitespace text nodes), renderTools still uses an innerHTML
+  // template (whitespace collapses to one space per cell boundary).
+  return [...el.querySelectorAll('tbody tr')].map((tr) =>
+    [...tr.querySelectorAll('td')]
+      .map((td) => (td.textContent ?? '').replace(/\s+/g, ' ').trim())
+      .join(' '),
+  );
 }
 
 beforeEach(() => {

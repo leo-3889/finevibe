@@ -98,3 +98,32 @@ export function _setIoForTesting(overrides: Partial<typeof io> | null): void {
   enabled = false;
   wrapped = false;
 }
+
+/** @internal Idempotence guard for {@link installUnhandledRejectionGuard}. */
+let rejectionGuardInstalled = false;
+
+/**
+ * OPEN-43: the main process's last-resort net. A promise rejection nobody
+ * awaits used to reach Electron's default (crash dialog, app keeps running
+ * in a broken state) without a line on disk. This handler is LOGGING-ONLY:
+ * it writes the reason and stack through the throttled console — the same
+ * tee that lands in `<logs>/finevibe.log` — and does not exit, because a
+ * rejection has already lost its caller and there is no state to recover.
+ *
+ * `uncaughtException` deliberately keeps its fatal Electron semantics (owner
+ * decision recorded in OPEN-43): a synchronous throw means the main process
+ * state is unknown, and every PTY dies with it anyway — a dialog plus the
+ * quit cleanup is the honest outcome. Idempotent per module instance: repeat
+ * installs add no second listener (under VITEST each test file's fresh
+ * module instance adds one; production has a single instance).
+ */
+export function installUnhandledRejectionGuard(): void {
+  if (rejectionGuardInstalled) return;
+  rejectionGuardInstalled = true;
+  process.on('unhandledRejection', (reason) => {
+    const detail = reason instanceof Error
+      ? (reason.stack ?? `${reason.name}: ${reason.message}`)
+      : String(reason);
+    console.error('[unhandledRejection]', detail);
+  });
+}

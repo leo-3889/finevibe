@@ -45,6 +45,9 @@ function buildTeamShell(): HTMLElement {
   title.className = 'team-title';
   title.textContent = t('team.title');
 
+  const defaultEl = document.createElement('span');
+  defaultEl.className = 'team-header-default';
+
   const actions = document.createElement('div');
   actions.className = 'team-header-actions';
 
@@ -62,6 +65,7 @@ function buildTeamShell(): HTMLElement {
   actions.appendChild(addBtn);
 
   header.appendChild(title);
+  header.appendChild(defaultEl);
   header.appendChild(actions);
 
   const grid = document.createElement('div');
@@ -91,6 +95,14 @@ export function renderTeam(target?: HTMLElement): void {
   const project = appState.activeProject;
   const projectId = project?.id;
   const members = appState.getTeamMembers();
+
+  const defaultEl = teamEl.querySelector('.team-header-default') as HTMLElement | null;
+  if (defaultEl) {
+    const defaultMember = project ? appState.getProjectDefaultPersonaMember(project.id) : undefined;
+    defaultEl.textContent = defaultMember
+      ? t('team.header.defaultPersona', { name: defaultMember.name })
+      : t('team.header.defaultNone');
+  }
 
   if (!projectId) {
     const empty = document.createElement('div');

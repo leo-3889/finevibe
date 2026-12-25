@@ -14,14 +14,11 @@ import {
   setSearchQuery, getSearchQuery, toggleTagFilter, isTagFilterActive,
   hasActiveFilters, getFilteredTasks, onFilterChange, getActiveTagFilters,
 } from '../../board-filter.js';
-import { onChange as onStatusChange, STATUS_GLYPH } from '../../session-activity.js';
-import { onChange as onCostChange, getCost } from '../../session-cost.js';
-import { onChange as onContextChange, getContext } from '../../session-context.js';
-import { statusLabel, updateMetricsRow } from './board-card.js';
+import { onChange as onStatusChange } from '../../session-activity.js';
+import { onChange as onCostChange } from '../../session-cost.js';
+import { onChange as onContextChange } from '../../session-context.js';
+import { patchCardMetrics, patchCardStatus } from './board-card.js';
 import { rlog } from '../../log.js';
-
-const svgIcon = (inner: string): string =>
-  `<svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
 
 // C5G-07: one board view per visible kanban pane, keyed by the pane element.
 // The singleton this replaces was re-parented by renderBoard() into the ACTIVE
@@ -47,6 +44,11 @@ const viewInstances = new Map<HTMLElement, BoardViewInstance>();
 // visible pane.
 let pendingRender = false;
 let offDragEnd: (() => void) | null = null;
+// OPEN-209: initBoard's subscriptions are teardown-bound, not one-shot. A second
+// initBoard() (app re-init, or a test harness re-initializing after
+// _resetForTesting cleared the listener registry) must not stack duplicate
+// handlers on the same channels — unsubscribe the previous generation first.
+let boardTeardowns: Array<() => void> = [];
 
 function isKanbanActive(): boolean {
   const project = appState.activeProject;
@@ -56,56 +58,43 @@ function isKanbanActive(): boolean {
 }
 
 export function initBoard(): void {
-  appState.on('board-changed', () => {
+  for (const off of boardTeardowns) off();
+  boardTeardowns = [];
+  boardTeardowns.push(appState.on('board-changed', () => {
     if (isKanbanActive()) renderBoard();
-  });
-  appState.on('project-changed', () => {
+  }));
+  boardTeardowns.push(appState.on('project-changed', () => {
     if (isKanbanActive()) renderBoard();
-  });
+  }));
   if (offDragEnd) offDragEnd();
   offDragEnd = addDragEndCallback(() => {
     if (pendingRender) renderBoard();
   });
-  onFilterChange(() => {
+  boardTeardowns.push(onFilterChange(() => {
     if (isKanbanActive()) renderBoard();
-  });
-  onStatusChange((sessionId, status) => {
+  }));
+  boardTeardowns.push(onStatusChange((sessionId, status) => {
     // C5G-07: a session card lives in exactly one pane's root (session ids are
     // global), so patch the first root that has it.
     for (const { root } of viewInstances.values()) {
-      const dot = root.querySelector(
-        `.card-status-dot[data-session-id="${sessionId}"]`,
-      ) as HTMLElement | null;
-      if (!dot) continue;
-      dot.className = `card-status-dot ${status}`;
-      dot.textContent = STATUS_GLYPH[status];
-      const labelNode = dot.parentElement?.lastChild;
-      if (labelNode && labelNode.nodeType === Node.TEXT_NODE) {
-        labelNode.textContent = statusLabel(status);
-      }
-      return;
+      if (patchCardStatus(root, sessionId, status)) return;
     }
-  });
+  }));
   const refreshMetrics = (sessionId: string): void => {
     for (const { root } of viewInstances.values()) {
-      const row = root.querySelector(
-        `.board-card-metrics[data-session-id="${sessionId}"]`,
-      ) as HTMLElement | null;
-      if (!row) continue;
-      updateMetricsRow(row, getCost(sessionId), getContext(sessionId));
-      return;
+      if (patchCardMetrics(root, sessionId)) return;
     }
   };
-  onCostChange(refreshMetrics);
-  onContextChange(refreshMetrics);
+  boardTeardowns.push(onCostChange(refreshMetrics));
+  boardTeardowns.push(onContextChange(refreshMetrics));
 
   let lastMetricsPref = appState.preferences.boardCardMetrics ?? true;
-  appState.on('preferences-changed', () => {
+  boardTeardowns.push(appState.on('preferences-changed', () => {
     const cur = appState.preferences.boardCardMetrics ?? true;
     if (cur === lastMetricsPref) return;
     lastMetricsPref = cur;
     if (isKanbanActive()) renderBoard();
-  });
+  }));
 }
 
 function createBoardView(): HTMLElement {
@@ -142,7 +131,12 @@ function createBoardView(): HTMLElement {
   settingsBtn.textContent = '\u2699';
   settingsBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    showBoardSettingsMenu(e.clientX, e.clientY);
+    // OPEN-208: the gear belongs to ONE pane's board. Resolve that pane's
+    // project from the DOM (the root is appended directly to the pane) instead
+    // of letting the menu mutate whichever project happens to be active.
+    const pane = settingsBtn.closest('.board-view')?.parentElement ?? null;
+    const projectId = pane ? getKanbanProjectIdForElement(pane) ?? undefined : undefined;
+    showBoardSettingsMenu(e.clientX, e.clientY, projectId);
   });
 
   titleGroup.appendChild(settingsBtn);
@@ -198,8 +192,40 @@ function createBoardView(): HTMLElement {
 
   const addBtn = document.createElement('button');
   addBtn.className = 'btn-primary';
-  addBtn.innerHTML = `${svgIcon('<line x1="7" y1="2.5" x2="7" y2="11.5"/><line x1="2.5" y1="7" x2="11.5" y2="7"/>')}<span>${t('board.newTaskButton')}</span>`;
-  addBtn.addEventListener('click', () => showTaskModal('create'));
+  // Built with createElementNS — no innerHTML sink (row 31 idiom).
+  {
+    const NS = 'http://www.w3.org/2000/svg';
+    const glyph = document.createElementNS(NS, 'svg');
+    glyph.setAttribute('viewBox', '0 0 14 14');
+    glyph.setAttribute('width', '14');
+    glyph.setAttribute('height', '14');
+    glyph.setAttribute('fill', 'none');
+    glyph.setAttribute('stroke', 'currentColor');
+    glyph.setAttribute('stroke-width', '1.5');
+    glyph.setAttribute('stroke-linecap', 'round');
+    glyph.setAttribute('stroke-linejoin', 'round');
+    const vertical = document.createElementNS(NS, 'line');
+    vertical.setAttribute('x1', '7');
+    vertical.setAttribute('y1', '2.5');
+    vertical.setAttribute('x2', '7');
+    vertical.setAttribute('y2', '11.5');
+    const horizontal = document.createElementNS(NS, 'line');
+    horizontal.setAttribute('x1', '2.5');
+    horizontal.setAttribute('y1', '7');
+    horizontal.setAttribute('x2', '11.5');
+    horizontal.setAttribute('y2', '7');
+    glyph.append(vertical, horizontal);
+    const label = document.createElement('span');
+    label.textContent = t('board.newTaskButton');
+    addBtn.append(glyph, label);
+  }
+  addBtn.addEventListener('click', () => {
+    // OPEN-208: same pane-resolution as the settings gear — this button lives
+    // in ONE pane's header, so the create modal must write THAT project's board.
+    const pane = addBtn.closest('.board-view')?.parentElement ?? null;
+    const projectId = pane ? getKanbanProjectIdForElement(pane) ?? undefined : undefined;
+    showTaskModal('create', undefined, undefined, undefined, projectId);
+  });
 
   actions.appendChild(searchWrap);
   actions.appendChild(addBtn);
@@ -273,7 +299,7 @@ function renderPaneBoard(pane: HTMLElement): void {
   columnsContainer.innerHTML = '';
 
   const tagRow = instance.root.querySelector('.board-tag-row') as HTMLElement;
-  if (tagRow) renderTagRow(tagRow, board);
+  if (tagRow) renderTagRow(tagRow, board, projectId);
 
   const sortedColumns = [...board.columns].sort((a, b) => a.order - b.order);
   const tasks = board.tasks;
@@ -283,7 +309,7 @@ function renderPaneBoard(pane: HTMLElement): void {
       .filter(t => t.columnId === column.id)
       .sort((a, b) => a.order - b.order);
     const filteredTasks = getFilteredTasks(allColumnTasks);
-    const colEl = createColumnElement(column, filteredTasks, allColumnTasks.length);
+    const colEl = createColumnElement(column, filteredTasks, allColumnTasks.length, projectId);
     columnsContainer.appendChild(colEl);
   }
 
@@ -313,10 +339,10 @@ function textHash(text: string): number {
 // live WITHOUT an id change (▶ on a task already in Active) kept the
 // id-based key equal, so the card never rebuilt — and the status dot's DOM
 // does not exist on a never-live card, so the targeted status patch cannot
-// create it. The bucket flips only on idle↔live↔done transitions (a few per
+// create it. The bucket flips only on stopped↔live↔done transitions (a few per
 // session life), keeping rebuilds rare; per-tick status TEXT/cost updates
 // keep riding the cheap patch path inside a live card.
-const STATUS_BUCKET: Record<string, string> = { working: 'L', waiting: 'L', input: 'L', completed: 'D', idle: 'I' };
+const STATUS_BUCKET: Record<string, string> = { ready: 'L', working: 'L', waiting: 'L', input: 'L', completed: 'D' };
 function statusBucket(sessionId: string | undefined): string {
   return sessionId ? STATUS_BUCKET[getStatus(sessionId)] ?? '' : '';
 }
@@ -355,8 +381,8 @@ export function hideBoardView(): void {
 /**
  * C2R-16: drop every pane instance, so the per-tick status/cost/context
  * patches above stop scanning — and retaining — detached trees. renderBoard()
- * rebuilds on demand (exported key: C2R-15, reused by the project-tab kanban
- * widget). Full reset for tests and global teardown; pane teardown uses
+ * rebuilds on demand (exported key: C2R-15, reused by the standalone Kanban
+ * pane). Full reset for tests and global teardown; pane teardown uses
  * resetBoardViewIf().
  */
 export function resetBoardView(): void {
@@ -383,18 +409,21 @@ export function resetBoardViewIf(paneEl: HTMLElement): void {
  * A checked item is a `\u2713 ` prefix — MenuOption has no checked state, and the
  * tag-color menu already spells selection in the label. The gate is inert without
  * an enabled project lead, so the item is disabled + says what to enable first.
- * Operates on `getBoard()` (the active project's board) — the same resolution the
- * column/tag context menus already use. */
-export function showBoardSettingsMenu(x: number, y: number): void {
-  const board = getBoard();
+ * Operates on the pane's own board (`getBoard(projectId)`, OPEN-208) — the same
+ * resolution the column/tag context menus use. */
+export function showBoardSettingsMenu(x: number, y: number, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   const gated = board.leadGate === true;
-  const leadReady = appState.activeProject?.lead?.enabled === true;
+  // The gate is only meaningful for the board it belongs to: check THAT
+  // project's lead, not the active project's.
+  const project = projectId ? appState.projects.find(p => p.id === projectId) : appState.activeProject;
+  const leadReady = project?.lead?.enabled === true;
   const label = gated ? `\u2713 ${t('board.settings.leadGate')}` : t('board.settings.leadGate');
   showContextMenu(x, y, [
     {
       label: leadReady ? label : t('board.settings.leadGateNeedsLead'),
-      action: () => setLeadGate(!gated),
+      action: () => setLeadGate(!gated, projectId),
       disabled: !leadReady,
     },
   ]);
@@ -409,7 +438,7 @@ function activeKanbanContainer(): HTMLElement | null {
   return instance?.element ?? null;
 }
 
-function renderTagRow(container: HTMLElement, board: BoardData): void {
+function renderTagRow(container: HTMLElement, board: BoardData, projectId?: string): void {
   container.innerHTML = '';
   container.style.display = '';
 
@@ -427,7 +456,7 @@ function renderTagRow(container: HTMLElement, board: BoardData): void {
     const tags = board.tags;
 
     for (let i = 0; i < Math.min(tags.length, MAX_VISIBLE); i++) {
-      const pill = createTagRowPill(tags[i]);
+      const pill = createTagRowPill(tags[i], projectId);
       pillsContainer.appendChild(pill);
     }
 
@@ -447,7 +476,7 @@ function renderTagRow(container: HTMLElement, board: BoardData): void {
         } else {
           moreBtn.remove();
           for (let i = MAX_VISIBLE; i < tags.length; i++) {
-            pillsContainer.appendChild(createTagRowPill(tags[i]));
+            pillsContainer.appendChild(createTagRowPill(tags[i], projectId));
           }
           pillsContainer.appendChild(moreBtn);
           moreBtn.textContent = t('board.tagsShowLess');
@@ -464,7 +493,7 @@ function renderTagRow(container: HTMLElement, board: BoardData): void {
     addBtn.className = 'board-tag-row-add';
     addBtn.textContent = t('board.addTagButtonLabel');
     addBtn.title = t('board.addTagTooltip');
-    addBtn.addEventListener('click', () => showInlineTagInput(container));
+    addBtn.addEventListener('click', () => showInlineTagInput(container, projectId));
     container.appendChild(addBtn);
   }
 
@@ -479,7 +508,7 @@ function renderTagRow(container: HTMLElement, board: BoardData): void {
   }
 }
 
-function createTagRowPill(tag: TagDefinition): HTMLElement {
+function createTagRowPill(tag: TagDefinition, projectId?: string): HTMLElement {
   const pill = document.createElement('span');
   pill.className = 'tag-pill tag-pill-header';
   pill.dataset.color = tag.color;
@@ -500,7 +529,7 @@ function createTagRowPill(tag: TagDefinition): HTMLElement {
 
     const colorItems = TAG_COLORS.map(color => ({
       label: t('board.tagColorOption', { color }),
-      action: () => updateTagColor(tag.name, color),
+      action: () => updateTagColor(tag.name, color, projectId),
       disabled: color === tag.color,
     }));
 
@@ -511,11 +540,11 @@ function createTagRowPill(tag: TagDefinition): HTMLElement {
         label: t('contextMenu.board.deleteTag'),
         danger: true,
         action: () => {
-          const count = getTagCount(tag.name);
+          const count = getTagCount(tag.name, projectId);
           const msg = count > 0
             ? t('board.deleteTagConfirmWithTasks', { name: tag.name, count })
             : t('board.deleteTagConfirmEmpty', { name: tag.name });
-          showConfirmModal(t('board.deleteTagConfirmTitle'), msg, () => removeTag(tag.name));
+          showConfirmModal(t('board.deleteTagConfirmTitle'), msg, () => removeTag(tag.name, projectId));
         },
       },
     ]);
@@ -524,7 +553,7 @@ function createTagRowPill(tag: TagDefinition): HTMLElement {
   return pill;
 }
 
-function showInlineTagInput(container: HTMLElement): void {
+function showInlineTagInput(container: HTMLElement, projectId?: string): void {
   const existing = container.querySelector('.board-tag-row-input');
   if (existing) { (existing as HTMLInputElement).focus(); return; }
 
@@ -541,9 +570,13 @@ function showInlineTagInput(container: HTMLElement): void {
   let committed = false;
 
   const commit = () => {
-    committed = true;
     const name = input.value.trim();
-    if (name) addTag(name);
+    // addTag redraws the board, so the flag has to be up before the call.
+    committed = true;
+    if (name && !addTag(name, undefined, projectId)) {
+      committed = false; // the palette is full: keep what was typed
+      return;
+    }
     input.remove();
   };
 

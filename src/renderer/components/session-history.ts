@@ -1,9 +1,12 @@
 import { appState, ArchivedSession, ProjectRecord, TranscriptMissingPayload } from '../state.js';
+import { isResumableHistoryRow } from '../state/session-archive.js';
 import { loadProviderAvailability } from '../provider-availability.js';
+import { formatUsd } from '../session-cost.js';
 import { buildResumeWithProviderItems } from './resume-with-provider-menu.js';
 import { showConfirmDialog } from './modal.js';
 import { getLocale, onLocaleChange, t } from '../i18n.js';
 import type { ProviderId } from '../../shared/types.js';
+import { getProjectTool, getProjectToolName, isToolRow } from './project-tab/project-tool.js';
 
 const MAX_VISIBLE = 50;
 const PROVIDER_LABELS: Record<string, string> = {
@@ -23,6 +26,8 @@ interface ProjectFilterState {
 
 const filterStateByProject = new Map<string, ProjectFilterState>();
 const activePanels = new Map<string, Map<string, HTMLElement>>();
+/** The coding tool each project's panels were last rendered for (bounded by clearProjectState). */
+const renderedTool = new Map<string, ProviderId>();
 const DEFAULT_INSTANCE_KEY = 'sidebar';
 
 let historyContextMenu: HTMLElement | null = null;
@@ -175,18 +180,21 @@ export function initSessionHistory(): void {
   listenersAttached = true;
 
   appState.on('history-changed', rerenderAll);
-  // The state layer marks a row unresumable when its transcript probe comes
-  // back empty (the row survives instead of the old silent delete); say why.
-  // The row itself re-renders via the history-changed emit that accompanies it.
+  // The panel is scoped to the project's coding tool: a change of the
+  // project's tool, or of the global default it falls back to, re-filters
+  // live. Only projects whose resolved tool changed re-render (a re-render
+  // drops the search field's focus).
+  appState.on('project-changed', rescopeAll);
+  appState.on('preferences-changed', rescopeAll);
+  // The state layer removes a row when its transcript probe comes back empty
+  // (it cannot be resumed); say why, naming the row from the payload because
+  // it is already gone from sessionHistory by the time this handler runs.
   appState.on('transcript-missing', (data) => {
     const payload = data as TranscriptMissingPayload | undefined;
-    const project = payload ? appState.projects.find((p) => p.id === payload.projectId) : undefined;
-    const archived = payload && project
-      ? project.sessionHistory?.find((a) => a.id === payload.archivedId)
-      : undefined;
+    const name = payload?.name;
     showHistoryToast(
-      archived
-        ? t('session.history.transcriptMissingToast', { name: archived.name })
+      name
+        ? t('session.history.transcriptMissingToast', { name })
         : t('session.history.transcriptMissing'),
     );
   });
@@ -194,6 +202,17 @@ export function initSessionHistory(): void {
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('click', hideHistoryContextMenu);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideHistoryContextMenu(); });
+  }
+}
+
+function rescopeAll(): void {
+  for (const [projectId, panels] of activePanels) {
+    if (renderedTool.get(projectId) === getProjectTool(projectId)) continue;
+    const project = appState.projects.find(p => p.id === projectId);
+    if (!project) continue;
+    for (const [instanceKey, container] of panels) {
+      renderSessionHistory(project, container, instanceKey);
+    }
   }
 }
 
@@ -219,7 +238,14 @@ export function renderSessionHistory(
   }
   panels.set(instanceKey, container);
 
-  const history = appState.getSessionHistory(project.id);
+  // Scoped to the project's coding tool: other tools' rows are hidden (never
+  // deleted) and counted; they show again when the project switches back.
+  const tool = getProjectTool(project.id);
+  const toolName = getProjectToolName(project.id);
+  renderedTool.set(project.id, tool);
+  const all = appState.getSessionHistory(project.id);
+  const history = all.filter((a) => isToolRow(a, tool));
+  const hidden = all.length - history.length;
   const filter = getFilterState(project.id);
 
   container.innerHTML = '';
@@ -227,10 +253,21 @@ export function renderSessionHistory(
   if (history.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'history-empty';
-    empty.textContent = t('session.history.empty');
+    empty.textContent = hidden > 0
+      ? t('session.history.emptyForToolHidden', { tool: toolName, count: hidden })
+      : t('session.history.emptyForTool', { tool: toolName });
+    if (hidden > 0) empty.title = t('session.history.scopeTooltip');
     container.appendChild(empty);
     return;
   }
+
+  const scopeNote = document.createElement('div');
+  scopeNote.className = 'history-scope-note';
+  scopeNote.textContent = hidden > 0
+    ? t('session.history.scopeNoteHidden', { tool: toolName, count: hidden })
+    : t('session.history.scopeNote', { tool: toolName });
+  scopeNote.title = t('session.history.scopeTooltip');
+  container.appendChild(scopeNote);
 
   const searchInput = document.createElement('input');
   searchInput.className = 'history-search';
@@ -261,10 +298,10 @@ export function renderSessionHistory(
   clearBtn.addEventListener('click', () => {
     showConfirmDialog(
       t('session.history.clearTitle'),
-      t('session.history.clearMessage', { name: project.name }),
+      t('session.history.clearMessageForTool', { name: project.name, tool: toolName }),
       {
         confirmLabel: t('session.history.clearConfirm'),
-        onConfirm: () => appState.clearSessionHistory(project.id),
+        onConfirm: () => appState.clearSessionHistory(project.id, tool),
       },
     );
   });
@@ -299,6 +336,7 @@ export function closeSessionHistory(projectId: string, instanceKey?: string): vo
 export function clearProjectState(projectId: string): void {
   filterStateByProject.delete(projectId);
   activePanels.delete(projectId);
+  renderedTool.delete(projectId);
 }
 
 function renderList(
@@ -312,6 +350,7 @@ function renderList(
 
   const needle = filter.searchText.toLowerCase();
   const filtered = history
+    .filter(isResumableHistoryRow)
     .filter((a) => a.name.toLowerCase().includes(needle))
     .filter((a) => !filter.bookmarkOnly || a.bookmarked)
     .slice()
@@ -355,7 +394,7 @@ function renderList(
       dot.className = 'history-active-dot';
       dot.title = t('session.history.runningTooltip');
       dot.style.cssText = 'display:inline-block;width:7px;height:7px;border-radius:50%;background:#3fb950;margin-right:6px;vertical-align:middle;';
-      name.appendChild(dot);
+      name.insertBefore(dot, name.firstChild);
     }
     name.title = archived.cliSessionId
       ? `${archived.name}\n${t('session.history.sessionId', { id: archived.cliSessionId })}`
@@ -378,21 +417,12 @@ function renderList(
     details.className = 'history-item-details';
     const parts: string[] = [];
     parts.push(archived.state === 'active' ? t('session.history.running') : formatDate(archived.closedAt ?? archived.createdAt));
-    if (archived.cost) {
-      parts.push(`$${archived.cost.totalCostUsd.toFixed(2)}`);
+    if (archived.cost && archived.cost.totalCostUsd > 0) {
+      parts.push(formatUsd(archived.cost.totalCostUsd));
     }
     parts.push(getProviderLabel(archived.providerId));
     details.textContent = parts.join(' · ');
     info.appendChild(details);
-
-    if (archived.transcriptAvailable === false) {
-      // Muted hint (details style) explaining the absent Resume affordance:
-      // the transcript probe found nothing, so the row is no longer resumable.
-      const hint = document.createElement('div');
-      hint.className = 'history-item-details history-transcript-missing';
-      hint.textContent = t('session.history.transcriptMissing');
-      info.appendChild(hint);
-    }
 
     item.appendChild(info);
 

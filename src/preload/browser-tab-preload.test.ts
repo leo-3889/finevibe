@@ -192,6 +192,16 @@ describe('browser-tab-preload command surface (row 22)', () => {
     fire('exit-draw-mode');
   });
 
+  it('leaving draw mode takes the canvas off the page', () => {
+    stubCanvas();
+    for (let i = 0; i < 2; i++) {
+      fire('enter-draw-mode');
+      expect(document.querySelectorAll('canvas')).toHaveLength(1);
+      fire('exit-draw-mode');
+      expect(document.querySelectorAll('canvas')).toHaveLength(0);
+    }
+  });
+
   it('draw-load-strokes replays valid strokes and drops malformed ones', () => {
     fireAll();
     const stub = stubCanvas();

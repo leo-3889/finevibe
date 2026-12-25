@@ -3,7 +3,9 @@ import { getProviderDisplayName } from '../provider-availability.js';
 import { escapeHtml, escapeRegExp } from './dom-search-backend.js';
 import { deriveProjectName } from '../../shared/project-name.js';
 import { sameDirPath } from '../../shared/platform.js';
-import type { DeepSearchResult, DeepSearchScope, ProjectRecord } from '../../shared/types.js';
+import type { DeepSearchResult, DeepSearchScope, ProjectRecord, ProviderId } from '../../shared/types.js';
+import { getProjectTool, getProjectToolName } from './project-tab/project-tool.js';
+import { t } from '../i18n.js';
 
 interface ResolvedResult extends DeepSearchResult {
   sessionName: string | null;
@@ -14,6 +16,8 @@ interface ResolvedResult extends DeepSearchResult {
 
 interface SessionMapEntry {
   projectId: string;
+  /** Coding tool of the session (a missing providerId is Claude Code). */
+  providerId: ProviderId;
   name: string;
   archivedId: string | null;
   activeSessionId: string | null;
@@ -74,6 +78,7 @@ function buildSessionMap(): Map<string, SessionMapEntry> {
       if (!session.cliSessionId) continue;
       map.set(sessionIdentityKey(session.providerId, session.profileId, session.cliSessionId), {
         projectId: project.id,
+        providerId: session.providerId || 'claude',
         name: session.name,
         archivedId: null,
         activeSessionId: session.id,
@@ -87,6 +92,7 @@ function buildSessionMap(): Map<string, SessionMapEntry> {
       if (map.has(key)) continue;
       map.set(key, {
         projectId: project.id,
+        providerId: archived.providerId || 'claude',
         name: archived.name,
         archivedId: archived.id,
         activeSessionId: null,
@@ -185,7 +191,11 @@ function updateScopeUi(): void {
     scopeButtons[value].setAttribute('aria-checked', String(on));
   }
   const project = scopedProject();
-  input.placeholder = project ? `Search sessions in ${project.name}\u2026` : 'Search all sessions\u2026';
+  // Project scope is a per-project view, so it follows the project's coding
+  // tool like the history panel; "all" stays a cross-project, every-tool search.
+  input.placeholder = project
+    ? `Search ${getProjectToolName(project.id)} sessions in ${project.name}\u2026`
+    : 'Search all sessions\u2026';
 }
 
 function setScope(next: SearchScope): void {
@@ -202,9 +212,10 @@ function setScope(next: SearchScope): void {
 function currentScope(): DeepSearchScope | undefined {
   const project = scopedProject();
   if (!project) return undefined;
+  const tool = getProjectTool(project.id);
   const cliSessionIds = [...buildSessionMap()]
-    .filter(([, entry]) => entry.projectId === project.id)
-    .map(([id]) => id);
+    .filter(([, entry]) => entry.projectId === project.id && entry.providerId === tool)
+    .map(([key]) => key.slice(key.lastIndexOf('\u0000') + 1)); // main matches on the plain id
   return { projectPath: project.path, cliSessionIds };
 }
 
@@ -212,15 +223,15 @@ function onInput(): void {
   latestSearchToken++;
   window.finevibe.session.cancelDeepSearch();
   if (debounceTimer) clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => searchSessions(), 400);
+  debounceTimer = setTimeout(() => { debounceTimer = null; void searchSessions(); }, 400);
 }
 
 async function searchSessions(): Promise<void> {
   if (!input || !resultsList) return;
   const query = input.value.trim();
   const myToken = ++latestSearchToken;
+  resolvedResults = []; // Enter must not open a hit of the previous query
   if (query.length < 2) {
-    resolvedResults = [];
     renderResults();
     return;
   }
@@ -239,6 +250,14 @@ async function searchSessions(): Promise<void> {
   }
 
   if (myToken !== latestSearchToken) return;
+
+  // A transcript found by path in project scope can belong to any tool; keep
+  // only the project tool's hits there.
+  const scoped = scopedProject();
+  if (scoped) {
+    const tool = getProjectTool(scoped.id);
+    raw = raw.filter((r) => (r.providerId || 'claude') === tool);
+  }
 
   const sessionMap = buildSessionMap();
   resolvedResults = raw.map(r => {
@@ -266,9 +285,9 @@ function renderResults(): void {
     const query = input?.value.trim() ?? '';
     const project = scopedProject();
     if (query.length >= 2) {
-      empty.textContent = project ? 'No sessions found in this project' : 'No sessions found';
+      empty.textContent = project ? t('sessionPalette.noResultsInProject') : t('sessionPalette.noResults');
     } else {
-      empty.textContent = `Type 2+ characters to search ${project ? `sessions in ${project.name}` : 'all sessions'}`;
+      empty.textContent = project ? t('sessionPalette.typeToSearchProject', { project: project.name }) : t('sessionPalette.typeToSearchAll');
     }
     resultsList.appendChild(empty);
     return;
@@ -307,7 +326,7 @@ function renderResults(): void {
     if (!scopedProject()) {
       const badge = document.createElement('span');
       badge.className = `session-palette-badge${isCurrentProject ? ' current' : ''}`;
-      badge.textContent = isCurrentProject ? 'current project' : deriveProjectName(r.projectCwd, r.projectSlug);
+      badge.textContent = isCurrentProject ? t('sessionPalette.currentProject') : deriveProjectName(r.projectCwd, r.projectSlug);
       nameRow.appendChild(badge);
     }
 
@@ -363,7 +382,12 @@ function onKeydown(e: KeyboardEvent): void {
     if (resolvedResults.length > 0) { activeIndex = (activeIndex - 1 + resolvedResults.length) % resolvedResults.length; updateActiveItem(); }
   } else if (e.key === 'Enter') {
     e.preventDefault();
-    if (resolvedResults[activeIndex]) openResult(resolvedResults[activeIndex]);
+    if (debounceTimer) {
+      // The list still answers the query before this one: search now instead.
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+      void searchSessions();
+    } else if (resolvedResults[activeIndex]) openResult(resolvedResults[activeIndex]);
   } else if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
     setScope(scope === 'project' ? 'all' : 'project');

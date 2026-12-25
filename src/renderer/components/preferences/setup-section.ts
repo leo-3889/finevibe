@@ -2,6 +2,7 @@ import { hasProviderIssue, type ProviderStatus } from '../setup-checks.js';
 import type { ProviderId, SettingsValidationResult } from '../../../shared/types.js';
 import { t } from '../../i18n.js';
 import type { PreferencesContext, SectionController } from './section.js';
+import { createDefaultToolField } from './default-tool-field.js';
 
 function renderCheckItem(parent: HTMLElement, opts: {
   label: string;
@@ -112,6 +113,10 @@ export async function updateSetupBadge(ctx: PreferencesContext): Promise<void> {
 }
 
 export function createSetupSection(ctx: PreferencesContext): SectionController {
+  // The default coding tool is chosen here, next to the install/hook checks
+  // for each tool, rather than on General.
+  const defaultTool = createDefaultToolField(ctx, 'setup');
+
   async function fixAndRerender(providerId?: ProviderId, projectPath?: string) {
     try {
       await window.finevibe.settings.reinstall(providerId, undefined, projectPath);
@@ -123,6 +128,13 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
 
   return {
     async render(container) {
+      // Rendered synchronously, outside `.setup-section`, so the async check
+      // results below (which clear that element) never wipe it.
+      const defaultToolBlock = document.createElement('div');
+      defaultToolBlock.className = 'setup-default-tool';
+      defaultTool.render(defaultToolBlock);
+      container.appendChild(defaultToolBlock);
+
       const section = document.createElement('div');
       section.className = 'setup-section';
 
@@ -154,11 +166,24 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
         if (!binaryOk) continue;
 
         const { capabilities } = meta;
+        const projectScoped = capabilities.hookScope === 'project';
+        const activeProject = ctx.getActiveProject();
+        // Every Fix repairs the scope the validation above was computed from.
+        const fixPath = projectScoped ? activeProject?.path : undefined;
+        // SA-P2-1: a Kept foreign statusLine renders the neutral amber tier
+        // with no Fix CTA — Fix would perform the Replace the user declined.
+        const kept = validation.statusLine === 'foreign' && validation.userKeptStatusLine === true;
 
-        if (capabilities.costTracking || capabilities.contextWindow) {
-          // SA-P2-1: a Kept foreign statusLine renders the neutral amber tier
-          // with no Fix CTA — Fix would perform the Replace the user declined.
-          const kept = validation.statusLine === 'foreign' && validation.userKeptStatusLine === true;
+        if ((capabilities.costTracking || capabilities.contextWindow) && hooksNeutral) {
+          // Nothing was validated without a project, so claim nothing.
+          renderCheckItem(section, {
+            label: t('setup.statusLineLabel'),
+            description: t('setup.statusLineProjectScopedDesc'),
+            ok: true,
+            kept: true,
+            statusText: t('setup.hooksProjectScoped'),
+          });
+        } else if (capabilities.costTracking || capabilities.contextWindow) {
           const slOk = validation.statusLine === 'finevibe';
           let slStatus = t('setup.statusLineConfigured');
           if (validation.statusLine === 'missing') slStatus = t('setup.statusLineMissing');
@@ -171,13 +196,11 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
             ok: slOk,
             kept,
             statusText: slStatus,
-            onFix: slOk || kept ? undefined : () => fixAndRerender(meta.id),
+            onFix: slOk || kept ? undefined : () => fixAndRerender(meta.id, fixPath),
           });
         }
 
         if (capabilities.hookStatus) {
-          const projectScoped = meta.capabilities.hookScope === 'project';
-          const activeProject = ctx.getActiveProject();
           const hooksOk = hooksNeutral || validation.hooks === 'complete';
           if (hooksNeutral) {
             // No project open for a project-scope provider: neutral tier, no
@@ -205,7 +228,7 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
               statusText: hooksStatus,
               onFix: hooksOk
                 ? undefined
-                : () => fixAndRerender(meta.id, projectScoped ? activeProject?.path : undefined),
+                : () => fixAndRerender(meta.id, fixPath),
             });
           }
 
@@ -226,7 +249,7 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
           }
           section.appendChild(hookList);
 
-          if (capabilities.costTracking && validation.statusLine !== 'finevibe' && !hooksOk) {
+          if (capabilities.costTracking && validation.statusLine !== 'finevibe' && !kept && !hooksOk) {
             const fixAllRow = document.createElement('div');
             fixAllRow.className = 'setup-fix-all-row';
 
@@ -237,7 +260,7 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
               fixAllBtn.disabled = true;
               fixAllBtn.textContent = t('setup.fixingButton');
               try {
-                await fixAndRerender(meta.id);
+                await fixAndRerender(meta.id, fixPath);
               } catch {
                 fixAllBtn.disabled = false;
                 fixAllBtn.textContent = t('setup.fixAllButton');
@@ -249,6 +272,14 @@ export function createSetupSection(ctx: PreferencesContext): SectionController {
           }
         }
       }
+    },
+
+    save() {
+      defaultTool.save();
+    },
+
+    destroy() {
+      defaultTool.destroy();
     },
   };
 }

@@ -1,6 +1,3 @@
-/** GitHub REST/Search API ceiling for `per_page`. Shared by main-process callers and the widget settings UI. */
-export const GITHUB_MAX_PER_PAGE = 100;
-
 /**
  * The Reload Main Window chord, shared by the two planes that must agree on it
  * (audit row 99): `menu.ts` prints it on the menu item (display-only —
@@ -12,7 +9,7 @@ export const GITHUB_MAX_PER_PAGE = 100;
  */
 export const RELOAD_MAIN_WINDOW_ACCELERATOR = 'CmdOrCtrl+Shift+F5';
 
-/** Glob patterns for files to exclude from large-file scanning (readiness checks). */
+/** Glob patterns for files to exclude from large-file scanning. */
 export const DEFAULT_SCAN_IGNORE = [
   'package-lock.json',
   'yarn.lock',
@@ -71,10 +68,13 @@ export const TOKEN_TRUNCATION_SENTINEL = 'read-truncated-by-token-cap';
  * How long an in-flight-work signal is trusted before a session is completed
  * anyway, in ms.
  *
- * Used on both sides of the same guarantee, which is why it lives here: the
- * hook-side Stop writer ages out a stale `<sid>.subagents` counter with it
- * (STOP_STALE_MS), and the renderer arms a backstop with it whenever a Stop
- * resolves to 'working' (STOP_FALLBACK_MS). They must not drift.
+ * Feeds the renderer backstop: when a Stop resolves to 'working' the
+ * renderer arms STOP_FALLBACK_MS (= this value) to complete the session if no
+ * further signal arrives, covering a lost SubagentStop. It is ALSO the
+ * dead-pid fallback window in src/main/pi-subagent-runs.ts (a pi-subagents run
+ * whose pid is gone is aged out on this 10-min window). The hook-side Stop
+ * writer uses neither: STOP_STALE_MS (src/main/hook-commands.ts, 60 min) is a
+ * separate window for aging out `<sid>.subagents` entries.
  */
 export const STOP_INFLIGHT_TRUST_MS = 600000;
 

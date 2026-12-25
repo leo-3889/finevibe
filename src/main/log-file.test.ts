@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'path';
-import { installLogFile, MAX_LOG_FILE_BYTES, LOG_FILE_NAME, _setIoForTesting } from './log-file';
+import { installLogFile, installUnhandledRejectionGuard, MAX_LOG_FILE_BYTES, LOG_FILE_NAME, _setIoForTesting } from './log-file';
 
 const io = vi.hoisted(() => ({
   mkdirSync: vi.fn(),
@@ -77,5 +77,33 @@ describe('reinstall (OPEN-65)', () => {
     io.appendFileSync.mockClear();
     console.error('once');
     expect(io.appendFileSync).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('installUnhandledRejectionGuard (OPEN-43)', () => {
+  // Synthetic emit instead of a real `void Promise.reject(...)`: Node's
+  // unhandled-rejection machinery would also hand the rejection to vitest's
+  // own listener and fail the run, which is exactly what the guard exists
+  // to prevent in the app. The emit proves the installed handler runs,
+  // writes ONE log line, and returns (no process.exit: the test would die).
+  it('writes reason and stack to the app log without exiting', () => {
+    installLogFile('/logs');
+    installUnhandledRejectionGuard();
+    io.appendFileSync.mockClear();
+
+    process.emit('unhandledRejection', new Error('boom'), Promise.resolve());
+
+    const lines = io.appendFileSync.mock.calls.map((c) => String(c[1]));
+    const guardLines = lines.filter((l) => l.includes('[unhandledRejection]'));
+    expect(guardLines).toHaveLength(1);
+    expect(guardLines[0]).toMatch(/ ERROR \[unhandledRejection\] Error: boom/);
+    expect(guardLines[0]).toMatch(/log-file\.test\.ts/); // the stack trail
+  });
+
+  it('installs at most one listener per process (idempotent)', () => {
+    const before = process.listenerCount('unhandledRejection');
+    installUnhandledRejectionGuard();
+    installUnhandledRejectionGuard();
+    expect(process.listenerCount('unhandledRejection')).toBe(before);
   });
 });

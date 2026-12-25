@@ -24,13 +24,13 @@ async function loadModule(): Promise<ProviderModule> {
 const metaClaude: CliProviderMeta = {
   id: 'claude',
   displayName: 'Claude Code',
-  capabilities: { hooks: true } as CliProviderMeta['capabilities'],
+  capabilities: { hooks: true } as unknown as CliProviderMeta['capabilities'],
 } as CliProviderMeta;
 
 const metaCodex: CliProviderMeta = {
   id: 'codex',
   displayName: 'Codex',
-  capabilities: { hooks: false } as CliProviderMeta['capabilities'],
+  capabilities: { hooks: false } as unknown as CliProviderMeta['capabilities'],
 } as CliProviderMeta;
 
 describe('provider-availability', () => {

@@ -224,7 +224,7 @@ function createPanel(): HTMLElement {
 
   const title = document.createElement('div');
   title.className = 'inspector-title';
-  title.textContent = 'Inspector';
+  title.textContent = t('sessionInspector.title');
   header.appendChild(title);
 
   // Lead-review marker (team-lead-persona-plan M2/I2): the verdict surface for a
@@ -245,10 +245,10 @@ function createPanel(): HTMLElement {
   const tabBar = document.createElement('div');
   tabBar.className = 'inspector-tabs';
   const tabs: { id: typeof inspectorState.activeTab; label: string }[] = [
-    { id: 'timeline', label: 'Timeline' },
-    { id: 'costs', label: 'Costs' },
-    { id: 'tools', label: 'Tools' },
-    { id: 'context', label: 'Context' },
+    { id: 'timeline', label: t('sessionInspector.tabTimeline') },
+    { id: 'costs', label: t('sessionInspector.tabCosts') },
+    { id: 'tools', label: t('sessionInspector.tabTools') },
+    { id: 'context', label: t('sessionInspector.tabContext') },
   ];
   for (const tab of tabs) {
     const btn = document.createElement('button');
@@ -267,8 +267,8 @@ function createPanel(): HTMLElement {
 
   const scrollToggle = document.createElement('button');
   scrollToggle.className = 'inspector-autoscroll-toggle active';
-  scrollToggle.textContent = 'Auto-scroll';
-  scrollToggle.title = 'Toggle auto-scroll to bottom';
+  scrollToggle.textContent = t('sessionInspector.autoScroll');
+  scrollToggle.title = t('sessionInspector.autoScrollTooltip');
   scrollToggle.addEventListener('click', () => {
     inspectorState.autoScroll = !inspectorState.autoScroll;
     scrollToggle.classList.toggle('active', inspectorState.autoScroll);

@@ -13,11 +13,15 @@ import { registerTranscriptSync } from './session-transcript-sync';
  * reported per tab: the watcher adopts exactly the transcript the tab's
  * report names - the shared tree is safe because adoption is keyed by the
  * tab's report, not by the folder or the provider.
- * `registerTranscriptSync` mirrors BOTH title and status for Pi-Bolt: it
- * declares `selfTitles: true` and reads the CLI's `session_info` name (set
- * via `--name`, `/name`, or extensions calling `pi.setSessionName()`), so a
- * tab adopts the CLI session name and keeps it across a restart (the
- * restored-session title-only mirror, see docs/session-lifecycle.md).
+ * `registerTranscriptSync` mirrors BOTH title and status for Pi-Bolt, but
+ * the capability is declared by the provider, not this wrapper: the
+ * pi-compatible provider declares `capabilities.selfTitles` / `polledStatus`
+ * plus the matching readers, and `registerTranscriptSync` derives what to
+ * poll from those capabilities AND the readers' presence. `selfTitles` means
+ * the CLI names its own sessions: it writes a `session_info` name (set via
+ * `--name`, `/name`, or extensions calling `pi.setSessionName()`), which a
+ * tab adopts and keeps across a restart (the restored-session title-only
+ * mirror, see docs/session-lifecycle.md).
  */
 const watcher = createCompatibleSessionWatcher({
   onAdopted: (uiSessionId, cliSessionId, projectPath, configDir, sessionDir) =>

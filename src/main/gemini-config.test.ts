@@ -38,7 +38,7 @@ describe('getGeminiConfig', () => {
     mockFiles({});
 
     const config = await getGeminiConfig('/project');
-    expect(config).toEqual({ mcpServers: [], agents: [], skills: [], commands: [] });
+    expect(config).toEqual({ mcpServers: [], agents: [], skills: [], commands: [], unreadSections: ['skills'] });
   });
 
   it('reads MCP servers from user settings.json', async () => {
@@ -124,7 +124,7 @@ describe('getGeminiConfig', () => {
     expect(config.mcpServers).toHaveLength(0);
   });
 
-  it('always returns empty skills and commands', async () => {
+  it('leaves skills unread (Gemini has no skills concept) while commands are read', async () => {
     mockFiles({
       '/mock/home/.gemini/settings.json': JSON.stringify({
         mcpServers: {
@@ -136,6 +136,61 @@ describe('getGeminiConfig', () => {
     const config = await getGeminiConfig('/project');
     expect(config.skills).toEqual([]);
     expect(config.commands).toEqual([]);
+    expect(config.unreadSections).toEqual(['skills']);
+  });
+
+  it('reads custom commands from user and project commands/*.toml', async () => {
+    mockReaddirSync.mockImplementation((dirPath: any) => {
+      const input = n(String(dirPath));
+      if (input === '/mock/home/.gemini/commands') return ['review.toml', 'notes.txt'] as any;
+      if (input === '/project/.gemini/commands') return ['deploy.toml'] as any;
+      throw new Error('ENOENT');
+    });
+    mockFiles({
+      '/mock/home/.gemini/commands/review.toml': 'description = "Review a diff"\nprompt = "Review {{args}}"\n',
+      '/project/.gemini/commands/deploy.toml': 'prompt = "Deploy it"\n',
+    });
+
+    const config = await getGeminiConfig('/project');
+    // Project commands are read first (project wins on collisions), so the
+    // returned list carries deploy then review.
+    expect(config.commands).toEqual([
+      { name: 'deploy', description: '', scope: 'project', filePath: path.join('/project', '.gemini', 'commands', 'deploy.toml') },
+      { name: 'review', description: 'Review a diff', scope: 'user', filePath: path.join('/mock/home', '.gemini', 'commands', 'review.toml') },
+    ]);
+    expect(config.unreadSections).toEqual(['skills']);
+  });
+
+  it('tolerates indentation, a trailing comment and escaped quotes in a command description', async () => {
+    mockReaddirSync.mockImplementation((dirPath: any) => {
+      const input = n(String(dirPath));
+      if (input === '/mock/home/.gemini/commands') return ['indented.toml', 'quoted.toml'] as any;
+      throw new Error('ENOENT');
+    });
+    mockFiles({
+      '/mock/home/.gemini/commands/indented.toml': '  description = "Deploy the app"  # short\nprompt = "go"\n',
+      '/mock/home/.gemini/commands/quoted.toml': 'description = "Say \\"hi\\""\n',
+    });
+
+    const config = await getGeminiConfig('/project');
+    expect(config.commands.map(c => c.description)).toEqual(['Deploy the app', 'Say "hi"']);
+  });
+
+  it('project-scope commands win over user-scope on name collision (Gemini docs precedence)', async () => {
+    mockReaddirSync.mockImplementation((dirPath: any) => {
+      const input = n(String(dirPath));
+      if (input === '/mock/home/.gemini/commands' || input === '/project/.gemini/commands') return ['same.toml'] as any;
+      throw new Error('ENOENT');
+    });
+    mockFiles({
+      '/mock/home/.gemini/commands/same.toml': 'description = "user"\n',
+      '/project/.gemini/commands/same.toml': 'description = "project"\n',
+    });
+
+    const config = await getGeminiConfig('/project');
+    expect(config.commands).toHaveLength(1);
+    expect(config.commands[0].scope).toBe('project');
+    expect(config.commands[0].description).toBe('project');
   });
 
   it('reads agents from user and project .gemini/agents directories', async () => {

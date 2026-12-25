@@ -15,7 +15,8 @@
 // packaged app pays nothing while a pasted
 // renderer stack trace stays symbolicable by anyone holding the matching build.
 import { build } from 'esbuild';
-import { rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 const DEV = process.argv.includes('--dev');
 const OUT_DIR = 'dist/renderer';
@@ -50,6 +51,45 @@ const result = await build({
   metafile: true,
   logLevel: 'warning',
 });
+
+// One stylesheet instead of the manifest plus one request per `@import`: the
+// chain blocks first paint (A/B with dev/perf/renderer-ab.js, docs/performance.md).
+// The fonts it references land in assets/fonts under their own names.
+await build({
+  entryPoints: ['src/renderer/styles.css'],
+  outdir: OUT_DIR,
+  bundle: true,
+  minify: !DEV,
+  loader: { '.woff2': 'file' },
+  assetNames: 'assets/fonts/[name]',
+  logLevel: 'warning',
+});
+
+// index.html, with two things only the build knows:
+//  - a modulepreload per chunk the entry imports statically, so the chunks load
+//    alongside the entry instead of after it is parsed;
+//  - a content version on the entry URL. Chunk names carry their hash, the entry
+//    name does not, and the V8 code cache (app-scheme.ts) is keyed by URL.
+const staticChunks = new Set();
+const collect = (output) => {
+  for (const { kind, path } of result.metafile.outputs[output].imports) {
+    if (kind !== 'import-statement' || staticChunks.has(path)) continue;
+    staticChunks.add(path);
+    collect(path);
+  }
+};
+collect(OUT);
+const ENTRY_TAG = '<script type="module" src="index.js"></script>';
+const STYLE_TAG = '<link rel="stylesheet" href="styles.css">';
+const html = readFileSync('src/renderer/index.html', 'utf8');
+for (const tag of [ENTRY_TAG, STYLE_TAG]) {
+  if (!html.includes(tag)) throw new Error(`src/renderer/index.html no longer contains ${tag}`);
+}
+const version = createHash('sha256').update(readFileSync(OUT)).digest('hex').slice(0, 16);
+const preloads = [...staticChunks].map((c) => `\n  <link rel="modulepreload" href="${c.slice(OUT_DIR.length + 1)}">`);
+writeFileSync(`${OUT_DIR}/index.html`, html
+  .replace(STYLE_TAG, STYLE_TAG + preloads.join(''))
+  .replace(ENTRY_TAG, ENTRY_TAG.replace('index.js', `index.js?v=${version}`)));
 
 const kib = (bytes) => (bytes / 1024).toFixed(1);
 

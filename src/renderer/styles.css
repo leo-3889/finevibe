@@ -6,7 +6,6 @@
 @import url('./styles/search.css');
 @import url('./styles/modals.css');
 @import url('./styles/preferences.css');
-@import url('./styles/usage.css');
 @import url('./styles/debug-panel.css');
 @import url('./styles/dialogs.css');
 @import url('./styles/mcp-inspector.css');
@@ -19,6 +18,5 @@
 @import url('./styles/browser-tab.css');
 @import url('./styles/kanban.css');
 @import url('./styles/team.css');
-@import url('./styles/project-tab.css');
-@import url('./styles/widgets.css');
 @import url('./styles/chrome-import.css');
+@import url('@xterm/xterm/css/xterm.css');

@@ -7,12 +7,11 @@ const pane = createTabPaneShell({
   className: 'kanban-pane',
   onShow: (instance) => renderBoard(instance.element),
   onHideAll: hideBoardView,
-  // C2R-16: the destroyed pane carried board-view's singleton; drop the
-  // reference so its per-tick status/cost patches stop scanning a detached
-  // tree. renderBoard() rebuilds on demand for any surviving pane.
-  // C3R-04: only when this pane owns the singleton — the shell's destroy()
-  // detached `element` with the board inside it, so `contains` still sees
-  // the subtree; a background pane's destroy leaves the visible board intact.
+  // OPEN-222 (was C2R-16/C3R-04 prose): destroy is per-pane now — the shell
+  // detaches this pane's element and resetBoardViewIf drops board-view's
+  // singleton reference only if this pane still owns it, so the per-tick
+  // status/cost patches stop scanning a detached tree while a surviving
+  // visible board is untouched. renderBoard() rebuilds on demand.
   onDestroy: (instance) => resetBoardViewIf(instance.element),
 });
 

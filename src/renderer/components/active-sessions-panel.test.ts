@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   selectActiveSessions, initActiveSessions, resolveActiveStatuses,
   ACTIVE_STATUS_KEYS, DEFAULT_ACTIVE_SESSION_STATUSES,
 } from './active-sessions-panel.js';
 import { appState } from '../state.js';
+import { t } from '../i18n.js';
 import { _resetForTesting as resetActivity, initSession, setHookStatus } from '../session-activity.js';
 import type { SessionStatus } from '../session-activity.js';
 import type { ProjectRecord, ProviderId } from '../../shared/types.js';
@@ -28,7 +29,7 @@ const project = (
     })),
   } as unknown as ProjectRecord);
 
-const statusMap = (m: Record<string, SessionStatus>) => (id: string): SessionStatus => m[id] ?? 'idle';
+const statusMap = (m: Record<string, SessionStatus>) => (id: string): SessionStatus => m[id] ?? 'ready';
 
 // The configured set the selector filters on; tests that do not care about the
 // filter pass every status. `ACTIVE_STATUS_KEYS` covers all six members of the
@@ -47,7 +48,7 @@ describe('selectActiveSessions', () => {
       project('p2', 'Beta', [{ id: 's5' }, { id: 's6' }]),
     ];
     const statusOf = statusMap({
-      s1: 'working', s2: 'waiting', s3: 'completed', s4: 'input', s5: 'idle', s6: 'stopped',
+      s1: 'working', s2: 'waiting', s3: 'completed', s4: 'input', s5: 'ready', s6: 'stopped',
     });
 
     // The default set (working/input/completed) is what a fresh install gets.
@@ -57,7 +58,7 @@ describe('selectActiveSessions', () => {
 
     // One status at a time: the filter is per status, not a prefix rule.
     const byStatus: Record<string, string> = {
-      working: 's1', waiting: 's2', input: 's4', completed: 's3', idle: 's5', stopped: 's6',
+      working: 's1', waiting: 's2', input: 's4', completed: 's3', ready: 's5', stopped: 's6',
     };
     for (const key of ACTIVE_STATUS_KEYS) {
       expect(selectActiveSessions(projects, statusOf, new Set([key])).map((r) => r.sessionId))
@@ -69,13 +70,13 @@ describe('selectActiveSessions', () => {
   });
 
   // Rewritten 2026-12-06: this used to assert that no subset could ever list
-  // `idle` (it was not a key of ACTIVE_STATUS_KEYS). All six statuses are now
+  // `ready` (it was not a key of ACTIVE_STATUS_KEYS). All six statuses are now
   // listable, so the invariant is the inverse — every status is reachable — plus
   // the guard that still matters: the DEFAULT set is unchanged.
   it('makes every status listable, and leaves the default set untouched', () => {
     expect([...ACTIVE_STATUS_KEYS].sort()).toEqual([...ALL].sort());
     for (const status of ACTIVE_STATUS_KEYS) {
-      const cfg = { working: false, waiting: false, input: false, completed: false, idle: false, stopped: false };
+      const cfg = { working: false, waiting: false, input: false, completed: false, ready: false, stopped: false };
       const set = resolveActiveStatuses({ activeSessionStatuses: { ...cfg, [status]: true } });
       expect(set.size).toBe(1);
       expect(set.has(status)).toBe(true);
@@ -86,10 +87,10 @@ describe('selectActiveSessions', () => {
       project('p2', 'Beta', [{ id: 's5' }, { id: 's6' }]),
     ];
     const statusOf = statusMap({
-      s1: 'working', s2: 'waiting', s3: 'completed', s4: 'input', s5: 'idle', s6: 'stopped',
+      s1: 'working', s2: 'waiting', s3: 'completed', s4: 'input', s5: 'ready', s6: 'stopped',
     });
     const all = resolveActiveStatuses({
-      activeSessionStatuses: { working: true, waiting: true, input: true, completed: true, idle: true, stopped: true },
+      activeSessionStatuses: { working: true, waiting: true, input: true, completed: true, ready: true, stopped: true },
     });
     expect(selectActiveSessions(projects, statusOf, all).map((r) => r.sessionId).sort())
       .toEqual(['s1', 's2', 's3', 's4', 's5', 's6']);
@@ -127,10 +128,10 @@ describe('selectActiveSessions', () => {
     ]);
   });
 
-  it('orders by status priority (input > waiting > working > completed > idle > stopped), then project name, then session name', () => {
+  it('orders by status priority (input > waiting > working > completed > ready > stopped), then project name, then session name', () => {
     const projects = [
       project('p1', 'Alpha', [
-        { id: 'idle-a', name: 'zeta' },
+        { id: 'ready-a', name: 'zeta' },
         { id: 'input-a', name: 'alpha' },
         { id: 'working-a', name: 'mid' },
         { id: 'waiting-a', name: 'beta' },
@@ -142,7 +143,7 @@ describe('selectActiveSessions', () => {
       ]),
     ];
     const statusOf = statusMap({
-      'idle-a': 'idle',
+      'ready-a': 'ready',
       'input-a': 'input',
       'working-a': 'working',
       'waiting-a': 'waiting',
@@ -151,7 +152,7 @@ describe('selectActiveSessions', () => {
       'stopped-b': 'stopped',
     });
 
-    // `idle-a` and `stopped-b` are off in the default set, so they do not reach
+    // `ready-a` and `stopped-b` are off in the default set, so they do not reach
     // the sort.
     const rows = selectActiveSessions(projects, statusOf, resolveActiveStatuses({}));
 
@@ -165,7 +166,7 @@ describe('selectActiveSessions', () => {
       'waiting-a',
       'working-a',
       'completed-b',
-      'idle-a',
+      'ready-a',
       'stopped-b',
     ]);
   });
@@ -175,20 +176,64 @@ describe('selectActiveSessions', () => {
     expect(selectActiveSessions([project('p1', 'Alpha', [])], statusMap({}), ALL)).toEqual([]);
   });
 
+  const star = (p: ProjectRecord): ProjectRecord => ({ ...p, favorite: true });
+
+  it('sorts starred projects first, keeping the existing order inside each group', () => {
+    const projects = [
+      project('pB', 'Beta', [{ id: 'b-input' }]),
+      star(project('pA', 'Alpha', [{ id: 'a-completed' }, { id: 'a-working' }])),
+      project('pD', 'Delta', [{ id: 'd-working' }]),
+      star(project('pC', 'Charlie', [{ id: 'c-completed' }])),
+    ];
+    const statusOf = statusMap({
+      'a-completed': 'completed', 'a-working': 'working', 'b-input': 'input',
+      'c-completed': 'completed', 'd-working': 'working',
+    });
+
+    // Starred group (status, then project name) ahead of the rest, even though
+    // Beta's `input` is the most urgent row in the list.
+    expect(selectActiveSessions(projects, statusOf, ALL).map((r) => r.sessionId)).toEqual([
+      'a-working', 'a-completed', 'c-completed', 'b-input', 'd-working',
+    ]);
+  });
+
+  it('marks favorite true only for records with favorite === true', () => {
+    const rows = selectActiveSessions(
+      [
+        project('p1', 'NoKey', [{ id: 's1' }]),
+        { ...project('p2', 'False', [{ id: 's2' }]), favorite: false },
+        star(project('p3', 'Starred', [{ id: 's3' }])),
+      ],
+      statusMap({ s1: 'working', s2: 'working', s3: 'working' }),
+      ALL,
+    );
+    const byProject = new Map(rows.map((r) => [r.projectId, r.favorite]));
+    expect(byProject).toEqual(new Map([['p3', true], ['p1', false], ['p2', false]]));
+  });
+
+  it('never lists a starred session the status filter hides', () => {
+    const projects = [
+      star(project('p1', 'Starred', [{ id: 's1' }])),
+      project('p2', 'Plain', [{ id: 's2' }]),
+    ];
+    const rows = selectActiveSessions(projects, statusMap({ s1: 'stopped', s2: 'working' }), resolveActiveStatuses({}));
+    expect(rows.map((r) => r.sessionId)).toEqual(['s2']);
+  });
+
 });
 
 describe('resolveActiveStatuses', () => {
   it('falls back to the default set when the preference is absent', () => {
-    // Unchanged since the feature landed: `waiting`, `idle` and `stopped` off.
+    // Unchanged since the feature landed: `waiting`, `ready` and `stopped` off.
     expect([...resolveActiveStatuses({})].sort()).toEqual(['completed', 'input', 'working']);
     expect(DEFAULT_ACTIVE_SESSION_STATUSES).toEqual({
-      working: true, waiting: false, input: true, completed: true, idle: false, stopped: false,
+      working: true, waiting: false, input: true, completed: true, ready: false, stopped: false,
     });
   });
 
   it('honors the flags, and reads a missing sub-key as off', () => {
     expect([...resolveActiveStatuses({ activeSessionStatuses: { working: true } as never })]).toEqual(['working']);
-    // A partial object from an older save (four keys, pre-`idle`/`stopped`):
+    // A partial object from an older save (four keys, pre-`ready`/`stopped`):
     // hydrateLoadedState fills the gaps, and a resolver that met one would treat
     // the missing flags as off rather than throw.
     expect([...resolveActiveStatuses({
@@ -196,8 +241,8 @@ describe('resolveActiveStatuses', () => {
     })]).toEqual(['working', 'input', 'completed']);
     // Ticking the two new boxes is the only way they reach the panel.
     expect([...resolveActiveStatuses({
-      activeSessionStatuses: { working: false, waiting: false, input: false, completed: false, idle: true, stopped: true },
-    })].sort()).toEqual(['idle', 'stopped']);
+      activeSessionStatuses: { working: false, waiting: false, input: false, completed: false, ready: true, stopped: true },
+    })].sort()).toEqual(['ready', 'stopped']);
   });
 });
 
@@ -240,7 +285,7 @@ describe('active session row attribute safety', () => {
 
     const container = document.getElementById('sidebar-active-sessions')!;
     expect(container.querySelectorAll('.active-session-row')).toHaveLength(1);
-    const row = container.querySelector('.active-session-row')!;
+    const row = container.querySelector<HTMLElement>('.active-session-row')!;
     // Pre-fix the payload closed title="..." and parsed as a live attribute.
     // The title is the bare project name: rowHtml has no host or remote branch.
     expect(row.getAttribute('title')).toBe(name);
@@ -262,6 +307,91 @@ describe('active session row attribute safety', () => {
 
     const container = document.getElementById('sidebar-active-sessions')!;
     expect(container.querySelector('.active-session-name')!.textContent).toBe('fix "x" bug');
-    expect(container.querySelector('.active-session-project')!.textContent).toBe('a "quoted" repo');
+    expect(container.querySelector('.active-session-project-name')!.textContent).toBe('a "quoted" repo');
+  });
+
+  const addWorkingSession = (projectId: string, name: string) => {
+    appState.addSession(projectId, name);
+    seedWorking(appState.projects.find((p) => p.id === projectId)!.sessions[0].id);
+  };
+
+  it('puts a labelled star before the project name on starred rows only', () => {
+    const starred = appState.addProject('Starred', '/starred');
+    const plain = appState.addProject('Plain', '/plain');
+    created.push(starred.id, plain.id);
+    addWorkingSession(starred.id, 'fix');
+    addWorkingSession(plain.id, 'chore');
+    appState.toggleProjectFavorite(starred.id);
+
+    initActiveSessions();
+
+    const container = document.getElementById('sidebar-active-sessions')!;
+    const starRow = container.querySelector(`.active-session-row[data-project-id="${starred.id}"]`)!;
+    const plainRow = container.querySelector(`.active-session-row[data-project-id="${plain.id}"]`)!;
+    const label = t('sidebar.activeSessions.starredProject');
+    expect(label).not.toBe('sidebar.activeSessions.starredProject');
+
+    const cell = starRow.querySelector('.active-session-project')!;
+    const star = cell.querySelector('.active-session-favorite')!;
+    expect(star.textContent).toBe('★');
+    expect(star.getAttribute('role')).toBe('img');
+    expect(star.getAttribute('aria-label')).toBe(label);
+    expect(star.getAttribute('title')).toBe(label);
+    expect(cell.children[0]).toBe(star);
+    expect(cell.children[1].className).toBe('active-session-project-name');
+    expect(cell.children[1].textContent).toBe('Starred');
+
+    expect(plainRow.querySelector('.active-session-favorite')).toBeNull();
+    expect(plainRow.querySelector('.active-session-project-name')!.textContent).toBe('Plain');
+  });
+
+  it('re-ranks and re-stars live when a project is starred or unstarred', async () => {
+    // Earlier tests' state changes leave a real frame pending (the panel's
+    // render-scheduled flag stays set until it fires); let it run first.
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    // The panel coalesces re-renders behind requestAnimationFrame; run it inline.
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { cb(0); return 0; });
+    try {
+      const first = appState.addProject('First', '/first');
+      const second = appState.addProject('Second', '/second');
+      created.push(first.id, second.id);
+      addWorkingSession(first.id, 'a');
+      addWorkingSession(second.id, 'b');
+
+      initActiveSessions();
+
+      const container = document.getElementById('sidebar-active-sessions')!;
+      const order = () => Array.from(
+        container.querySelectorAll<HTMLElement>('.active-session-row'),
+        (r) => r.dataset.projectId,
+      );
+      expect(order()).toEqual([first.id, second.id]);
+
+      // No new wiring: the existing project-changed listener drives this.
+      appState.toggleProjectFavorite(second.id);
+      expect(order()).toEqual([second.id, first.id]);
+      expect(container.querySelector(`[data-project-id="${second.id}"] .active-session-favorite`)).not.toBeNull();
+
+      appState.toggleProjectFavorite(second.id);
+      expect(order()).toEqual([first.id, second.id]);
+      expect(container.querySelector('.active-session-favorite')).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('opens the session when the star itself is clicked', () => {
+    const starred = appState.addProject('Starred', '/starred');
+    const other = appState.addProject('Other', '/other');
+    created.push(starred.id, other.id);
+    addWorkingSession(starred.id, 'fix');
+    appState.toggleProjectFavorite(starred.id);
+    appState.setActiveProject(other.id);
+
+    initActiveSessions();
+
+    const container = document.getElementById('sidebar-active-sessions')!;
+    (container.querySelector('.active-session-favorite') as HTMLElement).click();
+    expect(appState.activeProjectId).toBe(starred.id);
   });
 });

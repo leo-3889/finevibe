@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   deb:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # same image as release.yml build-linux, for the same reason
 
     steps:
       - uses: actions/checkout@v4
@@ -96,6 +96,12 @@ jobs:
               exit 1
               ;;
           esac
+
+      - name: Start the installed package
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb ./out/*.deb
+          scripts/linux/start-check.sh finevibe
 
       - name: Upload package
         uses: actions/upload-artifact@v4

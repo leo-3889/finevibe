@@ -2,7 +2,6 @@ import { appState } from '../../state.js';
 import { onChange as onStatusChange, onBackgroundChange } from '../../session-activity.js';
 import { onChange as onGitStatusChange } from '../../git-status.js';
 import { onChange as onUnreadChange } from '../../session-unread.js';
-import { onChange as onGithubUnreadChange } from '../../github-unread.js';
 import { ICON_TERMINAL, ICON_MENU } from '../../icons.js';
 import { onShareChange } from '../../sharing/share-manager.js';
 import { loadProviderAvailability, hasMultipleAvailableProviders } from '../../provider-availability.js';
@@ -85,16 +84,6 @@ export function initTabBar(): void {
   // PA-11: flip the tab dots in place; full strip render only if the strip
   // no longer mirrors the model (session-unread already coalesces per frame).
   onUnreadChange(() => { if (!patchUnread()) render(); });
-  // C2R-08: github notifications only move the project-tab dots, which
-  // patchUnread already recomputes (hasGithubUnread); the full strip rebuild
-  // per notify was pure waste. Review 24db32b8 #2: patchUnread reads the ACTIVE
-  // project only, so a background project's ingest repaints nothing — skip it
-  // (N mounted tabs × 2 widgets per ingest was 2N strip passes). Undefined pid
-  // = paint, so a store that cannot name the project is never filtered out.
-  onGithubUnreadChange((pid) => {
-    if (pid && pid !== appState.activeProjectId) return;
-    if (!patchUnread()) render();
-  });
 
   onGitStatusChange((projectId) => {
     if (projectId === appState.activeProjectId) renderGitStatus();

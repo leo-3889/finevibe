@@ -105,6 +105,17 @@ describe('getGitStatus', () => {
     expect(status.modified).toBe(0);
   });
 
+  it.each([
+    ['killed at the timeout', { killed: true, signal: 'SIGTERM', code: null }],
+    ['the code async execFile really uses for maxBuffer', { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }],
+  ])('a listing cut off is errored, and the file list rejects: %s', async (_name, fields) => {
+    const err = Object.assign(new Error('cut off'), fields) as unknown as ExecFileException;
+    simulateExecFile(err, '');
+    expect(await getGitStatus('/test')).toMatchObject({ errored: true, isGitRepo: true });
+    simulateExecFile(err, '');
+    await expect(getGitFiles('/test')).rejects.toMatchObject({ code: 'ENOBUFS' });
+  });
+
   it('raises getGitFiles maxBuffer to 8 MiB (C5G-05)', async () => {
     simulateExecFile(null, '');
     await getGitFiles('/test');
@@ -216,6 +227,24 @@ describe('getGitFiles', () => {
     const files = await getGitFiles('/test');
     expect(files).toEqual([]);
   });
+
+  it('rejects with ENOBUFS instead of an empty list when the listing overflows (OPEN-134)', async () => {
+    // [] was indistinguishable from a clean tree: the panel showed no changes
+    // and lead-review composed a digest of nothing on an oversized repo.
+    const enobufs = Object.assign(new Error('maxBuffer exceeded'), { code: 'ENOBUFS' }) as ExecFileException;
+    simulateExecFile(enobufs, '');
+    await expect(getGitFiles('/test')).rejects.toMatchObject({ code: 'ENOBUFS' });
+  });
+
+  it('rejects with GIT_NOT_FOUND on spawn ENOENT instead of an empty list (OPEN-134)', async () => {
+    const enoent = Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' }) as ExecFileException;
+    // TWO answers: this case makes two getGitFiles calls and must own both
+    // (an unconsumed Once would leave the second call's callback unfired).
+    simulateExecFile(enoent, '');
+    simulateExecFile(enoent, '');
+    await expect(getGitFiles('/test')).rejects.toMatchObject({ code: 'GIT_NOT_FOUND' });
+    await expect(getGitFiles('/test')).rejects.toThrow(/GIT_NOT_FOUND/);
+  });
 });
 
 describe('getGitDiff', () => {
@@ -245,7 +274,7 @@ describe('getGitDiff', () => {
 
     expect(mockExecFile).toHaveBeenCalledWith(
       'git',
-      ['diff', '--cached', '--', 'file.ts'],
+      ['--literal-pathspecs', 'diff', '--cached', '--', 'file.ts'],
       expect.any(Object),
       expect.any(Function),
     );
@@ -257,10 +286,17 @@ describe('getGitDiff', () => {
 
     expect(mockExecFile).toHaveBeenCalledWith(
       'git',
-      ['diff', '--', 'file.ts'],
+      ['--literal-pathspecs', 'diff', '--', 'file.ts'],
       expect.any(Object),
       expect.any(Function),
     );
+  });
+
+  it('says so when the diff was cut off', async () => {
+    const err = Object.assign(new Error('cut off'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+    simulateExecFile(err as unknown as ExecFileException, '+first line');
+    const diff = await getGitDiff('/test', 'file.ts', 'working');
+    expect(diff).toMatch(/^\+first line\n\(diff cut off here/);
   });
 
   it('returns "(no diff available)" on error with no stdout', async () => {
@@ -301,7 +337,7 @@ describe('gitDiscardFile', () => {
     );
     expect(mockExecFile).toHaveBeenCalledWith(
       'git',
-      ['ls-files', '--others', '--exclude-standard', '--', 'new.ts'],
+      ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '--', 'new.ts'],
       expect.anything(),
       expect.any(Function),
     );
@@ -363,7 +399,7 @@ describe('gitDiscardFile', () => {
     expect(mockRm).not.toHaveBeenCalled();
     expect(mockExecFile).toHaveBeenCalledWith(
       'git',
-      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', 'build'],
+      ['--literal-pathspecs', 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', 'build'],
       expect.anything(),
       expect.any(Function),
     );
@@ -375,7 +411,7 @@ describe('gitDiscardFile', () => {
     await gitDiscardFile('/repo', 'file.ts', 'working');
     expect(mockExecFile).toHaveBeenCalledWith(
       'git',
-      ['checkout', '--', 'file.ts'],
+      ['--literal-pathspecs', 'checkout', '--', 'file.ts'],
       { cwd: '/repo', timeout: 5000 },
       expect.any(Function),
     );

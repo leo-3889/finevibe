@@ -12,7 +12,7 @@ import { getProvider } from './providers/registry';
 import { registerSession, unregisterSession } from './hook-status';
 import { guardedProfileInstall } from './settings-guard';
 import { getKeychainIsolationStatusAsync } from './claude-keychain';
-import { isLinux, isMac, isWin, pathSep, utf8LocaleEnv } from './platform';
+import { isLinux, isMac, isWin, pathSep, terminalEnv, utf8LocaleEnv } from './platform';
 import { canonicalPath } from './fs-utils';
 import { nvmDefaultNodeBinDir } from './providers/nvm';
 
@@ -25,12 +25,6 @@ interface PtyInstance {
 
 const ptys = new Map<string, PtyInstance>();
 
-// Row 121 discriminating trace (archive: todos/archives/ROW-121-resize-
-// forensics-2026-11-05.md): FINEVIBE_RESIZE_TRACE=1 logs spawn geometry,
-// every resizePty (incl. the dropped leg), and the renderer's fits/data with
-// write-queue depth. Read at module load — set in the environment, not at
-// runtime. No behavior change when off.
-const RESIZE_TRACE = process.env.FINEVIBE_RESIZE_TRACE === '1';
 // Replacement suppresses only the old process's exit. A session-id marker can
 // be consumed by a fast-exiting replacement before the old kill completes.
 const replacedPtys = new WeakSet<pty.IPty>();
@@ -207,6 +201,13 @@ export function resetPathCache(): void {
   cachedFullPath = null;
 }
 
+/** Prints the shell's PATH between the markers. fish rejects `${PATH}` as a syntax error and keeps PATH as a list. */
+function pathProbeCommand(shell: string): string {
+  return path.basename(shell) === 'fish'
+    ? `echo ${PATH_MARKER_BEGIN}(string join : $PATH)${PATH_MARKER_END}`
+    : `echo "${PATH_MARKER_BEGIN}${'${PATH}'}${PATH_MARKER_END}"`;
+}
+
 export function getFullPath(): string {
   if (cachedFullPath) return cachedFullPath;
 
@@ -238,7 +239,7 @@ export function getFullPath(): string {
   // -i is required: nvm exports PATH from ~/.zshrc, only sourced for interactive shells.
   try {
     const shellPath = execSync(
-      `${shell} -ilc 'echo "${PATH_MARKER_BEGIN}${'${PATH}'}${PATH_MARKER_END}"'`,
+      `${shell} -ilc '${pathProbeCommand(shell)}'`,
       {
         encoding: 'utf-8',
         timeout: 8000,
@@ -335,7 +336,7 @@ export function getFullPathAsync(): Promise<string> {
       // profile ever trips it.
       const { stdout } = await execFileP(
         shell,
-        ['-ilc', `echo "${PATH_MARKER_BEGIN}${'${PATH}'}${PATH_MARKER_END}"`],
+        ['-ilc', pathProbeCommand(shell)],
         {
           encoding: 'utf-8',
           timeout: 8000,
@@ -408,11 +409,31 @@ export function withUtf8Locale<T extends Record<string, string | undefined>>(env
  * catch-all there and the user loses the per-provider hint below. Silently
  * producing an injectable command line is not an option either.
  *
+ * OPEN-61 (reproduced on Windows 2026-12-16, real node-pty + cmd.exe): the array-args
+ * form cannot carry quotes at all — node-pty's argsToCommandLine escapes EVERY embedded
+ * `"` to `\"` (and re-quotes space tokens), which cmd.exe mangles: a spaced .cmd shim
+ * path plus a spaced argument arrived split (`ARG1=[hello]`) or was truncated at the
+ * first space (`'...\.repro61' is not recognized`). node-pty only appends a STRING
+ * args value raw (the isCommandLine path), so the cmd.exe fallback hands it a fully
+ * quoted command line itself: EVERY token quoted, joined with single spaces, then
+ * wrapped in ONE dedicated outer quote pair and prefixed `/d /s /c`. The result
+ * reads as a doubled quote at each end (`""tok" "tok""`). Both parts are load-
+ * bearing, each reproduced against real cmd.exe on 2026-12-16:
+ * - /s strips the FIRST and LAST character of the string after /c when both are
+ *   quotes. The dedicated outer pair exists so that strip consumes the wrap and
+ *   nothing else — without it the strip eats the first token's opening quote and
+ *   the last token's closing quote (`'...\.repro61' is not recognized`).
+ * - EVERY token must be quoted (not just space/metachar ones): an unquoted token
+ *   inside the wrap merges with its neighbours once the wrap is stripped
+ *   (`""echo bare-ok""` -> not recognized).
+ * With both in place the inner quoted tokens reach the target intact (verified
+ * end-to-end: spaced shim + spaced args arrived as `ARG1=[hello world]` +
+ * `ARG2=[second arg]`, exit 0).
+ *
  * Residual, accepted: `%VAR%` still expands inside double quotes. That leaks an
  * environment value into the argument; it is not code execution, so a percent
  * sign stays legal rather than rejecting legitimate arguments that contain one.
  */
-const CMDEXE_METACHARS = /[&|<>^]/;
 
 function quoteArgForCmdExe(arg: string): string {
   if (arg.includes('"')) {
@@ -426,7 +447,18 @@ function quoteArgForCmdExe(arg: string): string {
         `Offending argument: ${JSON.stringify(shown)}`
     );
   }
-  return CMDEXE_METACHARS.test(arg) ? `"${arg}"` : arg;
+  if (/[\r\n]/.test(arg)) {
+    // cmd ends its command at the first line break: the argument is cut there
+    // and what follows can run as commands of its own.
+    throw new LaunchSpecError(
+      'Cannot pass text with several lines through cmd.exe: it would be cut after the first line. ' +
+        'Start the session without it and paste the text, or reinstall the CLI so that FineVibe can start it directly.'
+    );
+  }
+  // EVERY token is quoted (OPEN-61): the /s + double-wrap form only holds when
+  // each token is its own quoted region — one unquoted token inside the wrap
+  // merges with its neighbours once cmd strips the outer pair.
+  return `"${arg}"`;
 }
 
 /** The launch target parsed out of an npm-style .cmd/.bat shim. */
@@ -549,18 +581,28 @@ function shimPathFor(shell: string): string {
  * The non-shim answer of {@link resolveWindowsShell}: .ps1 needs PowerShell,
  * everything else (unparseable shims, bare names, extensionless paths) is
  * wrapped with cmd.exe so CreateProcess doesn't choke on non-PE binaries.
- * Every token must be quoted for cmd.exe — see quoteArgForCmdExe.
+ * OPEN-61: the cmd.exe branch returns a STRING command line (node-pty appends
+ * string args raw; its array path would escape every quote — see
+ * quoteArgForCmdExe's comment). The .ps1 branch keeps the array form because
+ * PowerShell's own parser handles argv arrays correctly.
  */
-function wrapForShell(shell: string, args: string[]): { shell: string; args: string[] } {
+function wrapForShell(shell: string, args: string[]): { shell: string; args: string[] | string } {
   if (path.extname(shell).toLowerCase() === '.ps1') {
     return {
       shell: 'powershell.exe',
       args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', shell, ...args],
     };
   }
+  const command = [shell, ...args].map(quoteArgForCmdExe).join(' ');
   return {
     shell: 'cmd.exe',
-    args: ['/c', quoteArgForCmdExe(shell), ...args.map(quoteArgForCmdExe)],
+    // STRING args (never an array): node-pty appends a string command line raw;
+    // its array path would escape every quote. ONE outer quote pair around the
+    // already-quoted tokens + /s, verified against real cmd.exe (OPEN-61 repro,
+    // 2026-12-16): /s strips exactly the outer pair, delivering `"cmd" "arg"`
+    // — inner tokens stay quoted, a spaced path survives. A bare-name launch
+    // therefore reads `""claude""` at the /c position: outer pair + quoted name.
+    args: `/d /s /c "${command}"`,
   };
 }
 
@@ -574,7 +616,7 @@ function wrapForShell(shell: string, args: string[]): { shell: string; args: str
 export async function resolveWindowsShellAsync(
   shell: string,
   args: string[]
-): Promise<{ shell: string; args: string[] }> {
+): Promise<{ shell: string; args: string[] | string }> {
   if (!isWin) return { shell, args };
   // .exe files can be spawned directly by CreateProcess
   if (path.extname(shell).toLowerCase() === '.exe') return { shell, args };
@@ -592,7 +634,7 @@ export async function resolveWindowsShellAsync(
 export function resolveWindowsShell(
   shell: string,
   args: string[]
-): { shell: string; args: string[] } {
+): { shell: string; args: string[] | string } {
   if (!isWin) return { shell, args };
   // .exe files can be spawned directly by CreateProcess
   if (path.extname(shell).toLowerCase() === '.exe') return { shell, args };
@@ -707,7 +749,7 @@ export function resolveLaunchSpec(params: {
     );
   }
 
-  const env = provider.buildEnv(sessionId, withUtf8Locale({ ...process.env }) as Record<string, string>, { configDir, pathEnv });
+  const env = provider.buildEnv(sessionId, withUtf8Locale(terminalEnv(process.env)) as Record<string, string>, { configDir, pathEnv });
   // User-provided env vars are merged last so they can override provider-set
   // vars like PATH ("user vars win") — EXCEPT the vars a provider owns for
   // profile isolation, which would silently repoint the session at another
@@ -791,7 +833,7 @@ export async function spawnPty(
     // with this message readable instead of archiving a crash for a session
     // that never spawned.
     let spec: LaunchSpec;
-    let spawnCommand: { shell: string; args: string[] };
+    let spawnCommand: { shell: string; args: string[] | string };
     try {
       // Row 17: the two spawn-lane probes run BEFORE the spec is composed, off
       // the main thread. The PATH probe is `execSync($SHELL -ilc …)` (0.2-1.5 s
@@ -889,7 +931,7 @@ export async function spawnPty(
     // this block, so no window remains between check-then-act and ptys.set.
     if (ptys.has(sessionId)) {
       replacedPtys.add(ptys.get(sessionId)!.process);
-      killPty(sessionId);
+      killInstance(sessionId);
     }
     const { shell, args: spawnArgs } = spawnCommand;
     let ptyProcess: pty.IPty;
@@ -920,19 +962,14 @@ export async function spawnPty(
     });
 
     ptys.set(sessionId, { process: ptyProcess, sessionId });
-    // Row 121 trace: the spawn geometry the CLI paints its opening frames
-    // into; compare against the pane's first accepted fit (renderer leg).
-    if (RESIZE_TRACE) {
-      console.log(`[fv-resize] ${JSON.stringify({ ev: 'spawn', sid: sessionId, cols: 120, rows: 30, registered: true, t: Date.now() })}`);
-    }
 
-    // A killPty that arrived during the awaits above addressed this spawn —
+    // A killPty that arrived during the awaits above addressed this spawn -
     // honour it now instead of leaving an orphaned CLI with no renderer
     // session. No replacedPtys suppression: the renderer has already dropped
     // the session, so the normal onExit teardown is the right cleanup path
     // (a pty:exit for an unknown session is a no-op in the renderer).
     if (pendingKills.delete(sessionId)) {
-      killPty(sessionId);
+      killInstance(sessionId);
     }
   } finally {
     spawningInFlight.delete(sessionId);
@@ -955,8 +992,17 @@ export async function spawnPty(
  * error does not silently leave the session unresponsive.
  */
 function isPtyExitedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /already exited/i.test(msg);
+  return /already exited/i.test(errorText(err));
+}
+
+/**
+ * Stringify an arbitrary throw value for a log line: an Error contributes its
+ * message, anything else (a string, an object) is stringified rather than read
+ * as `.message` — which for a non-Error throw logs the literal "undefined" and
+ * hides the failure. Same coercion isPtyExitedError already applies.
+ */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**
@@ -975,8 +1021,7 @@ export function writePty(sessionId: string, data: string): void {
   try {
     instance.process.write(data);
   } catch (err) {
-    const message = (err as Error).message;
-    console.warn(`[pty-manager] writePty(${formatSessionIdForLog(sessionId)}) failed: ${message}`);
+    console.warn(`[pty-manager] writePty(${formatSessionIdForLog(sessionId)}) failed: ${errorText(err)}`);
     if (isPtyExitedError(err)) {
       ptys.delete(sessionId);
     }
@@ -984,19 +1029,12 @@ export function writePty(sessionId: string, data: string): void {
 }
 
 export function resizePty(sessionId: string, cols: number, rows: number): void {
-  // Row 121 trace (env-gated, no behavior change): `registered:false` is the
-  // dropped-resize leg — the renderer fits a pane whose PTY main never
-  // answered. See todos/archives/ROW-121-resize-forensics-2026-11-05.md.
-  if (RESIZE_TRACE) {
-    console.log(`[fv-resize] ${JSON.stringify({ ev: 'resizePty', sid: sessionId, cols, rows, registered: ptys.has(sessionId), t: Date.now() })}`);
-  }
   const instance = ptys.get(sessionId);
   if (!instance) return;
   try {
     instance.process.resize(cols, rows);
   } catch (err) {
-    const message = (err as Error).message;
-    console.warn(`[pty-manager] resizePty(${formatSessionIdForLog(sessionId)}) failed: ${message}`);
+    console.warn(`[pty-manager] resizePty(${formatSessionIdForLog(sessionId)}) failed: ${errorText(err)}`);
     if (isPtyExitedError(err)) {
       ptys.delete(sessionId);
     }
@@ -1019,7 +1057,7 @@ export function setPtyFlow(sessionId: string, paused: boolean): void {
     if (paused) instance.process.pause();
     else instance.process.resume();
   } catch (err) {
-    console.warn(`[pty-manager] setPtyFlow(${formatSessionIdForLog(sessionId)}, ${paused}) failed: ${(err as Error).message}`);
+    console.warn(`[pty-manager] setPtyFlow(${formatSessionIdForLog(sessionId)}, ${paused}) failed: ${errorText(err)}`);
     if (isPtyExitedError(err)) {
       ptys.delete(sessionId);
     }
@@ -1027,13 +1065,13 @@ export function setPtyFlow(sessionId: string, paused: boolean): void {
 }
 
 export function killPty(sessionId: string): boolean {
-  const instance = ptys.get(sessionId);
-  if (!instance) {
-    // Only a spawn that is genuinely in flight can claim a pending kill.
-    // For any other unknown id — a session whose PTY already crashed, e.g.
-    // — the kill is stale: the PTY it addressed is gone, and remembering
-    // the flag would tear down the next PTY resumed under the same id.
-    if (!spawningInFlight.has(sessionId)) return false;
+  // Only a spawn that is genuinely in flight can claim a pending kill.
+  // For any other unknown id — a session whose PTY already crashed, e.g.
+  // — the kill is stale: the PTY it addressed is gone, and remembering
+  // the flag would tear down the next PTY resumed under the same id.
+  // A Retry spawns while the old PTY is still here: closing the tab then has
+  // to stop both, the old one now and the new one when it registers.
+  if (spawningInFlight.has(sessionId)) {
     // spawnPty may still be awaiting before the PTY lands in `ptys`;
     // remember the kill so the pending spawn tears itself down on set.
     pendingKills.add(sessionId);
@@ -1041,19 +1079,28 @@ export function killPty(sessionId: string): boolean {
     // restart reuses the same id and would be killed by a stale entry. Bound
     // the set by insertion order so the oldest unclaimed kills expire.
     if (pendingKills.size > 100) pendingKills.delete(pendingKills.values().next().value as string);
-    return false;
   }
-  let killed = false;
+  return killInstance(sessionId);
+}
+
+/** Kill the registered PTY only; a spawn in flight for the same id goes on. */
+function killInstance(sessionId: string): boolean {
+  const instance = ptys.get(sessionId);
+  if (!instance) return false;
   try {
     instance.process.kill();
-    killed = true;
-  } catch (err) {
-    console.warn(`[pty-manager] killPty(${formatSessionIdForLog(sessionId)}) failed: ${(err as Error).message}`);
-  } finally {
-    // kill is an intentional teardown — always drop the handle, even on throw.
     ptys.delete(sessionId);
+    return true;
+  } catch (err) {
+    console.warn(`[pty-manager] killPty(${formatSessionIdForLog(sessionId)}) failed: ${errorText(err)}`);
+    // Drop the handle ONLY when the error proves the PTY is dead (same
+    // convention as writePty/resizePty). No caller retries a failed kill, but
+    // the retained handle stays reachable for the PTY's later exit teardown
+    // and for any subsequent kill attempt on the id — dropping it would
+    // orphan the process with no exit path and no way to kill it afterwards.
+    if (isPtyExitedError(err)) ptys.delete(sessionId);
+    return false;
   }
-  return killed;
 }
 
 export async function spawnShellPty(
@@ -1071,7 +1118,7 @@ export async function spawnShellPty(
   try {
   if (ptys.has(sessionId)) {
     replacedPtys.add(ptys.get(sessionId)!.process);
-    killPty(sessionId);
+    killInstance(sessionId);
   }
 
   // Register before spawn side effects so the SSH sidecar (`.ssh`) the
@@ -1083,24 +1130,31 @@ export async function spawnShellPty(
   const shell = isWin
     ? (process.env.COMSPEC || 'cmd.exe')
     : interactiveShell();
-  const shellEnv = withUtf8Locale({ ...process.env, PATH: await getFullPathAsync() });
+  const shellEnv = withUtf8Locale({ ...terminalEnv(process.env), PATH: await getFullPathAsync() });
   if (ptys.has(sessionId)) {
     replacedPtys.add(ptys.get(sessionId)!.process);
-    killPty(sessionId);
+    killInstance(sessionId);
   }
   if (pendingKills.delete(sessionId)) {
     // Closed during the probe: the in-flight marker above caught the kill.
     unregisterSession(sessionId);
-    spawningInFlight.delete(sessionId);
     return;
   }
-  const ptyProcess = pty.spawn(shell, [], {
-    name: 'xterm-256color',
-    cols: 120,
-    rows: 15,
-    cwd,
-    env: shellEnv,
-  });
+  let ptyProcess: pty.IPty;
+  try {
+    ptyProcess = pty.spawn(shell, [], {
+      name: 'xterm-256color',
+      cols: 120,
+      rows: 15,
+      cwd,
+      env: shellEnv,
+    });
+  } catch (err) {
+    // The session was registered above: drop it from the known-session gate
+    // so status ingestion for this id stops, then rethrow for the caller.
+    unregisterSession(sessionId);
+    throw err;
+  }
 
   ptyProcess.onData(onData);
   ptyProcess.onExit(({ exitCode, signal }) => {
@@ -1118,7 +1172,7 @@ export async function spawnShellPty(
   // A killPty that arrived while this spawn was in flight addressed it —
   // the entry exists now, so killPty reaches the process (mirrors spawnPty).
   if (pendingKills.delete(sessionId)) {
-    killPty(sessionId);
+    killInstance(sessionId);
   }
   } finally {
     spawningInFlight.delete(sessionId);
@@ -1127,6 +1181,12 @@ export async function spawnShellPty(
 
 export function killAllPtys(): void {
   for (const [id] of ptys) {
+    killPty(id);
+  }
+  // Spawns still in flight have no handle to kill yet; killPty records their
+  // ids as pending kills, so each one tears itself down the moment it
+  // registers (same contract as a renderer close during the slow probe).
+  for (const id of spawningInFlight) {
     killPty(id);
   }
 }
@@ -1182,8 +1242,9 @@ export function getPtyCwd(sessionId: string): Promise<string | null> {
               // C5G-10: lsof reports the kernel-canonical cwd (/private/tmp/…)
               // while git worktree paths arrive symlinked (/tmp/…); canonicalize
               // so the renderer's worktree prefix-match stops missing them.
+              // This branch is macOS-only (Windows and Linux return earlier).
               const raw = line.slice(1);
-              resolve(isMac ? canonicalPath(raw) : raw);
+              resolve(canonicalPath(raw));
               return;
             }
           }

@@ -66,6 +66,14 @@ describe('detectVersion (Windows)', () => {
 });
 
 describe('decryptValue (Windows)', () => {
+  it('looks the master key up once per import when it fails', () => {
+    mockExec.mockImplementation(() => { throw new Error('DPAPI refused'); });
+    for (const text of ['one', 'two']) {
+      expect(() => decryptValue(encryptValue(text, MASTER_KEY))).toThrow('DPAPI refused');
+    }
+    expect(mockExec).toHaveBeenCalledTimes(1);
+  });
+
   it('skips v20 App-Bound rows on the null channel without spawning PowerShell', () => {
     const v20 = Buffer.concat([Buffer.from('v20'), Buffer.alloc(32, 9)]);
     expect(decryptValue(v20)).toBeNull();

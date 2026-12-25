@@ -1,4 +1,4 @@
-> **Provenance:** snapshot of the upstream README (elirantutia/vibeyard, v0.3.8 era) with provider and profile lines updated to describe this fork — not upstream's current words; see [README.md](README.md).
+> **Provenance:** snapshot of the upstream README (elirantutia/vibeyard, v0.3.8 era) with provider and profile lines updated to describe this fork — not upstream's current words. This fork has since removed the project overview dashboard and the AI Readiness Score described below; see [README.md](README.md).
 
 <p align="center">
   <img src="build/icon.png" alt="Vibeyard" width="128" />

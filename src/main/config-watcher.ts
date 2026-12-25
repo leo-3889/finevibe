@@ -160,6 +160,12 @@ function setupGeminiWatchers(projectPath: string): void {
     path.join(projectPath, '.gemini', 'settings.json'),
   ];
   for (const f of files) watchFile(f);
+
+  // The folders getGeminiConfig lists.
+  for (const root of [home, projectPath]) {
+    watchDir(path.join(root, '.gemini', 'agents'));
+    watchDir(path.join(root, '.gemini', 'commands'));
+  }
 }
 
 export function startConfigWatcher(win: BrowserWindow, projectPath: string, providerId: ProviderId = 'claude'): void {

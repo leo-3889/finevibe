@@ -79,6 +79,13 @@ function getInstalledVersion() {
 // sees a real error.
 const SOCKET_TIMEOUT_MS = 30_000;
 
+// A response nobody reads still needs an 'error' listener: a reset while it
+// drains would otherwise crash the launcher.
+function discardBody(res) {
+  res.on('error', () => {});
+  res.resume();
+}
+
 function followRedirects(url, maxRedirects = 10, headers = {}) {
   return new Promise((resolve, reject) => {
     if (maxRedirects <= 0) {
@@ -90,7 +97,7 @@ function followRedirects(url, maxRedirects = 10, headers = {}) {
     }
     const req = https.get(url, { headers: { 'User-Agent': 'finevibe-cli', ...headers } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume();
+        discardBody(res);
         let nextUrl;
         try {
           nextUrl = new URL(res.headers.location, url).href;
@@ -115,6 +122,7 @@ function followRedirects(url, maxRedirects = 10, headers = {}) {
 function getJson(url) {
   return followRedirects(url, 10, { Accept: 'application/vnd.github+json' }).then((res) => {
     if (res.statusCode !== 200) {
+      discardBody(res);
       throw new Error(`GitHub API responded with status ${res.statusCode}`);
     }
     return new Promise((resolve, reject) => {
@@ -176,6 +184,25 @@ async function verifyAssetDigest(tmpFile, assetName) {
   return 'ok';
 }
 
+// Per-process names are not reused, so a killed launcher leaves its download or
+// its folders behind. A day old means no launcher is still using them.
+const LEFTOVER_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function sweepLeftovers() {
+  try {
+    // A `.old-*` folder can hold the only working copy after a failed rollback.
+    const appInstalled = fs.existsSync(APP_PATH);
+    for (const name of fs.readdirSync(APP_DIR)) {
+      if (!/\.tmp$|^\.new-\d+$/.test(name) && !(appInstalled && /^\.old-\d+$/.test(name))) continue;
+      const target = path.join(APP_DIR, name);
+      if (Date.now() - fs.statSync(target).mtimeMs < LEFTOVER_MAX_AGE_MS) continue;
+      fs.rmSync(target, { recursive: true, force: true });
+    }
+  } catch {
+    // Cosmetic: a locked leftover is retried on the next download.
+  }
+}
+
 const DOWNLOAD_ATTEMPTS = 2;
 
 // P2-2: a download is installable only when the published sha256 digest
@@ -186,9 +213,12 @@ const DOWNLOAD_ATTEMPTS = 2;
 // bytes, and never silently continue.
 async function download(assetName) {
   const url = `${RELEASES_URL}/download/v${version}/${assetName}`;
-  const tmpFile = path.join(APP_DIR, `${assetName}.tmp`);
+  // Per process: a second launcher started meanwhile must not overwrite bytes
+  // this one has already verified.
+  const tmpFile = path.join(APP_DIR, `${assetName}.${process.pid}.tmp`);
 
   fs.mkdirSync(APP_DIR, { recursive: true });
+  sweepLeftovers();
 
   for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
     fs.rmSync(tmpFile, { force: true });
@@ -260,41 +290,98 @@ async function download(assetName) {
   }
 }
 
-// Ceiling for one extraction (Expand-Archive of a ~200 MB Electron zip on a
-// slow disk). Same idiom as the --appimage-extract timeout below.
+// Ceiling for one extraction (a ~200 MB Electron zip on a slow disk). Same
+// idiom as the --appimage-extract timeout below.
 const EXTRACT_TIMEOUT_MS = 600_000;
 
+function unpackZip(zipPath, destDir) {
+  if (!isWin) {
+    execFileSync('unzip', ['-oq', zipPath, '-d', destDir], { stdio: 'ignore' });
+    return;
+  }
+  // Rows 68 + 106: the paths travel as environment variables and the script as
+  // `-EncodedCommand` (UTF-16LE -> base64), so no `$HOME`, quote or `[ ]` in a
+  // profile path is ever parsed as PowerShell syntax. ZipFile and not
+  // Expand-Archive: that cmdlet refuses any name that does not end in `.zip`
+  // (the download is a `.tmp`) and reads `[ ]` in a path as a wildcard.
+  const script = "$ErrorActionPreference = 'Stop'; " +
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+    '[System.IO.Compression.ZipFile]::ExtractToDirectory($env:FV_ZIP, $env:FV_DIR)';
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  execFileSync('powershell', ['-NoProfile', '-EncodedCommand', encoded], {
+    stdio: 'ignore',
+    timeout: EXTRACT_TIMEOUT_MS,
+    env: { ...process.env, FV_ZIP: zipPath, FV_DIR: destDir },
+  });
+}
+
+// Windows holds a freshly written file for a moment while it is scanned.
+function renameWithRetry(from, to) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (err) {
+      if (attempt >= 10 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }
+  }
+}
+
+// Move every unpacked entry into APP_DIR, keeping what it replaces until all of
+// them are in place. Any failure (a file held open by a running FineVibe) puts
+// the previous app back.
+function swapIn(newDir, oldDir) {
+  const moved = [];
+  fs.mkdirSync(oldDir, { recursive: true });
+  try {
+    for (const name of fs.readdirSync(newDir)) {
+      const dest = path.join(APP_DIR, name);
+      const entry = { dest, saved: null };
+      if (fs.existsSync(dest)) {
+        renameWithRetry(dest, path.join(oldDir, name));
+        entry.saved = path.join(oldDir, name);
+      }
+      moved.push(entry);
+      renameWithRetry(path.join(newDir, name), dest);
+    }
+  } catch (err) {
+    for (const { dest, saved } of moved.reverse()) {
+      fs.rmSync(dest, { recursive: true, force: true });
+      if (saved) renameWithRetry(saved, dest);
+    }
+    throw new Error(`Could not replace the installed app (${err.message}). Close FineVibe and try again.`);
+  }
+  try {
+    fs.rmSync(oldDir, { recursive: true, force: true });
+  } catch {
+    // Still in use; sweepLeftovers removes it on a later download.
+  }
+}
+
+// The installed app is only replaced once the new one is completely unpacked.
 function extract(zipPath) {
   console.log('Extracting...');
 
-  fs.rmSync(APP_PATH, { recursive: true, force: true });
-
   if (!isMac && !isWin) {
+    // The download IS the app; rename replaces the old file in one step.
+    fs.chmodSync(zipPath, 0o755);
     fs.renameSync(zipPath, APP_PATH);
-    fs.chmodSync(APP_PATH, 0o755);
-  } else if (isWin) {
-    // Rows 68 + 106: PowerShell re-tokenizes and re-parses whatever it gets
-    // on `-Command`, so passing the paths as argv tokens still let `$HOME`,
-    // quotes and `[ ]` in a profile path (usernames, OneDrive dirs) expand or
-    // split. Two changes close it: the paths travel as environment variables
-    // (`$env:FV_ZIP` / `$env:FV_DIR` are expanded by PowerShell's variable
-    // provider, never reparsed as syntax), and the script itself travels as
-    // `-EncodedCommand` (UTF-16LE → base64), which PowerShell decodes
-    // verbatim — no argv/cmd tokenization step sees it at all. So no path
-    // text is ever parsed as PowerShell syntax. `timeout` bounds a hung
-    // Expand-Archive (locked file, huge zip) the way --appimage-extract is.
-    const script = 'Expand-Archive -Force -Path $env:FV_ZIP -DestinationPath $env:FV_DIR';
-    // -EncodedCommand takes base64 of the UTF-16LE script body.
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    execFileSync('powershell', ['-NoProfile', '-EncodedCommand', encoded], {
-      stdio: 'ignore',
-      timeout: EXTRACT_TIMEOUT_MS,
-      env: { ...process.env, FV_ZIP: zipPath, FV_DIR: APP_DIR },
-    });
   } else {
-    execFileSync('unzip', ['-oq', zipPath, '-d', APP_DIR], { stdio: 'ignore' });
+    const newDir = path.join(APP_DIR, `.new-${process.pid}`);
+    try {
+      fs.rmSync(newDir, { recursive: true, force: true });
+      fs.mkdirSync(newDir, { recursive: true });
+      unpackZip(zipPath, newDir);
+      if (!fs.existsSync(path.join(newDir, path.basename(APP_PATH)))) {
+        throw new Error(`The downloaded archive has no ${path.basename(APP_PATH)}.`);
+      }
+      swapIn(newDir, path.join(APP_DIR, `.old-${process.pid}`));
+    } finally {
+      fs.rmSync(newDir, { recursive: true, force: true });
+      fs.rmSync(zipPath, { force: true });
+    }
   }
-  if (isMac || isWin) fs.unlinkSync(zipPath);
 
   // Clear macOS quarantine flag
   if (isMac) {
@@ -313,11 +400,10 @@ function extract(zipPath) {
   console.log('Done.');
 }
 
-// DEFECT 53: /dev/fuse is NOT a mount-capability probe. Ubuntu 24.04+ ships
-// fuse3, which creates /dev/fuse, while the AppImage runtime still dlopens the
-// libfuse2 that 24.04 removed — so the probe says "mountable", the mount then
-// fails, and the user gets a dead mount with no window (runtime-confirmed on
-// this host). Extract-and-run is therefore the UNCONDITIONAL default: launch
+// DEFECT 53: /dev/fuse is NOT a mount-capability probe. AppImages up to 4.0.1
+// dlopen a libfuse2 that Ubuntu 24.04+ no longer ships, and newer ones need a
+// working fusermount3; either way a failed mount is a start with no window.
+// Extract-and-run is therefore the UNCONDITIONAL default: launch
 // sets APPIMAGE_EXTRACT_AND_RUN=1 and the installed .desktop carries the same
 // env prefix — works on every distro, costs a temp copy per launch. The FUSE
 // mount path is opt-in only: FINEVIBE_APPIMAGE_MOUNT=1 on a system that has
@@ -365,11 +451,11 @@ function buildDesktopEntry(embeddedContent, appPath, useFuseMount = false) {
     .filter((token) => useFuseMount || token !== '--appimage-extract-and-run');
   const execWords = [
     ...(useFuseMount ? [] : ['env', 'APPIMAGE_EXTRACT_AND_RUN=1']),
-    // The desktop-entry tokenizer splits the program token on spaces, so a
-    // home with a space used to yield an unfindable program. Single quotes
-    // are the spec's quoting; a path containing a literal ' is not portable
-    // to .desktop at all (ponytail: accepted, no escape exists in the spec).
-    `'${appPath}'`,
+    // The desktop-entry tokenizer splits on spaces, so the path is quoted. The
+    // spec knows double quotes only. First the Exec layer (backslash before the
+    // four special characters, %% for %), then the file's string layer (every
+    // backslash doubled).
+    `"${appPath.replace(/["`$\\]/g, '\\$&').replace(/%/g, '%%').replace(/\\/g, '\\\\')}"`,
     ...carriedArgs,
     '%U',
   ];
@@ -497,14 +583,19 @@ function launch(args) {
       stdio: 'ignore',
     });
   } else {
-    // Always extract-and-run (DEFECT 53): a bare spawn dies on libfuse2 where
-    // /dev/fuse exists, so the mount path only runs on explicit opt-in.
+    // Always extract-and-run (DEFECT 53): a bare spawn dies where the
+    // mount fails, so the mount path only runs on explicit opt-in.
     const options = { detached: true, stdio: 'ignore' };
     if (!appimageMountRequested()) {
       options.env = { ...process.env, APPIMAGE_EXTRACT_AND_RUN: '1' };
     }
     child = spawn(APP_PATH, args, options);
   }
+  // Without a listener a missing or blocked executable ends in a raw stack trace.
+  child.on('error', (err) => {
+    console.error(`Error: could not start FineVibe (${err.message}). Run \`finevibe --update\` to reinstall it.`);
+    process.exit(1);
+  });
   child.unref();
 }
 

@@ -19,9 +19,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
  */
 
 const mockExecSync = vi.fn();
+const mockExecFileSync = vi.fn();
 
 vi.mock('child_process', () => ({
   execSync: (...args: unknown[]) => mockExecSync(...args),
+  // The sync PATH probe (`where`/`which`) runs shell-free via execFileSync.
+  execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
   execFile: vi.fn(() => { throw new Error('not found'); }),
 }));
 
@@ -97,45 +100,38 @@ const WHERE_OUTPUT = `${SHIM}\n${SHIM}.cmd\r\n`;
 beforeEach(() => {
   vi.clearAllMocks();
   mockExecSync.mockImplementation(() => { throw new Error('not found'); });
+  mockExecFileSync.mockImplementation((cmd: string, args?: readonly string[]) => {
+    if (String(cmd) === 'where' && args?.[0] === 'pi-bolt') return WHERE_OUTPUT;
+    throw new Error('not found');
+  });
 });
 
 describe('extensionless npm shim → cmd.exe spawn chain (Windows)', () => {
   it('resolveBinary returns the extensionless first line `where` prints', () => {
-    mockExecSync.mockImplementation((cmd: string) => {
-      if (String(cmd).includes('where "pi-bolt"')) return WHERE_OUTPUT;
-      throw new Error('not found');
-    });
-
     const cache = { path: null as string | null };
     expect(resolveBinary('pi-bolt', cache)).toBe(SHIM);
     expect(cache.path).toBe(SHIM);
     // PATH wins (P2-26): the first line is returned as-is, no .cmd
-    // substitution and no common-dir scan behind `where`.
-    expect(mockExecSync.mock.calls.length).toBe(1);
+    // substitution and no common-dir scan behind `where`. The probe is
+    // shell-free: the name travels as one argv entry, never a shell string.
+    expect(mockExecFileSync.mock.calls.length).toBe(1);
+    expect(mockExecFileSync.mock.calls[0][0]).toBe('where');
+    expect(mockExecFileSync.mock.calls[0][1]).toEqual(['pi-bolt']);
   });
 
-  it('the resolved shim spawns through resolveWindowsShell as cmd.exe /c <shim>', () => {
-    mockExecSync.mockImplementation((cmd: string) => {
-      if (String(cmd).includes('where "pi-bolt"')) return WHERE_OUTPUT;
-      throw new Error('not found');
-    });
-
+  it('the resolved shim spawns through resolveWindowsShell as a quoted cmd.exe command line', () => {
     const shim = resolveBinary('pi-bolt', { path: null as string | null });
     const spec = resolveWindowsShell(shim, ['--session-dir', 'C:\\mock\\app\\pi-bolt-sessions\\s1']);
     expect(spec.shell).toBe('cmd.exe');
-    expect(spec.args[0]).toBe('/c');
-    expect(spec.args[1]).toBe(SHIM);
-    expect(spec.args.slice(2)).toEqual(['--session-dir', 'C:\\mock\\app\\pi-bolt-sessions\\s1']);
+    // OPEN-61: string command line (node-pty appends string args raw), every
+    // token quoted inside one double outer wrap that /s strips.
+    expect(spec.args).toBe(`/d /s /c ""${SHIM}" "--session-dir" "C:\\mock\\app\\pi-bolt-sessions\\s1""`);
   });
 
   // Row 17: the SPAWN lane runs the same chain through resolveWindowsShellAsync
   // (platform pinned to Windows above), reading the shim body off fs.promises so
   // no sync read sits between the launch request and pty.spawn.
   it('the async spawn lane reads the shim through fs.promises and answers identically', async () => {
-    mockExecSync.mockImplementation((cmd: string) => {
-      if (String(cmd).includes('where "pi-bolt"')) return WHERE_OUTPUT;
-      throw new Error('not found');
-    });
     const shim = resolveBinary('pi-bolt', { path: null as string | null });
     // The .cmd sibling is the file the parser reads; it has no %* launch line,
     // so the answer is the cmd.exe wrap — the same answer the sync lane gives.
@@ -147,7 +143,8 @@ describe('extensionless npm shim → cmd.exe spawn chain (Windows)', () => {
 
     const spec = await resolveWindowsShellAsync(shim, ['--session-dir', 'C:\\mock\\app\\pi-bolt-sessions\\s1']);
     expect(spec.shell).toBe('cmd.exe');
-    expect(spec.args[1]).toBe(shim);
+    // OPEN-61: string command line, every token quoted inside one outer wrap.
+    expect(spec.args).toBe(`/d /s /c ""${SHIM}" "--session-dir" "C:\\mock\\app\\pi-bolt-sessions\\s1""`);
     expect(fs.promises.readFile).toHaveBeenCalledWith(`${shim}.cmd`, 'utf8');
     expect(vi.mocked(fs.readFileSync)).not.toHaveBeenCalled();
   });

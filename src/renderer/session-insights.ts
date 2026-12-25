@@ -1,6 +1,7 @@
 import type { InitialContextSnapshot } from '../shared/types.js';
 import type { InsightResult } from './insights/types.js';
 import { analyzeInitialContext } from './insights/registry.js';
+import { toContextInfo, type ContextWindowReport } from './session-context.js';
 import { appState } from './state.js';
 
 type AlertCallback = (projectId: string, results: InsightResult[]) => void;
@@ -10,28 +11,30 @@ const freshSessions = new Set<string>();
 const alertListeners: AlertCallback[] = [];
 let cleanupListenerAttached = false;
 
+/**
+ * Drop a removed session's tracking. Attached by the first tracked session, not
+ * by the first alert subscriber: the sets fill whether or not anyone listens.
+ */
+function ensureCleanupListener(): void {
+  if (cleanupListenerAttached) return;
+  cleanupListenerAttached = true;
+  appState.on('session-removed', (data?: unknown) => {
+    const d = data as { sessionId?: string } | undefined;
+    if (d?.sessionId) {
+      capturedSessions.delete(d.sessionId);
+      freshSessions.delete(d.sessionId);
+    }
+  });
+}
+
 /** Mark a session as fresh (not resumed) — call before spawnTerminal sets isResume=true */
 export function markFreshSession(sessionId: string): void {
+  ensureCleanupListener();
   freshSessions.add(sessionId);
 }
 
 /** Capture initial context on first costData for fresh sessions */
-export function captureInitialContext(
-  sessionId: string,
-  contextWindow: {
-    total_input_tokens?: number;
-    total_output_tokens?: number;
-    context_window_size?: number;
-    context_window_tokens?: number;
-    used_percentage?: number;
-    current_usage?: {
-      input_tokens?: number;
-      output_tokens?: number;
-      cache_creation_input_tokens?: number;
-      cache_read_input_tokens?: number;
-    };
-  } | undefined
-): void {
+export function captureInitialContext(sessionId: string, contextWindow: ContextWindowReport | undefined): void {
   if (!contextWindow) return;
   if (capturedSessions.has(sessionId)) return;
   if (!freshSessions.has(sessionId)) return;
@@ -39,21 +42,10 @@ export function captureInitialContext(
 
   capturedSessions.add(sessionId);
 
-  const usage = contextWindow.current_usage;
-  const totalTokens = usage
-    ? (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0)
-    : (contextWindow.total_input_tokens ?? 0) + (contextWindow.total_output_tokens ?? 0);
-
-  const DEFAULT_CONTEXT_WINDOW = 200_000;
-  const contextWindowSize = contextWindow.context_window_size ?? contextWindow.context_window_tokens ?? DEFAULT_CONTEXT_WINDOW;
-  const usedPercentage = contextWindow.used_percentage ?? (contextWindowSize > 0 ? (totalTokens / contextWindowSize) * 100 : 0);
-
   const snapshot: InitialContextSnapshot = {
     sessionId,
     timestamp: new Date().toISOString(),
-    totalTokens,
-    contextWindowSize,
-    usedPercentage,
+    ...toContextInfo(contextWindow),
   };
 
   // Find project for this session
@@ -75,22 +67,16 @@ export function captureInitialContext(
 /** Subscribe to insight alerts */
 export function onAlert(callback: AlertCallback): void {
   alertListeners.push(callback);
-  // Attach session cleanup listener once
-  if (!cleanupListenerAttached) {
-    cleanupListenerAttached = true;
-    appState.on('session-removed', (data?: unknown) => {
-      const d = data as { sessionId?: string } | undefined;
-      if (d?.sessionId) {
-        capturedSessions.delete(d.sessionId);
-        freshSessions.delete(d.sessionId);
-      }
-    });
-  }
 }
 
 /** Dismiss an insight for a project (persisted) */
 export function dismissInsight(projectId: string, insightId: string): void {
   appState.dismissInsight(projectId, insightId);
+}
+
+/** @internal Test-only: how many sessions the tracking sets still hold. */
+export function _trackedCountForTesting(): number {
+  return new Set([...capturedSessions, ...freshSessions]).size;
 }
 
 /** @internal Test-only: reset all module state */

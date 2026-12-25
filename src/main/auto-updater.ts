@@ -41,14 +41,30 @@ function disableAutoUpdater(reason: string, warn = false): () => void {
   return () => {};
 }
 
+// True from the install request until the app quits or the updater reports an error.
+let installing = false;
+
+// Nothing will quit the app now, so the next close must ask again.
+function abandonInstall(): void {
+  if (!installing) return;
+  installing = false;
+  setCloseConfirmed(false);
+}
+
 export function quitAndInstall(): void {
   // The default path runs app.quit() first; the close-confirmation handler
   // preventDefaults that, so the NSIS installer launches against the live
   // app and the process is force-killed externally, skipping flushState,
   // killAllPtys and watcher teardown. Confirm the close (runs the normal
   // teardown in the 'close' path) and let the installer kill the process.
+  installing = true;
   setCloseConfirmed(true);
-  autoUpdater.quitAndInstall(true, true);
+  try {
+    autoUpdater.quitAndInstall(true, true);
+  } catch (err) {
+    abandonInstall();
+    throw err;
+  }
 }
 
 // P1-7 (audit plan §1(iv), FORK identity) + row 64: a packaged fork build must
@@ -56,13 +72,15 @@ export function quitAndInstall(): void {
 // ZERO user env. The packaged default is the feed electron-builder bakes into
 // `resources/app-update.yml` (built from `build.publish`), which is exactly the
 // file electron-updater loads when no feed URL is set
-// (AppUpdater.loadUpdateConfig -> app.appUpdateConfigPath), so the packaged
-// path simply never calls setFeedURL. FINEVIBE_RELEASE_REPO only OVERRIDES it:
-// requiring that env var (the old behaviour) left every packaged build without
-// an updater, which matters because a Finder/Dock launch carries no shell
-// environment at all (the launcher execs the app bundle directly —
-// bin/finevibe.js — so a launch from a terminal still carries the override).
-// The npm launcher has no baked feed and still requires the env var.
+// (AppUpdater.loadUpdateConfig -> app.appUpdateConfigPath), so with the env
+// var UNSET the packaged path simply never calls setFeedURL. Actual runtime
+// behaviour of FINEVIBE_RELEASE_REPO inside the packaged app: a valid
+// "owner/repo" value OVERRIDES the baked feed via setFeedURL; a non-empty
+// MALFORMED value disables auto-update entirely; unset (the normal case — a
+// Finder/Dock launch carries no shell environment) uses the baked feed.
+// Requiring the env var (the old behaviour) left every packaged build without
+// an updater. The npm launcher (bin/finevibe.js) ships no baked feed and
+// still requires the env var — that requirement lives in the launcher, not here.
 const RELEASE_REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 // The fork constant: keep equal to `build.publish` (owner/repo) in
@@ -163,29 +181,39 @@ export function initAutoUpdater(): () => void {
    autoUpdater.autoDownload = true;
    autoUpdater.autoInstallOnAppQuit = true;
  
-  autoUpdater.on('update-available', (info) => {
+  const onUpdAvailable = (info: { version: string }): void => {
     sendToRenderer('update:available', { version: info.version });
-  });
-
-  autoUpdater.on('download-progress', (progress) => {
+  };
+  const onDownloadProgress = (progress: { percent: number }): void => {
     sendToRenderer('update:download-progress', { percent: Math.round(progress.percent) });
-  });
-
-  autoUpdater.on('update-downloaded', (info) => {
+  };
+  const onUpdDownloaded = (info: { version: string }): void => {
     sendToRenderer('update:downloaded', { version: info.version });
-  });
-
-  autoUpdater.on('error', (err) => {
+  };
+  const onError = (err: Error): void => {
+    // electron-updater reports an install that cannot start here, not by throwing.
+    abandonInstall();
     sendToRenderer('update:error', { message: err?.message ?? 'Unknown error' });
-  });
+  };
+
+  autoUpdater.on('update-available', onUpdAvailable);
+  autoUpdater.on('download-progress', onDownloadProgress);
+  autoUpdater.on('update-downloaded', onUpdDownloaded);
+  autoUpdater.on('error', onError);
 
   // Check after startup delay, then periodically. C4S-06: the handles are
-  // returned as a disposer so before-quit can stop the 4 h poll and the
-  // 10 s startup check (a check firing mid-quit races the teardown).
+  // returned as a disposer so before-quit can stop the 4 h poll, the 10 s
+  // startup check (a check firing mid-quit races the teardown) and the
+  // listeners (autoUpdater is a module singleton; re-init must not stack a
+  // second copy of every handler onto it).
   const startupTimer = setTimeout(checkForUpdates, STARTUP_DELAY_MS);
   const interval = setInterval(checkForUpdates, CHECK_INTERVAL_MS);
   return () => {
     clearTimeout(startupTimer);
     clearInterval(interval);
+    autoUpdater.removeListener('update-available', onUpdAvailable);
+    autoUpdater.removeListener('download-progress', onDownloadProgress);
+    autoUpdater.removeListener('update-downloaded', onUpdDownloaded);
+    autoUpdater.removeListener('error', onError);
   };
 }

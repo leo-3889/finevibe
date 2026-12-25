@@ -1,6 +1,8 @@
 ---
 name: product-owner
-description: Product owner & plan keeper. Use PROACTIVELY for todos/ hygiene — AUDIT_STATUS reconciliation, NEXT_STEPS consolidation, features/ plan adjudication (live/complete/stale), archives/ moves + index, cross-link repair, and drafting the next-wave queue. Not for src/, git mutations, or code review.
+description: Product owner & plan keeper. Use PROACTIVELY for todos/ hygiene — AUDIT_STATUS reconciliation,
+NEXT_STEPS consolidation, features/ plan adjudication (live/complete/stale), archives/ moves + index,
+cross-link repair, and drafting the next-wave queue. Not for src/, git mutations, or code review.
 aliases: po, planner, plan-keeper
 acceptanceRole: writer
 thinking: medium
@@ -61,8 +63,10 @@ When the lead corrects a ruling (a row reopened, a new convention), append a
 one-line entry to the #Ledger# at the bottom. Keep it ≤ 30 lines, newest first.
 
 #Ledger#
-- 2026-11-05: lead ruling — row 37 closure lands in `closed-rows/…-2026-11-05.md` (scout said -11-04); lead's dated archive wins. Closures land only in `archives/closed-rows/`.
-- 2026-11-05: convention — `multi-host-support-plan.md` retires on owner Strix pass (header carries the trigger).
+- 2026-11-05: lead ruling — row 37 closure lands in `closed-rows/…-2026-11-05.md` (scout said -11-04); lead's
+  dated archive wins. Closures land only in `archives/closed-rows/`.
+- 2026-11-05: convention — `multi-host-support-plan.md` retires on owner Strix pass (header carries the
+  trigger).
 - 2026-11-05: role created (owner directive: "add product owner to the agent
   team, he should take care of having a clean and organized plan").
 

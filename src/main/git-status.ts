@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { GitWorktree, GitFileEntry } from '../shared/types';
 import { canonicalPath } from './fs-utils';
-import { getFullPath } from './pty-manager';
+import { getFullPathAsync } from './pty-manager';
 import { isMac, isWin, whichCmd } from './platform';
 
 export type { GitWorktree, GitFileEntry } from '../shared/types';
@@ -20,7 +20,7 @@ const GIT_STATUS_MAX_BUFFER = 8 * 1024 * 1024;
 // /opt/homebrew/bin), and Nix/conda installs are equally invisible on Linux:
 // the spawn ENOENTed and getGitStatus mapped it to NOT_A_REPO — a healthy
 // repo reads as "not a git repo" and the git panel silently dies. Resolution
-// mirrors github-cli.ts: per-OS install candidates first, then a
+// install-candidate probe: per-OS install candidates first, then a
 // `which`/`where` probe fed the login-shell PATH from pty-manager, then the
 // plain name. The first candidate that answers `git --version` wins. The
 // probe is async and cached; spawns use the cached path (sync fallback
@@ -51,12 +51,15 @@ export function gitCandidatePaths(): string[] {
 let gitBinaryCache: string | null = null;
 let gitProbe: Promise<string> | null = null;
 
-function probeGit(binary: string): Promise<string | null> {
+async function probeGit(binary: string): Promise<string | null> {
+  // Async twin on purpose: the first git call of a launch lands while the window
+  // paints, and the sync one would block main on a PowerShell / login-shell spawn.
+  const env = { ...process.env, PATH: await getFullPathAsync() };
   const { promise, resolve } = Promise.withResolvers<string | null>();
   execFile(
     binary,
     ['--version'],
-    { timeout: GIT_PROBE_TIMEOUT_MS, env: { ...process.env, PATH: getFullPath() }, windowsHide: true },
+    { timeout: GIT_PROBE_TIMEOUT_MS, env, windowsHide: true },
     (err, stdout) => resolve(err ? null : stdout),
   );
   return promise;
@@ -76,15 +79,16 @@ async function probeGitBinary(): Promise<string> {
       return candidate;
     }
   }
-  // PATH-widened probe (github-cli.ts:70-77 pattern): resolve the name
+  // PATH-widened probe (same pattern as resolve-binary): resolve the name
   // through the login-shell PATH, then validate the resolved path answers.
   // `where` on Windows can print several hits — the first wins.
   try {
+    const env = { ...process.env, PATH: await getFullPathAsync() };
     const { promise, resolve, reject } = Promise.withResolvers<string>();
     execFile(
       whichCmd,
       [isWin ? 'git.exe' : 'git'],
-      { env: { ...process.env, PATH: getFullPath() }, timeout: GIT_PROBE_TIMEOUT_MS, windowsHide: true },
+      { env, timeout: GIT_PROBE_TIMEOUT_MS, windowsHide: true },
       (err, stdout) => (err ? reject(err) : resolve(stdout.trim().split('\n')[0].trim())),
     );
     const found = await promise;
@@ -136,6 +140,22 @@ function isSpawnMissing(err: unknown): boolean {
   return (err as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+/** The listing was cut off: past maxBuffer, or killed at the timeout. What git
+ * printed so far is a fragment, so its counts mean nothing. Async execFile
+ * reports maxBuffer as ERR_CHILD_PROCESS_STDIO_MAXBUFFER; ENOBUFS is the sync
+ * spelling. */
+function isCutOff(err: unknown): boolean {
+  const { code, killed } = err as { code?: unknown; killed?: boolean };
+  return killed === true || code === 'ENOBUFS' || code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+}
+
+/** Argv for a command that names files. Without --literal-pathspecs git reads a
+ * file name as a pattern: `[id].tsx` also matches `i.tsx`, so discarding one
+ * file reverted the other. */
+function perFile(...args: string[]): string[] {
+  return ['--literal-pathspecs', ...args];
+}
+
 function gitNotFoundFailure(): Error {
   const err = new Error('git executable not found (GIT_NOT_FOUND): install git, then restart the app');
   (err as NodeJS.ErrnoException).code = 'GIT_NOT_FOUND';
@@ -167,7 +187,7 @@ export interface GitStatus {
   modified: number;
   untracked: number;
   conflicted: number;
-  /** C5G-05: listing exceeded maxBuffer (ENOBUFS) - tree is huge, counts unusable. */
+  /** C5G-05: the listing was cut off (maxBuffer or timeout), counts unusable. */
   errored?: boolean;
   /** GIT_NOT_FOUND: the `git` spawn ENOENTed — no git binary is reachable
    * (git not installed, or a GUI-launched app whose PATH misses the install).
@@ -234,12 +254,12 @@ export function getGitStatus(cwd: string): Promise<GitStatus> {
       { cwd, timeout: 5000, maxBuffer: GIT_STATUS_MAX_BUFFER },
       (err, stdout) => {
         if (err) {
-          // C5G-05: a porcelain listing past maxBuffer dies with ENOBUFS, not a
-          // "not a repo" error. Reporting NOT_A_REPO made a huge repo read as a
-          // clean tree — the bar vanished and the panel showed "No changes".
-          // Flag it distinctly so the renderer surfaces a message; `isGitRepo`
-          // stays true so the bar doesn't disappear on an oversized repo.
-          if ((err as NodeJS.ErrnoException).code === 'ENOBUFS') {
+          // C5G-05: a cut-off listing is not a "not a repo" error. Reporting
+          // NOT_A_REPO made a huge or slow repo read as a clean tree — the bar
+          // vanished and the panel showed "No changes". Flag it distinctly so
+          // the renderer surfaces a message; `isGitRepo` stays true so the bar
+          // doesn't disappear.
+          if (isCutOff(err)) {
             resolve({ ...NOT_A_REPO, isGitRepo: true, errored: true });
             return;
           }
@@ -261,13 +281,15 @@ export function getGitStatus(cwd: string): Promise<GitStatus> {
   });
 }
 
+const DIFF_CUT_OFF_NOTE = '(diff cut off here: too large or too slow to show in full)';
+
 export function getGitDiff(cwd: string, filePath: string, area: string): Promise<string> {
   if (area === 'untracked') return readUntrackedDiff(path.join(cwd, filePath), filePath);
   return new Promise((resolve) => {
 
     const args = area === 'staged'
-      ? ['diff', '--cached', '--', filePath]
-      : ['diff', '--', filePath];
+      ? perFile('diff', '--cached', '--', filePath)
+      : perFile('diff', '--', filePath);
 
     execFile(
       gitBinary(),
@@ -278,7 +300,8 @@ export function getGitDiff(cwd: string, filePath: string, area: string): Promise
           resolve('(no diff available)');
           return;
         }
-        resolve(stdout);
+        // A cut-off diff looks complete to the reader; say that it is not.
+        resolve(err && isCutOff(err) ? `${stdout}\n${DIFF_CUT_OFF_NOTE}` : stdout);
       }
     );
   });
@@ -344,13 +367,26 @@ export function parseFilesOutput(stdout: string): GitFileEntry[] {
 }
 
 export function getGitFiles(cwd: string): Promise<GitFileEntry[]> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     execFile(
       gitBinary(),
       ['status', '--porcelain=v2', '-z', '--untracked-files=all'],
       { cwd, timeout: 5000, maxBuffer: GIT_STATUS_MAX_BUFFER },
       (err, stdout) => {
         if (err) {
+          // OPEN-134: a cut-off listing (huge or slow tree) and spawn ENOENT
+          // (no git binary) used to resolve [], indistinguishable from a clean
+          // tree — the git panel showed no changes and lead-review composed a
+          // digest of nothing. Reject with the same diagnostic codes getGitStatus
+          // surfaces; git's own failures (not a repo) still resolve [].
+          if (isCutOff(err)) {
+            reject(Object.assign(new Error('git status listing cut off (ENOBUFS): tree too large or too slow to enumerate'), { code: 'ENOBUFS' }));
+            return;
+          }
+          if (isSpawnMissing(err)) {
+            reject(gitNotFoundFailure());
+            return;
+          }
           resolve([]);
           return;
         }
@@ -434,11 +470,11 @@ export async function createGitBranch(cwd: string, branch: string): Promise<void
 }
 
 export function gitStageFile(cwd: string, filePath: string): Promise<void> {
-  return execGit(cwd, ['add', '--', filePath]);
+  return execGit(cwd, perFile('add', '--', filePath));
 }
 
 export function gitUnstageFile(cwd: string, filePath: string): Promise<void> {
-  return execGit(cwd, ['reset', 'HEAD', '--', filePath]);
+  return execGit(cwd, perFile('reset', 'HEAD', '--', filePath));
 }
 
 /** P1-17: the untracked branch is a real recursive delete, so every
@@ -474,15 +510,15 @@ export async function gitDiscardFile(cwd: string, filePath: string, area: GitFil
   if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(`Refusing to discard ${JSON.stringify(filePath)}: at or outside the repository root`);
   }
-  if (area !== 'untracked') return execGit(cwd, ['checkout', '--', filePath]);
+  if (area !== 'untracked') return execGit(cwd, perFile('checkout', '--', filePath));
   // Git-slash pathspec: entry.path arrives in git's own spelling, and a
   // native backslash would read as a pathspec escape.
   const pathspec = filePath.split(path.sep).join('/');
-  const untracked = (await execGitWithOutput(cwd, ['ls-files', '--others', '--exclude-standard', '--', pathspec])).trim();
+  const untracked = (await execGitWithOutput(cwd, perFile('ls-files', '--others', '--exclude-standard', '--', pathspec))).trim();
   if (untracked === '') {
     throw new Error(`Refusing to discard ${JSON.stringify(filePath)}: git reports no untracked file there`);
   }
-  const tracked = (await execGitWithOutput(cwd, ['ls-files', '--', pathspec])).trim();
+  const tracked = (await execGitWithOutput(cwd, perFile('ls-files', '--', pathspec))).trim();
   if (tracked !== '') {
     throw new Error(`Refusing to discard ${JSON.stringify(filePath)}: it carries tracked files`);
   }
@@ -490,7 +526,7 @@ export async function gitDiscardFile(cwd: string, filePath: string, area: GitFil
   // holding an ignored `.env`, `node_modules/` or build output passes both
   // listings while the recursive rm below would take that content too. A
   // discard only ever deletes what git listed: ignored content refuses.
-  const ignored = (await execGitWithOutput(cwd, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', pathspec])).trim();
+  const ignored = (await execGitWithOutput(cwd, perFile('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', pathspec))).trim();
   if (ignored !== '') {
     throw new Error(`Refusing to discard ${JSON.stringify(filePath)}: it holds git-ignored files (${ignored.split('\n')[0]}${ignored.includes('\n') ? ', ...' : ''}); delete them yourself first`);
   }

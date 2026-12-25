@@ -38,7 +38,7 @@ const h = vi.hoisted(() => ({
   preferences: {} as Record<string, unknown>,
   addTask: vi.fn(),
   updateTask: vi.fn(),
-  addTag: vi.fn(),
+  addTag: vi.fn((name: string): { name: string; color: string } | undefined => ({ name, color: 'blue' })),
   runTask: vi.fn(),
 }));
 
@@ -416,11 +416,29 @@ describe('showTaskModal - tag editor', () => {
     input.value = ' urgent ';
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await flush();
-    expect(h.addTag).toHaveBeenCalledWith('urgent');
+    expect(h.addTag).toHaveBeenCalledWith('urgent', undefined, undefined);
     expect(tagPills()).toHaveLength(1);
     expect(tagPills()[0].dataset.color).toBe('color-urgent');
     expect(input.value).toBe('');
     expect(autocomplete().style.display).toBe('none');
+  });
+
+  it('keeps the typed text and saves no tag when the palette is full', async () => {
+    h.board = board({ tags: [] });
+    showTaskModal('create', undefined, undefined, { tags: ['old'] });
+    h.addTag.mockReturnValue(undefined);
+    try {
+      const input = tagInput();
+      input.value = 'extra';
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      expect(input.value).toBe('extra');
+      expect(tagPills()).toHaveLength(1);
+      (document.getElementById('modal-taskTitle') as HTMLInputElement).value = 'T';
+      await submit();
+      expect(lastAddTask().tags).toBeUndefined();
+    } finally {
+      h.addTag.mockImplementation((name: string) => ({ name, color: 'blue' }));
+    }
   });
 
   it('does not add a duplicate tag', () => {
@@ -634,18 +652,35 @@ describe('showTaskModal - run button (edit mode only)', () => {
   it('saves the edits, closes and runs the task', async () => {
     const t = task({ prompt: 'original' });
     showTaskModal('edit', t);
-    (document.getElementById('modal-taskTitle') as HTMLInputElement).value = '';
+    // OPEN-220: Run now honors the title rule; keep the stored title here and
+    // exercise the prompt fallback.
+    (document.getElementById('modal-taskTitle') as HTMLInputElement).value = 'Ship it';
     (document.getElementById('modal-prompt') as HTMLTextAreaElement).value = '  edited  ';
     document.getElementById('modal-actions')!.querySelector<HTMLElement>('.board-modal-run-btn')!.click();
     await flush();
 
     const [id, updates] = lastUpdate();
     expect(id).toBe('t1');
-    // A cleared title/prompt fall back to the stored values; a cleared prompt is
+    // A cleared prompt falls back to the stored value; a cleared prompt is
     // not overwritten by whitespace.
     expect(updates).toMatchObject({ title: 'Ship it', prompt: 'edited' });
     expect(isOpen()).toBe(false);
-    expect(h.runTask).toHaveBeenCalledWith(t);
+    // OPEN-208: the modal was opened without a projectId (active-project
+    // path), so Run rides along with undefined.
+    expect(h.runTask).toHaveBeenCalledWith(t, undefined);
+  });
+
+  it('OPEN-220: Run with a cleared title errors, keeps the modal open, and saves/runs nothing', async () => {
+    const t = task();
+    showTaskModal('edit', t);
+    (document.getElementById('modal-taskTitle') as HTMLInputElement).value = '   ';
+    document.getElementById('modal-actions')!.querySelector<HTMLElement>('.board-modal-run-btn')!.click();
+    await flush();
+
+    expect(body().querySelector('#modal-error-taskTitle')?.textContent).toBe('Title is required');
+    expect(isOpen()).toBe(true);
+    expect(h.updateTask).not.toHaveBeenCalled();
+    expect(h.runTask).not.toHaveBeenCalled();
   });
 
   it('is removed when the dialog closes', () => {

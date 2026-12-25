@@ -11,6 +11,8 @@ let cachedKey: Buffer | null = null;
  * rethrows the cached reason without touching PowerShell.
  */
 let legacyKeyError: string | null = null;
+/** Same contract for the v10 master key: one failed lookup per import. */
+let masterKeyError: Error | null = null;
 
 /** Bounded so a hung PowerShell spawn cannot block the import. */
 const DPAPI_TIMEOUT_MS = 15_000;
@@ -36,6 +38,16 @@ function dpapiUnprotect(encryptedB64: string): Buffer {
 
 function getMasterKey(): Buffer {
   if (cachedKey) return cachedKey;
+  if (masterKeyError) throw masterKeyError;
+  try {
+    return (cachedKey = readMasterKey());
+  } catch (err) {
+    masterKeyError = err as Error;
+    throw err;
+  }
+}
+
+function readMasterKey(): Buffer {
   const userDataDir = chromeUserDataDir();
   if (!userDataDir) throw new Error('Chrome user data directory not found');
   const statePath = localStatePath(userDataDir);
@@ -65,8 +77,7 @@ function getMasterKey(): Buffer {
   if (blob.subarray(0, 5).toString('ascii') !== 'DPAPI') {
     throw new Error('encrypted_key missing DPAPI prefix');
   }
-  cachedKey = dpapiUnprotect(blob.subarray(5).toString('base64'));
-  return cachedKey;
+  return dpapiUnprotect(blob.subarray(5).toString('base64'));
 }
 
 /**
@@ -115,4 +126,5 @@ export function decryptValue(encrypted: Buffer): Buffer | null {
 export function _resetCache(): void {
   cachedKey = null;
   legacyKeyError = null;
+  masterKeyError = null;
 }

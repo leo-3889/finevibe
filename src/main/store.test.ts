@@ -5,6 +5,7 @@ vi.mock('fs', () => ({
   readFileSync: vi.fn(),
   openSync: vi.fn(),
   fchmodSync: vi.fn(),
+  chmodSync: vi.fn(),
   writeSync: vi.fn(),
   fsyncSync: vi.fn(),
   closeSync: vi.fn(),
@@ -219,6 +220,27 @@ describe('loadState', () => {
     saveState(loaded);
     expect(String(mockWriteSync.mock.calls[0][1])).not.toContain('hostId');
   });
+
+  it('loads a state.json carrying the removed readinessExcludedProviders key (OPEN-85)', () => {
+    // The preference was removed from types/defaults/allowlist; an old file
+    // still carrying it is a VALID file: hydrate normalizes, never strips, so
+    // the records survive and the stale key rides along harmlessly until the
+    // next save (the store:save allowlist drops it there).
+    const legacy = {
+      version: 1,
+      projects: [{ id: 'p1', name: 'Test', path: '/test', sessions: [], activeSessionId: null, layout: { mode: 'tabs', splitPanes: [], splitDirection: 'horizontal' } }],
+      activeProjectId: 'p1',
+      preferences: { ...DEFAULT_PREFERENCES, readinessExcludedProviders: ['claude'] },
+    };
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify(legacy));
+
+    const loaded = loadState();
+    expect(loaded.projects.map((p) => p.id)).toEqual(['p1']);
+    expect(loaded.activeProjectId).toBe('p1');
+    const serialized = JSON.stringify(loaded);
+    expect(serialized).toContain('readinessExcludedProviders'); // tolerated, not rejected
+  });
 });
 
 describe('saveState', () => {
@@ -299,6 +321,29 @@ describe('saveState', () => {
     expect(written.preferences.statusLineConsentByDir).toEqual({ '/x': { consent: 'granted', command: 'c' } });
     // And a main-side read sees them too.
     expect(loadState().preferences.statusLineConsent).toBe('declined');
+  });
+
+  // OPEN-109: a payload WITHOUT a `preferences` object used to skip the graft
+  // entirely (early return), and saveState's normalization then replaced the
+  // cached preferences with defaults - erasing every main-owned consent on a
+  // renderer write that merely omitted the object. The graft now normalizes
+  // at the boundary, so the consent survives.
+  it('grafts main-owned consents onto a payload that omits preferences (OPEN-109)', () => {
+    const withConsent = {
+      ...makeDefaultState(),
+      preferences: {
+        ...makeDefaultState().preferences!,
+        statusLineConsent: 'granted' as const,
+      },
+    };
+    saveState(withConsent);
+    vi.advanceTimersByTime(300);
+    const stripped = makeDefaultState();
+    delete stripped.preferences;
+    saveState(stripped);
+    vi.advanceTimersByTime(300);
+    const written = JSON.parse(String(mockWriteSync.mock.calls[1][1]));
+    expect(written.preferences.statusLineConsent).toBe('granted');
   });
 
   // SA-P1-1: the B2 root-change hook calls invalidateStateCache() immediately
@@ -546,6 +591,17 @@ describe('saveStateSync', () => {
 });
 
 describe('flushState', () => {
+  it('a sync save is the newest state: neither the flush nor the armed timer goes back', () => {
+    saveState({ ...makeDefaultState(), activeProjectId: 'older' }); // leading write
+    saveState({ ...makeDefaultState(), activeProjectId: 'older-2' }); // trailing armed
+    saveStateSync({ ...makeDefaultState(), activeProjectId: 'newest' }); // window closed
+    vi.advanceTimersByTime(1_000);
+    flushState(); // quit
+    const written = mockWriteSync.mock.calls.map((c) => JSON.parse(String(c[1])).activeProjectId);
+    expect(written.slice(written.indexOf('newest'))).not.toContain('older-2');
+    expect(written.at(-1)).toBe('newest');
+  });
+
   it('writes pending state immediately and disarms the trailing timer', () => {
     saveState(makeDefaultState()); // leading write
     saveState({ ...makeDefaultState(), activeProjectId: 'pending' }); // trailing armed
@@ -600,10 +656,55 @@ describe('main-owned gate root set (P1-12)', () => {
     expect(getKnownProjectPaths()).toEqual(['/mock/home/projects/real']);
   });
 
+  // OPEN-104: the forbidden-tree and home compares are CONTAINMENT checks,
+  // not equality: a project inside a CLI config tree (~/.claude/projects)
+  // and an ancestor of the home root (/mock) both gate whole forbidden
+  // trees through isWithinKnownProject's prefix match.
+  it('saveState refuses a project inside a CLI config tree and an ancestor of the home root', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    saveState({
+      ...makeDefaultState(),
+      projects: [
+        projectAt('/mock/home/.claude/projects'), // inside the config tree
+        projectAt('/mock'), // ancestor of the home root
+        projectAt('/mock/home/projects/real'), // normal project accepted
+      ],
+    });
+    expect(getKnownProjectPaths()).toEqual(['/mock/home/projects/real']);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('/mock/home/.claude/projects'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('ancestor of home root'));
+    warn.mockRestore();
+  });
+
+  // OPEN-107: invalidateStateCache also drops the derived gate-root memo -
+  // without it getKnownProjectPaths keeps answering roots validated against
+  // the pre-invalidation state even after a forced invalidation.
+  it('invalidateStateCache drops the known-project memo (OPEN-107)', () => {
+    mockExistsSync.mockReturnValue(true);
+    const disk = (p: string): string => JSON.stringify({
+      version: 1, projects: [projectAt(p)], activeProjectId: null,
+    });
+    mockReadFileSync.mockReturnValue(disk('/mock/home/projects/a'));
+    expect(getKnownProjectPaths()).toEqual(['/mock/home/projects/a']);
+    mockReadFileSync.mockReturnValue(disk('/mock/home/projects/b'));
+    invalidateStateCache();
+    expect(getKnownProjectPaths()).toEqual(['/mock/home/projects/b']);
+  });
+
   it('saveState persists the renderer payload verbatim (persistence is not the gate)', () => {
     saveState({ ...makeDefaultState(), projects: [projectAt(FS_ROOT)] });
     const written = JSON.parse(String(mockWriteSync.mock.calls[0][1]));
     expect(written.projects.map((p: ProjectRecord) => p.path)).toContain(FS_ROOT);
+  });
+
+  it('carries projectFolders through save and load verbatim (additive top-level field)', () => {
+    const folders = [{ id: 'f1', name: 'Group', projectIds: ['p1'] }];
+    saveState({ ...makeDefaultState(), projectFolders: folders });
+    const written = String(mockWriteSync.mock.calls[0][1]);
+    expect(JSON.parse(written).projectFolders).toEqual(folders);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(written);
+    expect(loadState().projectFolders).toEqual(folders);
   });
 
   it('loadState drops persisted projects that fail root validation and logs drops', () => {
@@ -901,6 +1002,8 @@ describe('state recovery and the migration seam (SA-P2-8)', () => {
     expect(pathEnds(mockWriteFileSync.mock.calls[0]![0], 'state.json.good')).toBe(true);
     expect(JSON.parse(String(mockWriteFileSync.mock.calls[0]![1])).activeProjectId).toBe('committed');
     expect(mockWriteFileSync.mock.calls[0]![2]).toEqual({ mode: 0o600 });
+    // An older build left the file 0644, and the write mode applies only on create.
+    expect(vi.mocked(fs.chmodSync)).toHaveBeenCalledWith(mockWriteFileSync.mock.calls[0]![0], 0o600);
     // The mirror runs after the commit rename, never before it.
     expect(mockRenameSync.mock.invocationCallOrder[0]!).toBeLessThan(
       mockWriteFileSync.mock.invocationCallOrder[0]!,

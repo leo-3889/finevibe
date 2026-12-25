@@ -247,3 +247,36 @@ describe('shouldDisableHardwareAcceleration (row 85 GPU escape hatch)', () => {
     expect(call).toBeLessThan(ready);
   });
 });
+
+describe('AppImage environment', () => {
+  const dir = '/tmp/.mount_FineVi1';
+
+  it('removes the image entries and the empty ones, and keeps what the user had', async () => {
+    const { stripAppImageEnv } = await loadPlatform();
+    const env: Record<string, string | undefined> = {
+      APPDIR: dir, APPIMAGE: '/home/u/F.AppImage', APPIMAGE_EXTRACT_AND_RUN: '1', ARGV0: './F.AppImage', OWD: '/home/u',
+      LD_LIBRARY_PATH: `${dir}/usr/lib:/opt/cuda/lib:`,
+      GSETTINGS_SCHEMA_DIR: `${dir}/usr/share/glib-2.0/schemas:`,
+      PATH: `${dir}:${dir}/usr/sbin:/usr/bin:${dir}2/bin`,
+    };
+    stripAppImageEnv(env);
+    expect(env).toEqual({
+      APPIMAGE: '/home/u/F.AppImage', APPIMAGE_EXTRACT_AND_RUN: '1',
+      LD_LIBRARY_PATH: '/opt/cuda/lib', PATH: `/usr/bin:${dir}2/bin`,
+    });
+  });
+
+  it('changes nothing outside an AppImage', async () => {
+    const { stripAppImageEnv } = await loadPlatform();
+    const env = { LD_LIBRARY_PATH: '/a::/b', ARGV0: 'x' };
+    stripAppImageEnv(env);
+    expect(env).toEqual({ LD_LIBRARY_PATH: '/a::/b', ARGV0: 'x' });
+  });
+
+  it('hides the image from terminals without touching the updater variables', async () => {
+    const { terminalEnv } = await loadPlatform();
+    const env = { APPIMAGE: '/F', APPIMAGE_EXTRACT_AND_RUN: '1', HOME: '/home/u' };
+    expect(terminalEnv(env)).toEqual({ HOME: '/home/u' });
+    expect(env.APPIMAGE).toBe('/F');
+  });
+});

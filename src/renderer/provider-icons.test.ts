@@ -123,7 +123,7 @@ const auditedIds = [...new Set([...registryIds, ...unionIds])].sort();
 describe('provider icon assets', () => {
   it('the provider registry and the ProviderId union name the same providers', () => {
     const unregistered = registryIds.filter((id) => !unionIds.includes(id)).sort();
-    const untyped = unionIds.filter((id) => !registryIds.includes(id)).sort();
+    const untyped = unionIds.filter((id) => !(registryIds as string[]).includes(id)).sort();
     // An id the registry serves but the union omits is a type hole in the
     // renderers' templates; an id in the union with no provider can never render.
     expect(unregistered, `ProviderId union is missing: ${unregistered.join(', ')}`).toEqual([]);

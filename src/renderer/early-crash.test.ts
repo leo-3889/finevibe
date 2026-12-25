@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { drainEarlyCrashes } from './early-crash';
@@ -30,5 +32,14 @@ describe('drainEarlyCrashes', () => {
   it('survives a non-array global (tampered/absent handler)', () => {
     window.__fvEarlyCrash = 'not-an-array' as unknown as string[];
     expect(drainEarlyCrashes()).toEqual([]);
+  });
+
+  // Main does not listen to the renderer console, so a plain console.error never
+  // reaches finevibe.log. index.ts is the entry point and cannot be imported here.
+  it('reports crashes through rlog, the only path to finevibe.log', () => {
+    const source = readFileSync(join(process.cwd(), 'src/renderer/index.ts'), 'utf-8');
+    const body = source.slice(source.indexOf('function reportRendererError'), source.indexOf('for (const entry of drainEarlyCrashes())'));
+    expect(body).toContain("rlog('error', ");
+    expect(body).not.toContain('console.');
   });
 });

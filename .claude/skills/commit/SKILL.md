@@ -17,7 +17,8 @@ Create a git commit for the current staged (or unstaged) changes using a structu
 
 3. **Stage files if nothing is staged:**
    - If there are no staged changes but there are modified/untracked files, stage the relevant ones.
-   - Only stage files that are relevant to the current task or session. Do NOT stage unrelated changes that happen to exist in the working tree.
+   - Only stage files that are relevant to the current task or session. Do NOT stage unrelated changes that
+     happen to exist in the working tree.
    - NEVER stage files that likely contain secrets (`.env`, `credentials.json`, `.key` files, etc.).
    - Prefer staging specific files by name over `git add -A`.
 
@@ -47,7 +48,8 @@ Create a git commit for the current staged (or unstaged) changes using a structu
    - Keep it concise — one line, no period at the end
    - Focus on the "what" and "why", not the "how"
 
-6. **If `$ARGUMENTS` is provided**, use it as guidance or context for the commit message. It may be a description of what was done, a hint about the prefix to use, or a full message to refine.
+6. **If `$ARGUMENTS` is provided**, use it as guidance or context for the commit message. It may be a
+   description of what was done, a hint about the prefix to use, or a full message to refine.
 
 7. **Create the commit** using a HEREDOC for the message:
    ```

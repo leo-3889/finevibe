@@ -2,10 +2,10 @@ import {
   initSession,
   setHookStatus,
   notifyInterrupt,
-  setIdle,
   removeSession,
   getStatus,
   noteInspectorEvents,
+  noteSessionActivity,
   onChange,
   setBackgroundTasks,
   getBackgroundTasks,
@@ -19,16 +19,16 @@ beforeEach(() => {
 });
 
 describe('initSession', () => {
-  it('sets status to waiting', () => {
+  it('seeds the neutral ready status, not waiting (OPEN-49)', () => {
     initSession('s1');
-    expect(getStatus('s1')).toBe('waiting');
+    expect(getStatus('s1')).toBe('ready');
   });
 
   it('notifies listeners', () => {
     const cb = vi.fn();
     onChange(cb);
     initSession('s1');
-    expect(cb).toHaveBeenCalledWith('s1', 'waiting');
+    expect(cb).toHaveBeenCalledWith('s1', 'ready');
   });
 });
 
@@ -48,6 +48,16 @@ describe('setHookStatus', () => {
     // genuinely unknown id cannot reach here.
     setHookStatus('s1', 'working');
     expect(getStatus('s1')).toBe('working');
+  });
+
+  it('SessionStart is ready, and a mid-session one (/clear, compaction) keeps a completed turn', () => {
+    initSession('s1');
+    setHookStatus('s1', 'ready', 'SessionStart');
+    expect(getStatus('s1')).toBe('ready');
+    setHookStatus('s1', 'working', 'UserPromptSubmit');
+    setHookStatus('s1', 'completed', 'Stop');
+    setHookStatus('s1', 'ready', 'SessionStart');
+    expect(getStatus('s1')).toBe('completed');
   });
 
   it('sets completed status', () => {
@@ -115,7 +125,7 @@ describe('notifyInterrupt', () => {
   it('does nothing when not in working or input state', () => {
     initSession('s1');
     notifyInterrupt('s1');
-    expect(getStatus('s1')).toBe('waiting');
+    expect(getStatus('s1')).toBe('ready');
 
     setHookStatus('s1', 'completed');
     notifyInterrupt('s1');
@@ -181,34 +191,9 @@ describe('notifyInterrupt', () => {
   });
 });
 
-describe('setIdle', () => {
-  it('sets idle status', () => {
-    initSession('s1');
-    setHookStatus('s1', 'working');
-    setIdle('s1');
-    expect(getStatus('s1')).toBe('idle');
-  });
-
-  it('does nothing for unknown session', () => {
-    initSession('s1');
-    setHookStatus('s1', 'working');
-    const cb = vi.fn();
-    onChange(cb);
-    setIdle('unknown'); // must not throw
-    // No entry is created for the unknown id: it keeps resolving to the
-    // default idle status.
-    expect(getStatus('unknown')).toBe('stopped');
-    // Surviving state untouched: a stray setIdle must not sweep live rows.
-    expect(getStatus('s1')).toBe('working');
-    // No spurious change event for a session that does not exist.
-    expect(cb).not.toHaveBeenCalled();
-  });
-});
-
 describe('getStatus', () => {
   it('returns stopped for a session with no state entry', () => {
-    // 'stopped' means "never started in this run"; `idle` is reserved for a PTY
-    // that exited (setIdle), so the two are no longer the same glyph.
+    // 'stopped' means "never started in this run"; a running CLI is `ready`.
     expect(getStatus('unknown')).toBe('stopped');
   });
 });
@@ -218,7 +203,7 @@ describe('removeSession', () => {
     initSession('s1');
     setHookStatus('s1', 'working');
     removeSession('s1');
-    expect(getStatus('s1')).toBe('stopped'); // no entry left: never started, not idle
+    expect(getStatus('s1')).toBe('stopped'); // no entry left: never started
   });
 
   it('does nothing for unknown session', () => {
@@ -313,12 +298,53 @@ describe('Stop-resolved-working fallback', () => {
     expect(getStatus('s1')).toBe('working');
   });
 
-  it('is cleared when the session goes idle before firing', () => {
+  it('is cleared when the session is removed before firing', () => {
     initSession('s1');
     setHookStatus('s1', 'working', 'Stop');
-    setIdle('s1');
+    removeSession('s1');
     vi.advanceTimersByTime(10 * 60 * 1000);
-    expect(getStatus('s1')).toBe('idle');
+    expect(getStatus('s1')).toBe('stopped');
+  });
+
+  // Live PTY output (a spinner redraw during one long tool call) is activity
+  // too: the fallback must fire only after a FULL 10 min of silence, counted
+  // from the last PTY chunk, not from the Stop.
+  it('defers past the 10-min mark while the PTY is still producing output', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working', 'UserPromptSubmit');
+    setHookStatus('s1', 'working', 'Stop');
+    vi.advanceTimersByTime(9 * 60 * 1000);
+    noteSessionActivity('s1'); // spinner redraw at the 9-min mark
+    vi.advanceTimersByTime(60 * 1000); // past the original 10-min mark
+    expect(getStatus('s1')).toBe('working');
+    vi.advanceTimersByTime(9 * 60 * 1000); // deferred window, still 1 min short
+    expect(getStatus('s1')).toBe('working');
+    vi.advanceTimersByTime(60 * 1000); // a full 10 min of silence since the last chunk
+    expect(getStatus('s1')).toBe('completed');
+  });
+
+  it('completes at 10 min when no PTY output arrived inside the window', () => {
+    initSession('s1');
+    noteSessionActivity('s1'); // last output 11 min before the Stop
+    vi.advanceTimersByTime(11 * 60 * 1000);
+    setHookStatus('s1', 'working', 'Stop');
+    vi.advanceTimersByTime(10 * 60 * 1000);
+    expect(getStatus('s1')).toBe('completed');
+  });
+
+  it('noteSessionActivity is a no-op for an unknown session', () => {
+    noteSessionActivity('ghost'); // must not throw or seed a session
+    expect(getStatus('ghost')).toBe('stopped');
+  });
+
+  it('drops the timestamp when the session is removed', () => {
+    initSession('s1');
+    noteSessionActivity('s1');
+    removeSession('s1');
+    // A removed session can no longer record activity, and none is kept:
+    // the entry cannot outlive the session that owns it.
+    noteSessionActivity('s1');
+    expect(getStatus('s1')).toBe('stopped');
   });
 });
 
@@ -354,12 +380,46 @@ describe('in-flight subagents suppress completed', () => {
     expect(getStatus('s1')).toBe('completed');
   });
 
+  it('a stop without an id ends one start without an id', () => {
+    initSession('s1');
+    setHookStatus('s1', 'working');
+    noteInspectorEvents('s1', [ev('subagent_start', 'A'), ev('subagent_start'), ev('subagent_stop', 'A'), ev('subagent_start')]);
+    setHookStatus('s1', 'completed');
+    noteInspectorEvents('s1', [ev('subagent_stop')]);
+    expect(getStatus('s1')).toBe('working');
+    noteInspectorEvents('s1', [ev('subagent_stop')]);
+    expect(getStatus('s1')).toBe('completed');
+  });
+
   it('a lost SubagentStop cannot wedge the session: the backstop completes it', () => {
     initSession('s1');
     setHookStatus('s1', 'working');
     noteInspectorEvents('s1', [ev('subagent_start', 'A')]);
     setHookStatus('s1', 'completed');
     vi.advanceTimersByTime(10 * 60 * 1000);
+    expect(getStatus('s1')).toBe('completed');
+  });
+
+  // The in-flight release does not clear the Stop fallback, so the defer branch
+  // must re-arm only while the session is still 'working'.
+  it('does not cycle the deferred timer once the session completed', () => {
+    initSession('s1');
+    noteInspectorEvents('s1', [ev('subagent_start', 'A')]);
+    setHookStatus('s1', 'working', 'Stop'); // arms the fallback (completed held)
+    setHookStatus('s1', 'completed', 'Transcript'); // in-flight: held back as working
+    expect(getStatus('s1')).toBe('working');
+
+    noteInspectorEvents('s1', [ev('subagent_stop', 'A')]); // last child stops
+    expect(getStatus('s1')).toBe('completed');
+
+    const cb = vi.fn();
+    onChange(cb);
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    noteSessionActivity('s1'); // spinner at the 5-min mark
+    vi.advanceTimersByTime(10 * 60 * 1000); // past the armed checkpoint
+    expect(cb).not.toHaveBeenCalled();
+    // The checkpoint deferred and dropped the timer instead of cycling it.
+    expect(vi.getTimerCount()).toBe(0);
     expect(getStatus('s1')).toBe('completed');
   });
 
@@ -372,7 +432,7 @@ describe('in-flight subagents suppress completed', () => {
     expect(getStatus('s1')).toBe('completed');
   });
 
-  it('is scoped per session and cleared on init/idle/remove', () => {
+  it('is scoped per session and cleared on init/remove', () => {
     initSession('s1');
     initSession('s2');
     setHookStatus('s1', 'working');
@@ -382,7 +442,7 @@ describe('in-flight subagents suppress completed', () => {
     setHookStatus('s2', 'completed');
     expect(getStatus('s2')).toBe('completed');
 
-    setIdle('s1');
+    initSession('s1');
     setHookStatus('s1', 'working');
     setHookStatus('s1', 'completed');
     expect(getStatus('s1')).toBe('completed');
@@ -440,7 +500,7 @@ describe('background tasks', () => {
     initSession('s1');
     setHookStatus('s1', 'completed', 'Stop');
     setBackgroundTasks('s1', [shell]);
-    setIdle('s1');
+    removeSession('s1');
     expect(getBackgroundTasks('s1')).toEqual([]);
     expect(showsBackgroundWork('s1')).toBe(false);
 

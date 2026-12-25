@@ -1,22 +1,27 @@
 # Git history and remote constraints
 
-> **Read this when** pushing, rebasing, rewriting history, or touching remotes in this fork — it binds every branch and every push
+> **Read this when** pushing, rebasing, rewriting history, or touching remotes in this fork — it binds every
+> branch and every push
 >
 > **Key facts**
-> - The fork `leo-3889/finevibe` must always be able to rebuild/rebase onto upstream `origin` (`elirantutia/vibeyard`) if ever asked.
-> - `origin` is fetch-only: `git push origin <anything>` from a developer machine is a constraint violation; local pushes name `fork`.
-> - The Release workflow's `git push origin main` is legitimate — inside a GitHub Actions runner `origin` is the workflow's own repo, not upstream.
-> - NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` or its pre-rename commits; it backs open upstream PR #167.
+> - The fork `leo-3889/finevibe` must always be able to rebuild/rebase onto upstream `origin`
+> (`elirantutia/vibeyard`) if ever asked.
+> - `origin` is fetch-only: `git push origin <anything>` from a developer machine is a constraint violation;
+> local pushes name `fork`.
+> - The Release workflow's `git push origin main` is legitimate — inside a GitHub Actions runner `origin` is
+> the workflow's own repo, not upstream.
+> - NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` or its pre-rename
+> commits; it backs open upstream PR #167.
 > - Keep `origin` fetchable: never prune the remote, its refs, or the fetched objects the fork descends from.
-> - Rebuild recipe: temp branch → `rebase origin/main` → full gate → fast-forward `main` → push to `fork`; needing a force-push or merge commit means the constraint is already broken.
+> - Rebuild recipe: temp branch → `rebase origin/main` → full gate → fast-forward `main` → push to `fork`;
+> needing a force-push or merge commit means the constraint is already broken.
 
 Standing operational constraint, not a one-off task. It binds every branch, every
 history-touching operation, and every push in this repository. Scope: git history and
 remotes only — no code, no tests.
 
-Provenance: recorded 2026-10-21, kept in the maintainer's local-only work queue as
-`todos/archives/fork-rebuildable-on-origin.md` (gitignored, so invisible to a fresh
-clone), and summarized in `CLAUDE.md` as "Git history constraint (standing)". This file
+Provenance: recorded 2026-10-21, kept in the maintainer's local-only work queue
+(gitignored, so invisible to a fresh clone), and summarized in `CLAUDE.md` as "Git history constraint (standing)". This file
 is the public statement of the same rule; when the two disagree, the constraint itself
 has not changed — the doc has, and this file wins as the published contract.
 
@@ -38,7 +43,7 @@ The fork `leo-3889/finevibe` MUST always be able to rebuild/rebase onto `origin`
 | Remote | URL | Push |
 |---|---|---|
 | `origin` | `https://github.com/elirantutia/vibeyard.git` | **refused** — the push URL is disabled by this constraint; `origin` is fetch-only |
-| `fork` | `git@github.com:leo-3889/finevibe.git` | the published fork; every local push from a developer machine goes here |
+| `fork` | `https://github.com/leo-3889/finevibe.git` | the published fork; every local push from a developer machine goes here |
 
 Consequences that read as surprises:
 
@@ -57,10 +62,10 @@ Cut a temp branch, rebase it onto upstream, gate it, then fast-forward `main`:
 
 1. Cut a temp branch off `main`.
 2. `git fetch origin && git rebase origin/main` on the temp branch.
-3. Run the full gate at the rebased tip — vitest, tsc (both typecheck projects), `npm run build`,
+3. Run the full gate at the rebased tip — vitest, `npm run typecheck`, `npm run build`,
    `git diff --check` (the same legs as `dev/audit/gate.sh`).
 4. Fast-forward `main` onto the rebased tip. No merge commit, no force.
-5. Push `rebuild` to `fork`.
+5. Push `main` to `fork`.
 
 Any run of this recipe that needs a force-push, a merge commit, or a rewrite to finish
 means the constraint is already broken: fix the history question first, never the recipe.

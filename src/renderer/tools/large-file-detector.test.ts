@@ -254,8 +254,9 @@ describe('handleToolFailure', () => {
     await handleToolFailure(session.id, makeReadFailure('/tmp/test/styles.css'));
     expect(alerts).toHaveLength(1);
 
-    // Simulate session removal
-    appState.emit('session-removed', { sessionId: session.id });
+    // Simulate session removal through the public API (the same funnel the
+    // production close path uses); AppState.emit is private.
+    appState.removeSession(projectId, session.id);
 
     // Same file in re-created session with same id should alert again
     const session2 = appState.addSession(projectId, 'Session 2')!;
@@ -411,6 +412,23 @@ describe('handleToolFailure', () => {
     expect(alerts).toHaveLength(2);
   });
 
+  it('reads .finevibeignore once and alerts once when the same file fails twice at once', async () => {
+    const projectId = setupProject();
+    const session = appState.addSession(projectId, 'Session 1')!;
+    const alerts: LargeFileAlert[] = [];
+    onLargeFileAlert((alert) => alerts.push(alert));
+    mockReadFile.mockResolvedValue({ ok: true, content: '*.test.ts\n' });
+    mockReadFile.mockClear();
+
+    await Promise.all([
+      handleToolFailure(session.id, makeReadFailure('/tmp/test/src/app.ts')),
+      handleToolFailure(session.id, makeReadFailure('/tmp/test/src/app.ts')),
+    ]);
+
+    expect(mockReadFile).toHaveBeenCalledTimes(1);
+    expect(alerts).toHaveLength(1);
+  });
+
   it('emits alert for token-limit error arriving via PostToolUse (no is_error flag)', async () => {
     const projectId = setupProject();
     const session = appState.addSession(projectId, 'Session 1')!;
@@ -479,5 +497,22 @@ describe('Windows separators (a0ee463)', () => {
 
     expect(alerts).toHaveLength(1);
     expect(alerts[0].filePath).toBe('C:/proj/src/styles.css');
+  });
+});
+
+describe('onLargeFileAlert unsubscribe', () => {
+  it('stops delivering alerts once the returned unsubscribe ran', async () => {
+    const projectId = setupProject();
+    const session = appState.addSession(projectId, 'Session 1')!;
+
+    const alerts: LargeFileAlert[] = [];
+    const unsubscribe = onLargeFileAlert((alert) => alerts.push(alert));
+
+    await handleToolFailure(session.id, makeReadFailure('/tmp/test/styles.css'));
+    expect(alerts).toHaveLength(1);
+
+    unsubscribe();
+    await handleToolFailure(session.id, makeReadFailure('/tmp/test/other.css'));
+    expect(alerts).toHaveLength(1);
   });
 });

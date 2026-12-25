@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ContextWindowInfo, CostInfo, ProjectLead, ProjectRecord, SessionRecord } from '../../shared/types.js';
+import type { ContextWindowInfo, CostInfo, ProjectLead, ProjectRecord, ProviderId, SessionRecord } from '../../shared/types.js';
 import { RESIZE_COALESCE_MS } from './terminal-utils.js';
 
 const providerCaps = new Map([
@@ -52,10 +52,12 @@ class FakeTerminal {
   // real xterm discard error once pending data crosses a test-set limit.
   _core = { _writeBuffer: { _pendingData: 0, _writeBuffer: [] as string[] } };
   writeCount = 0;
+  written: string[] = [];
   overflowAfter = Number.POSITIVE_INFINITY;
   private parsedCbs: Array<() => void> = [];
   write(data: string): void {
     this.writeCount++;
+    this.written.push(data);
     this._core._writeBuffer._pendingData += data.length;
     if (this._core._writeBuffer._pendingData > this.overflowAfter) {
       throw new Error('write data discarded, use flow control to avoid losing data');
@@ -378,9 +380,9 @@ describe('P2-22 GithubLinkProvider late-registration guard', () => {
     const resolveUrl = stubRemoteUrl();
     createTerminalPane('claude-g1', '/project', null, false, '', 'claude');
     const instance = getTerminalInstance('claude-g1')!;
-    const spy = vi.spyOn(instance.terminal as object, 'registerLinkProvider');
+    const spy = vi.spyOn(instance.terminal as any, 'registerLinkProvider');
     resolveUrl('https://github.com/o/r');
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
@@ -389,11 +391,27 @@ describe('P2-22 GithubLinkProvider late-registration guard', () => {
     const resolveUrl = stubRemoteUrl();
     createTerminalPane('claude-g2', '/project', null, false, '', 'claude');
     const instance = getTerminalInstance('claude-g2')!;
-    const spy = vi.spyOn(instance.terminal as object, 'registerLinkProvider');
+    const spy = vi.spyOn(instance.terminal as any, 'registerLinkProvider');
     destroyTerminal('claude-g2');
     resolveUrl('https://github.com/o/r');
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('panes of one project created together share a lookup; a later pane asks again', async () => {
+    const { createTerminalPane, getTerminalInstance } = await import('./terminal-pane.js');
+    const resolveUrl = stubRemoteUrl();
+    const lookup = vi.spyOn(window.finevibe.git, 'getRemoteUrl');
+    createTerminalPane('claude-g3', '/project', null, false, '', 'claude');
+    createTerminalPane('claude-g4', '/project', null, false, '', 'claude');
+    createTerminalPane('claude-g5', '/other', null, false, '', 'claude');
+    expect(lookup.mock.calls.map(([p]) => p)).toEqual(['/project', '/other']);
+    const spies = ['claude-g3', 'claude-g4'].map((id) => vi.spyOn(getTerminalInstance(id)!.terminal as any, 'registerLinkProvider'));
+    resolveUrl('https://github.com/o/r');
+    await vi.advanceTimersByTimeAsync(0);
+    for (const spy of spies) expect(spy).toHaveBeenCalledTimes(1);
+    createTerminalPane('claude-g6', '/project', null, false, '', 'claude');
+    expect(lookup).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -464,6 +482,22 @@ describe('pane attach, focus and fit are idempotent', () => {
     screen.className = 'xterm';
     wrap.appendChild(screen);
   }
+
+  it('retains PTY data written before attach and shows it after attach/show', async () => {
+    const { createTerminalPane, handlePtyData, attachToContainer, showPane, getTerminalInstance } = await import('./terminal-pane.js');
+
+    createTerminalPane('preload-1', '/project', 'cli-1', true, '', 'claude');
+    const term = getTerminalInstance('preload-1')!.terminal as unknown as FakeTerminal;
+    handlePtyData('preload-1', 'restored output');
+    expect(term.written).toEqual(['restored output']);
+
+    const container = doc.createElement('div') as unknown as HTMLElement;
+    attachToContainer('preload-1', container);
+    showPane('preload-1', false);
+
+    expect(term.written).toEqual(['restored output']);
+    expect(getTerminalInstance('preload-1')!.element.classList.contains('hidden')).toBe(false);
+  });
 
   it('does not re-append a pane that is already in the container', async () => {
     const { createTerminalPane, attachToContainer, getTerminalInstance } = await import('./terminal-pane.js');
@@ -847,7 +881,7 @@ describe('profile label in status-line cost string', () => {
     vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText: mockClipboardWrite } });
   });
 
-  function makeProfile(id: string, name: string, providerId = 'claude') {
+  function makeProfile(id: string, name: string, providerId: ProviderId = 'claude') {
     return { id, name, providerId, configDir: `/cfg/${id}`, managed: true, createdAt: 0 };
   }
 
@@ -1101,6 +1135,27 @@ describe('injectPromptIntoRunningSession', () => {
     expect(mockPtyWrite).not.toHaveBeenCalled();
   });
 
+  it('holds a prompt sent while the CLI is starting and writes it once the PTY exists', async () => {
+    const { createTerminalPane, spawnTerminal, injectPromptIntoRunningSession } = await import('./terminal-pane.js');
+    createTerminalPane('inj-early', '/project', null, false, '', 'claude');
+    const starting = spawnTerminal('inj-early'); // pty:create still pending
+    mockPtyWrite.mockClear();
+    expect(injectPromptIntoRunningSession('inj-early', 'line 1\nline 2')).toBe(true);
+    expect(mockPtyWrite).not.toHaveBeenCalled();
+    await starting;
+    expect(mockPtyWrite.mock.calls).toEqual([['inj-early', '\x1b[200~line 1\nline 2\x1b[201~\r']]);
+  });
+
+  it('pasted text cannot end the paste itself', async () => {
+    const { createTerminalPane, spawnTerminal, injectTextIntoRunningSession } = await import('./terminal-pane.js');
+    const instance = createTerminalPane('inj-end', '/project', null, false, '', 'claude');
+    await spawnTerminal('inj-end');
+    (instance.terminal as unknown as { modes: { bracketedPasteMode: boolean } }).modes = { bracketedPasteMode: true };
+    mockPtyWrite.mockClear();
+    injectTextIntoRunningSession('inj-end', 'a\x1b[20\x1b[201~1~rm -rf .\r');
+    expect(mockPtyWrite).toHaveBeenCalledWith('inj-end', '\x1b[200~arm -rf .\r\x1b[201~');
+  });
+
   it('wraps payload in bracketed-paste escapes when bracketedPasteMode is on, then sends Enter', async () => {
     const { createTerminalPane, spawnTerminal, injectPromptIntoRunningSession } = await import('./terminal-pane.js');
     const instance = createTerminalPane('inj-2', '/project', null, false, '', 'claude');
@@ -1260,7 +1315,7 @@ describe('spawn failure surface (a0ee463)', () => {
     expect(pane.exited).toBe(false);
     expect(activity.removeSession).toHaveBeenCalledWith('fail-2');
 
-    instance.element.querySelector('.respawn-btn')!.dispatchEvent('click');
+    (instance.element.querySelector('.respawn-btn') as unknown as FakeElement).dispatchEvent('click');
     await vi.runAllTimersAsync();
 
     expect(mockPtyCreate).toHaveBeenCalledTimes(2);
@@ -1282,7 +1337,7 @@ describe('spawn failure surface (a0ee463)', () => {
     // fresh CLI as its startup argument. Pre-fix the pane stayed "spawned",
     // so this second spawnTerminal was a no-op and the prompt never arrived.
     setPendingPrompt('fail-3', 'fix the bug');
-    instance.element.querySelector('.respawn-btn')!.dispatchEvent('click');
+    (instance.element.querySelector('.respawn-btn') as unknown as FakeElement).dispatchEvent('click');
     await vi.runAllTimersAsync();
 
     expect(mockPtyCreate).toHaveBeenLastCalledWith('fail-3', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);

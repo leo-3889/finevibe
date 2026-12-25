@@ -110,6 +110,8 @@ export async function sendDrawToNewSession(instance: BrowserTabInstance): Promis
 export async function sendDrawToCustomSession(instance: BrowserTabInstance): Promise<void> {
   const instruction = instance.drawInstructionInput.value.trim();
   if (!instruction) return;
+  // Taken before the screenshot: the user can switch project while it runs.
+  const projectId = appState.activeProject?.id;
 
   hideDrawError(instance);
   const imagePath = await captureScreenshotPath(instance);
@@ -124,6 +126,6 @@ export async function sendDrawToCustomSession(instance: BrowserTabInstance): Pro
       setPendingPrompt(session.id, prompt);
       dismissDraw(instance);
     },
-    { activate: shouldActivateAskAiSession(appState.preferences) },
+    { activate: shouldActivateAskAiSession(appState.preferences), projectId },
   );
 }

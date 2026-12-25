@@ -33,6 +33,9 @@ function getKeychainPassphrase(): string | null {
 
 function getKey(): Buffer | null {
   if (cachedKey) return cachedKey;
+  // One lookup per import: asking again for every cookie would block the app for
+  // up to KEYCHAIN_TIMEOUT_MS each.
+  if (keychainError) return null;
   const pass = getKeychainPassphrase();
   if (pass === null) return null;
   cachedKey = crypto.pbkdf2Sync(pass, SALT, ITERATIONS, KEY_LENGTH, 'sha1');

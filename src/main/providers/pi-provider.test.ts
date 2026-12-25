@@ -2,11 +2,14 @@ import { vi, describe, it, expect, beforeEach } from 'vitest';
 
 // The P4 copy itself is covered in legacy-transcript-copy.test; here a copy
 // "fails", so a resume names the launch-dir file it found.
-vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null }));
+vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null, launchDirCopiedFiles: () => new Set<string>(), findLegacyTranscriptInUnmarkedDirs: () => null }));
 vi.mock('fs', () => ({
   existsSync: vi.fn(),
   mkdirSync: vi.fn(),
   writeFileSync: vi.fn(),
+  // getConfig walks the agent dir with the sync safe-read helpers.
+  readdirSync: vi.fn(() => { throw new Error('ENOENT'); }),
+  readFileSync: vi.fn(() => { throw new Error('ENOENT'); }),
   promises: { readFile: vi.fn() },
 }));
 vi.mock('os', () => ({ homedir: () => '/mock/home', tmpdir: () => '/mock/tmp' }));
@@ -40,6 +43,8 @@ import { startPiSessionWatcher, registerPendingPiSession, unregisterPiSession } 
 import { PiProvider, _resetCachedPath } from './pi-provider';
 import { findTranscriptPathSync, findTranscriptPathInFlatDir, readTranscriptStatusSync, readSessionExitReasonSync, readTranscriptTitleWithSessionInfoSync } from './pi-compatible-transcripts';
 const mockReadFile = vi.mocked(fs.promises.readFile);
+const mockReadFileSync = vi.mocked(fs.readFileSync as unknown as (p: string) => string);
+const mockReaddirSync = vi.mocked(fs.readdirSync as unknown as (p: string) => string[]);
 const mockResolveBinary = vi.mocked(resolveBinary);
 const mockValidateBinaryExists = vi.mocked(validateBinaryExists);
 const mockStartPiSessionWatcher = vi.mocked(startPiSessionWatcher);
@@ -48,6 +53,10 @@ const mockUnregisterPiSession = vi.mocked(unregisterPiSession);
 
 /** userData served by test/electron-stub.ts — 'electron' is aliased to it in vitest.config.ts. */
 const MOCK_USER_DATA = '/mock/app-path';
+/** The agent dir the Pi wrapper pins as its config-dir root (~/.pi/agent). */
+const AGENT_DIR = path.join('/mock/home', '.pi', 'agent');
+/** Normalize host separators for path comparisons in mocked fs answers. */
+const n = (p: string) => p.replace(/\\/g, '/');
 /** The session-report extension path every launch passes with `-e`. */
 const EXT = path.join(MOCK_USER_DATA, 'cli-extensions', 'finevibe-session-report.ts');
 /** The exclusive per-launch session dir a UI session id maps to (launch-session-dir.ts). */
@@ -57,6 +66,11 @@ let provider: PiProvider;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // clearAllMocks keeps implementations: re-arm the safe-read defaults so a
+  // per-test mockImplementation cannot leak into the next case.
+  mockReadFile.mockReset();
+  mockReadFileSync.mockReset().mockImplementation(() => { throw new Error('ENOENT'); });
+  mockReaddirSync.mockReset().mockImplementation(() => { throw new Error('ENOENT'); });
   _resetCachedPath();
   provider = new PiProvider();
 });
@@ -74,7 +88,6 @@ describe('meta', () => {
     expect(caps.costTracking).toBe(false);
     expect(caps.polledStatus).toBe(true);
     expect(caps.hookStatus).toBe(false);
-    expect(caps.configReading).toBe(true);
     expect(caps.shiftEnterNewline).toBe(false);
     expect(caps.pendingPromptTrigger).toBe('startup-arg');
     expect(caps.systemPromptInjection).toBe(true);
@@ -141,7 +154,6 @@ describe('buildEnv', () => {
 });
 
 describe('buildArgs', () => {
-  const dir = sessionDirFor('sess-1');
   it('always starts with the exclusive per-launch --session-dir', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '' }))
       .toEqual(['-e', EXT]);
@@ -194,7 +206,7 @@ describe('buildArgs', () => {
 
   it('keeps an initial prompt starting with option characters as one argument', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', initialPrompt: '--foo' }))
-      .toEqual(['-e', EXT, '--foo']);
+      .toEqual(['-e', EXT, ' --foo']);
   });
 
   it('a fresh launch pins no id and passes no --session-dir: the CLI store and the report own it', () => {
@@ -283,9 +295,112 @@ describe('getConfig', () => {
 
   it('returns an empty config when mcp.json is missing', async () => {
     mockReadFile.mockRejectedValueOnce(new Error('ENOENT'));
-    await expect(provider.getConfig('/some/path')).resolves.toEqual({
-      mcpServers: [], agents: [], skills: [], commands: [],
-    });
+    const config = await provider.getConfig('/some/path');
+    expect(config).toEqual({ mcpServers: [], agents: [], skills: [], commands: [] });
+    // Pi/Pi-Bolt now walk every section, so nothing is declared unread.
+    expect(config.unreadSections).toBeUndefined();
+  });
+
+  it('reads agents, skills and prompt commands from the agent dir as user scope', async () => {
+    mockReaddirSync.mockImplementation(((dirPath: string) => {
+      if (n(String(dirPath)) === n(path.join(AGENT_DIR, 'agents'))) return ['agent-a.md'];
+      if (n(String(dirPath)) === n(path.join(AGENT_DIR, 'skills'))) return ['skill-a'];
+      if (n(String(dirPath)) === n(path.join(AGENT_DIR, 'prompts'))) return ['cmd-a.md', 'notes.txt'];
+      throw new Error('ENOENT');
+    }) as never);
+    mockReadFileSync.mockImplementation(((inputPath: string) => {
+      const file = n(String(inputPath));
+      if (file === n(path.join(AGENT_DIR, 'agents', 'agent-a.md'))) return '---\nname: AgentA\n---\nbody';
+      if (file === n(path.join(AGENT_DIR, 'skills', 'skill-a', 'SKILL.md'))) return '---\nname: SkillA\ndescription: A skill\n---\n';
+      if (file === n(path.join(AGENT_DIR, 'prompts', 'cmd-a.md'))) return '---\nname: CmdA\ndescription: Ship it\n---\n';
+      throw new Error('ENOENT');
+    }) as never);
+
+    const config = await provider.getConfig('/project');
+    expect(config.agents).toEqual([
+      { name: 'AgentA', model: '', category: 'plugin', scope: 'user', filePath: path.join(AGENT_DIR, 'agents', 'agent-a.md') },
+    ]);
+    expect(config.skills).toEqual([
+      { name: 'SkillA', description: 'A skill', scope: 'user', filePath: path.join(AGENT_DIR, 'skills', 'skill-a', 'SKILL.md') },
+    ]);
+    expect(config.commands).toEqual([
+      { name: 'CmdA', description: 'Ship it', scope: 'user', filePath: path.join(AGENT_DIR, 'prompts', 'cmd-a.md') },
+    ]);
+    expect(config.unreadSections).toBeUndefined();
+  });
+
+  it('adds project .pi entries, all scoped project, when trust.json marks the project trusted', async () => {
+    const projectRoot = path.resolve('/project');
+    mockReadFileSync.mockImplementation(((inputPath: string) => {
+      const file = n(String(inputPath));
+      if (file === n(path.join(AGENT_DIR, 'trust.json'))) return JSON.stringify({ [projectRoot]: true });
+      if (file === n(path.join(projectRoot, '.pi', 'skills', 'proj-skill', 'SKILL.md'))) return '---\nname: ProjSkill\n---\n';
+      if (file === n(path.join(projectRoot, '.pi', 'prompts', 'proj-cmd.md'))) return '---\ndescription: Project cmd\n---\n';
+      throw new Error('ENOENT');
+    }) as never);
+    mockReaddirSync.mockImplementation(((dirPath: string) => {
+      const dir = n(String(dirPath));
+      if (dir === n(path.join(projectRoot, '.pi', 'skills'))) return ['proj-skill'];
+      if (dir === n(path.join(projectRoot, '.pi', 'prompts'))) return ['proj-cmd.md'];
+      throw new Error('ENOENT');
+    }) as never);
+    mockReadFile.mockImplementation(((inputPath: string) => {
+      const file = n(String(inputPath));
+      if (file === n(path.join(AGENT_DIR, 'mcp.json'))) return Promise.resolve(JSON.stringify({ mcpServers: { userSrv: { command: 'npx' } } }));
+      if (file === n(path.join(projectRoot, '.pi', 'mcp.json'))) return Promise.resolve(JSON.stringify({ mcpServers: { projSrv: { url: 'http://proj' } } }));
+      return Promise.reject(new Error('ENOENT'));
+    }) as never);
+
+    const config = await provider.getConfig('/project');
+    expect(config.mcpServers).toEqual([
+      { name: 'userSrv', url: 'npx', status: 'configured', scope: 'user', filePath: path.join(AGENT_DIR, 'mcp.json') },
+      { name: 'projSrv', url: 'http://proj', status: 'configured', scope: 'project', filePath: path.join(projectRoot, '.pi', 'mcp.json') },
+    ]);
+    expect(config.skills).toEqual([
+      { name: 'ProjSkill', description: '', scope: 'project', filePath: path.join(projectRoot, '.pi', 'skills', 'proj-skill', 'SKILL.md') },
+    ]);
+    expect(config.commands).toEqual([
+      { name: 'proj-cmd', description: 'Project cmd', scope: 'project', filePath: path.join(projectRoot, '.pi', 'prompts', 'proj-cmd.md') },
+    ]);
+  });
+
+  it('reads no project .pi entries when trust.json is absent or false', async () => {
+    const projectRoot = path.resolve('/project');
+    mockReaddirSync.mockImplementation(((dirPath: string) => {
+      const dir = n(String(dirPath));
+      if (dir === n(path.join(projectRoot, '.pi', 'skills'))) return ['proj-skill'];
+      if (dir === n(path.join(projectRoot, '.pi', 'prompts'))) return ['proj-cmd.md'];
+      throw new Error('ENOENT');
+    }) as never);
+    mockReadFileSync.mockImplementation(((inputPath: string) => {
+      if (n(String(inputPath)) === n(path.join(AGENT_DIR, 'trust.json'))) return JSON.stringify({ [projectRoot]: false });
+      throw new Error('ENOENT');
+    }) as never);
+
+    const config = await provider.getConfig('/project');
+    expect(config.skills).toEqual([]);
+    expect(config.commands).toEqual([]);
+    expect(config.mcpServers).toEqual([]);
+  });
+
+  it.runIf(process.platform === 'win32')('matches a trust.json key written with different separators', async () => {
+    const projectRoot = path.resolve('/project');
+    // The CLI may key trust.json with forward slashes instead of backslashes.
+    const trustKey = projectRoot.replace(/\\/g, '/');
+    mockReadFileSync.mockImplementation(((inputPath: string) => {
+      if (n(String(inputPath)) === n(path.join(AGENT_DIR, 'trust.json'))) return JSON.stringify({ [trustKey]: true });
+      throw new Error('ENOENT');
+    }) as never);
+    mockReaddirSync.mockImplementation(((dirPath: string) => {
+      const dir = n(String(dirPath));
+      if (dir === n(path.join(projectRoot, '.pi', 'prompts'))) return ['proj-cmd.md'];
+      throw new Error('ENOENT');
+    }) as never);
+
+    const config = await provider.getConfig(projectRoot);
+    expect(config.commands).toEqual([
+      { name: 'proj-cmd', description: '', scope: 'project', filePath: path.join(projectRoot, '.pi', 'prompts', 'proj-cmd.md') },
+    ]);
   });
 });
 

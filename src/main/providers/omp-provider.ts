@@ -1,5 +1,5 @@
 import { createPiCompatibleProvider } from './pi-compatible-provider';
-import { ompSessionsRoot, readTranscriptTitleSync } from './omp-transcripts';
+import { ompAgentDir, ompSessionsRoot, readTranscriptTitleSync } from './omp-transcripts';
 import { startOmpSessionWatcher, registerPendingOmpSession, unregisterOmpSession, stopOmpSessionWatcher } from '../omp-session-watcher';
 
 /**
@@ -14,9 +14,12 @@ import { startOmpSessionWatcher, registerPendingOmpSession, unregisterOmpSession
  *    extension names it (`session_start`, then `session_switch` on `/new`).
  *    Only the PI_CODING_AGENT_SESSION_DIR override applies (no settings.json).
  *    Resumes use `--resume <path|id>`.
- *  - Config is `config.yml` (YAML): nothing the ProviderConfig shape can
- *    surface without a parser, so `mcpConfigDir` stays unset, which also
- *    clears the `configReading` capability.
+ *  - Config: settings are `config.yml` (YAML), but the Pi-shaped config tree
+ *    is read the same way Pi's is — `<agentDir>/mcp.json`, `skills/` and
+ *    `prompts/` (measured on this box: `~/.omp/agent/mcp.json` exists with
+ *    `mcpServers`, and `omp config` shows `skills.enablePiUser` /
+ *    `skills.enablePiProject` true). There is no on-disk agents dir, so
+ *    `agents` stays declared unread rather than claiming none configured.
  *  - Title lives in the transcript head (`type:"title"`, mirrored into the
  *    session header), not in Pi's `session_info` entries.
  *  - `--append-system-prompt` accepts a FILE PATH, not just literal text
@@ -45,7 +48,8 @@ export class OmpProvider extends createPiCompatibleProvider({
     stop: stopOmpSessionWatcher,
   },
   sessionsRoot: ompSessionsRoot,
-  mcpConfigDir: undefined,
+  mcpConfigDir: ompAgentDir,
+  unreadSections: ['agents'],
   readTitle: readTranscriptTitleSync,
   readsSettingsSessionDir: false,
   copiesLegacyTranscripts: false,

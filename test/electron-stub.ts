@@ -1,8 +1,8 @@
 // Test-only stub for the `electron` module.
 //
-// CI installs dependencies with ELECTRON_SKIP_BINARY_DOWNLOAD=1, so the real
-// `node_modules/electron/index.js` throws ("Electron failed to install
-// correctly") the moment it is imported. Several main-process modules
+// Under plain Node the real `node_modules/electron/index.js` exports only the
+// path of the Electron binary, and throws when that binary is missing: none of
+// the Electron API exists there. Several main-process modules
 // value-import from 'electron' (e.g. `import { BrowserWindow } from 'electron'`
 // in hook-status.ts), and those modules are pulled in transitively by provider
 // and pty-manager tests. Aliasing 'electron' to this stub in vitest.config.ts

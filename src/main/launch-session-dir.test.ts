@@ -112,65 +112,65 @@ describe('launchSessionBaseDir/launchSessionDir', () => {
 });
 
 describe('pruneLaunchSessionDirs()', () => {
-  it('removes a transcript-less dir whose sidecar and dir mtime are both past the window', () => {
+  it('removes a transcript-less dir whose sidecar and dir mtime are both past the window', async () => {
     const dead = makeDir('dead', { createdAt: OLD, dirMtime: OLD });
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(1);
     expect(fs.existsSync(dead)).toBe(false);
   });
 
-  it('P0: keeps a 40-day-old dir holding a transcript (the only copy of the conversation)', () => {
+  it('P0: keeps a 40-day-old dir holding a transcript (the only copy of the conversation)', async () => {
     // Fail-before: every timestamp past the window, so the sweep deleted the
     // dir and with it the transcript (these dirs never enter the CLI store).
     const forty = Date.now() - 40 * DAY_MS;
     const kept = makeDir('kept', { createdAt: forty, transcripts: [forty], dirMtime: forty });
     const empty = makeDir('empty', { createdAt: forty, dirMtime: forty });
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(1);
     expect(fs.existsSync(path.join(kept, 'kept.jsonl'))).toBe(true);
     expect(fs.existsSync(empty)).toBe(false);
   });
 
-  it('keeps a dir with a transcript inside the window even when the sidecar is old', () => {
+  it('keeps a dir with a transcript inside the window even when the sidecar is old', async () => {
     // AND rule: the launch is being resumed, so the sidecar is stale by design.
     const live = makeDir('resume', { createdAt: OLD, transcripts: [RECENT], dirMtime: OLD });
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(0);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(0);
     expect(fs.existsSync(live)).toBe(true);
   });
 
-  it('keeps a dir whose sidecar records a recent launch', () => {
+  it('keeps a dir whose sidecar records a recent launch', async () => {
     const fresh = makeDir('fresh', { createdAt: RECENT, transcripts: [OLD], dirMtime: OLD });
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(0);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(0);
     expect(fs.existsSync(fresh)).toBe(true);
   });
 
-  it('prunes a pre-sidecar dir (no .finevibe.json) from its dir mtime alone', () => {
+  it('prunes a pre-sidecar dir (no .finevibe.json) from its dir mtime alone', async () => {
     const legacy = makeDir('legacy', { dirMtime: OLD });
     expect(fs.existsSync(path.join(legacy, '.finevibe.json'))).toBe(false);
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(1);
     expect(fs.existsSync(legacy)).toBe(false);
   });
 
-  it('P0: keeps a pre-sidecar dir holding an old transcript', () => {
+  it('P0: keeps a pre-sidecar dir holding an old transcript', async () => {
     const legacy = makeDir('legacy', { transcripts: [OLD], dirMtime: OLD });
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(0);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(0);
     expect(fs.existsSync(path.join(legacy, 'legacy.jsonl'))).toBe(true);
   });
 
-  it('keeps an empty dir whose age it cannot establish', () => {
+  it('keeps an empty dir whose age it cannot establish', async () => {
     // Corrupt sidecar, no transcripts: the dir mtime is the only signal.
     const corrupt = fs.mkdtempSync(path.join(base, 'corrupt-'));
     fs.writeFileSync(path.join(corrupt, '.finevibe.json'), '{corrupt');
     fs.utimesSync(corrupt, new Date(OLD), new Date(OLD));
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(1);
     expect(fs.existsSync(corrupt)).toBe(false);
 
     const fresh = fs.mkdtempSync(path.join(base, 'fresh-'));
     fs.writeFileSync(path.join(fresh, '.finevibe.json'), 'not json');
     fs.utimesSync(fresh, new Date(RECENT), new Date(RECENT));
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(0);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(0);
     expect(fs.existsSync(fresh)).toBe(true);
   });
 
-  it('P1-16: skips a protected dir past the window — the resume target', () => {
+  it('P1-16: skips a protected dir past the window — the resume target', async () => {
     // Fail-before: the sweep had no exclusion for the dir a resume points
     // at, so a session restored after 31 d idle (every timestamp past the
     // 30-day window; its transcript lives ONLY in this dir) was deleted by
@@ -180,13 +180,13 @@ describe('pruneLaunchSessionDirs()', () => {
     const resumed = makeDir('resumed', { createdAt: RESUMED, transcripts: [RESUMED], dirMtime: RESUMED });
     const control = makeDir('dead', { createdAt: RESUMED, dirMtime: RESUMED });
     protectLaunchSessionDir(resumed);
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(1);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(1);
     expect(fs.existsSync(resumed)).toBe(true);
     expect(fs.existsSync(path.join(resumed, 'resumed.jsonl'))).toBe(true);
     expect(fs.existsSync(control)).toBe(false);
   });
 
-  it('skips a symlinked dir instead of following and deleting through it', () => {
+  it('skips a symlinked dir instead of following and deleting through it', async () => {
     const target = path.join(userData.path, 'symlink-target');
     fs.mkdirSync(target, { recursive: true });
     const inside = path.join(target, 'precious.jsonl');
@@ -195,16 +195,30 @@ describe('pruneLaunchSessionDirs()', () => {
     fs.utimesSync(inside, new Date(OLD), new Date(OLD));
 
     linkDir(path.join(base, 'linked'), target);
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(0);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(0);
     expect(fs.existsSync(inside)).toBe(true);
     expect(fs.existsSync(path.join(base, 'linked'))).toBe(true);
+  });
+});
+
+describe('pruneLaunchSessionDirs() and launches (event loop)', () => {
+  it('lets other work run between dirs, and spares a dir protected meanwhile', async () => {
+    const first = makeDir('a-dead', { createdAt: OLD, dirMtime: OLD });
+    const late = makeDir('b-resumed', { createdAt: OLD, dirMtime: OLD });
+    const sweep = pruneLaunchSessionDirs(base, Date.now());
+    // Nothing is deleted before the caller gets control back.
+    expect(fs.existsSync(first)).toBe(true);
+    protectLaunchSessionDir(late);
+    expect(await sweep).toBe(1);
+    expect(fs.existsSync(first)).toBe(false);
+    expect(fs.existsSync(late)).toBe(true);
   });
 });
 
 describe('pruneLaunchSessionDirs() scan bound (P2-57)', () => {
   afterEach(() => _setPruneScanLimitForTesting(null));
 
-  it('examines the oldest dirs first, reaching expired dirs hidden past the raw readdir slice', () => {
+  it('examines the oldest dirs first, reaching expired dirs hidden past the raw readdir slice', async () => {
     // 13 dirs, limit 6. The young dirs occupy the whole raw readdir prefix
     // (names a*), pushing every expired dir (z*) past the slice boundary:
     // an unsorted slice(0, limit) would never examine — never delete — them,
@@ -217,26 +231,26 @@ describe('pruneLaunchSessionDirs() scan bound (P2-57)', () => {
       makeDir(`z${i}`, { createdAt: OLD - i * DAY_MS, dirMtime: OLD - i * DAY_MS }),
     );
     expect(fs.readdirSync(base).length).toBeGreaterThan(6);
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(5);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(5);
     for (const d of expired) expect(fs.existsSync(d)).toBe(false);
     for (const d of young) expect(fs.existsSync(d)).toBe(true);
   });
 
-  it('examines exactly the oldest `limit` dirs and finishes the job on the next pass', () => {
+  it('examines exactly the oldest `limit` dirs and finishes the job on the next pass', async () => {
     // 5 expired dirs (z0 oldest … z4 newest) + 1 young, limit 3: one pass is
     // bounded, so it deletes the 3 OLDEST expired dirs; the survivors' mtimes
     // still lead every future scan.
     _setPruneScanLimitForTesting(3);
     const dirs = [0, 1, 2, 3, 4].map(i => makeDir(`z${i}`, { dirMtime: OLD - (4 - i) * DAY_MS }));
     const young = makeDir('a-young', { createdAt: RECENT, transcripts: [RECENT] });
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(3);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(3);
     expect(dirs.filter(d => fs.existsSync(d)).map(d => path.basename(d))).toEqual(['z3', 'z4']);
     expect(fs.existsSync(young)).toBe(true);
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(2);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(2);
     expect(fs.readdirSync(base)).toEqual(['a-young']);
   });
 
-  it('sorts with lstat only: the oldest entry may be a symlink and is never followed', () => {
+  it('sorts with lstat only: the oldest entry may be a symlink and is never followed', async () => {
     // The symlink is the oldest entry and sorts first in raw readdir order;
     // the sort must lstat (not stat) it, park it behind the real dirs, and
     // the bounded scan must delete the two expired dirs without touching it.
@@ -250,7 +264,7 @@ describe('pruneLaunchSessionDirs() scan bound (P2-57)', () => {
     const dead1 = makeDir('b-dead-1', { dirMtime: OLD });
     const dead2 = makeDir('b-dead-2', { dirMtime: OLD - DAY_MS });
     const live = makeDir('c-live', { createdAt: RECENT, transcripts: [RECENT] });
-    expect(pruneLaunchSessionDirs(base, Date.now())).toBe(2);
+    expect(await pruneLaunchSessionDirs(base, Date.now())).toBe(2);
     expect(fs.existsSync(dead1)).toBe(false);
     expect(fs.existsSync(dead2)).toBe(false);
     expect(fs.existsSync(live)).toBe(true);
@@ -336,6 +350,11 @@ describe('readLaunchSessionMetaCached()', () => {
   });
 });
 
+/** The deferred sweep yields once per dir; no fixture here has more than a few. */
+async function sweepSettled(): Promise<void> {
+  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
 describe('ensureLaunchSessionDir() retention hook', () => {
   it('S2-04/scout-2: prunes on the next macrotask, never on the spawn path', async () => {
     fs.rmSync(base, { recursive: true, force: true });
@@ -347,8 +366,8 @@ describe('ensureLaunchSessionDir() retention hook', () => {
     // is created, the expired dir is still there.
     expect(fs.existsSync(sessionDir)).toBe(true);
     expect(fs.existsSync(dead)).toBe(true);
-    // The deferred sweep removes it on the next macrotask.
-    await new Promise((resolve) => setImmediate(resolve));
+    // The deferred sweep removes it on a later macrotask.
+    await sweepSettled();
     expect(fs.existsSync(dead)).toBe(false);
     expect(fs.existsSync(sessionDir)).toBe(true);
   });
@@ -357,12 +376,12 @@ describe('ensureLaunchSessionDir() retention hook', () => {
     fs.rmSync(base, { recursive: true, force: true });
     fs.mkdirSync(base, { recursive: true });
     ensureLaunchSessionDir(path.join(base, 'tab-1'));
-    await new Promise((resolve) => setImmediate(resolve)); // sweep consumed
+    await sweepSettled(); // sweep consumed
     // Created after the sweep (e.g. by an external writer): the guard means a
     // second launch must not pay for the scan again.
     const dead = makeDir('late-dead', { createdAt: OLD, dirMtime: OLD });
     ensureLaunchSessionDir(path.join(base, 'tab-2'));
-    await new Promise((resolve) => setImmediate(resolve));
+    await sweepSettled();
     expect(fs.existsSync(dead)).toBe(true);
     expect(fs.existsSync(path.join(base, 'tab-2'))).toBe(true);
   });
@@ -379,7 +398,7 @@ describe('ensureLaunchSessionDir() retention hook', () => {
     const resumeDir = makeDir('resumed-tab', { createdAt: RESUMED, transcripts: [RESUMED], dirMtime: RESUMED });
     const transcript = path.join(resumeDir, 'resumed-tab.jsonl');
     ensureLaunchSessionDir(resumeDir);
-    await new Promise((resolve) => setImmediate(resolve));
+    await sweepSettled();
     expect(fs.existsSync(transcript)).toBe(true);
     expect(fs.existsSync(resumeDir)).toBe(true);
   });
@@ -394,7 +413,7 @@ describe('ensureLaunchSessionDir() retention hook', () => {
     const bDir = makeDir('tab-b-resume', { createdAt: RESUMED, transcripts: [RESUMED], dirMtime: RESUMED });
     ensureLaunchSessionDir(bDir);
     const dead = makeDir('dead', { createdAt: OLD, dirMtime: OLD });
-    await new Promise((resolve) => setImmediate(resolve));
+    await sweepSettled();
     expect(fs.existsSync(bDir)).toBe(true);
     expect(fs.existsSync(path.join(bDir, 'tab-b-resume.jsonl'))).toBe(true);
     expect(fs.existsSync(path.join(base, 'tab-a-new'))).toBe(true);
@@ -419,27 +438,27 @@ describe('enforceLaunchSessionQuota() (A4)', () => {
     return dir;
   }
 
-  it('leaves an under-quota base untouched', () => {
+  it('leaves an under-quota base untouched', async () => {
     const live = makeSizedDir('small', 100, OLD);
-    expect(enforceLaunchSessionQuota(base, 10_000)).toBe(0);
+    expect(await enforceLaunchSessionQuota(base, 10_000)).toBe(0);
     expect(fs.existsSync(live)).toBe(true);
   });
 
-  it('evicts the oldest expired dirs first until the base is under quota', () => {
+  it('evicts the oldest expired dirs first until the base is under quota', async () => {
     // Four expired dirs of 1000 filler bytes each (base total 4000) with a
     // 2500 quota: z0 (oldest) and z1 go, z2/z3 stay.
     const z0 = makeSizedDir('z0', 1000, OLD - 4 * DAY_MS);
     const z1 = makeSizedDir('z1', 1000, OLD - 3 * DAY_MS);
     const z2 = makeSizedDir('z2', 1000, OLD - 2 * DAY_MS);
     const z3 = makeSizedDir('z3', 1000, OLD - DAY_MS);
-    expect(enforceLaunchSessionQuota(base, 2500)).toBe(2);
+    expect(await enforceLaunchSessionQuota(base, 2500)).toBe(2);
     expect(fs.existsSync(z0)).toBe(false);
     expect(fs.existsSync(z1)).toBe(false);
     expect(fs.existsSync(z2)).toBe(true);
     expect(fs.existsSync(z3)).toBe(true);
   });
 
-  it('orders eviction by sidecar createdAt over the dir-mtime fallback', () => {
+  it('orders eviction by sidecar createdAt over the dir-mtime fallback', async () => {
     // 'a-sidecar' exposes an OLD-5d sidecar next to an OLD dir mtime;
     // 'z-mtime' exposes only its OLD-4d dir mtime. createdAt is the primary
     // age, so the sidecar dir is the oldest candidate even though a
@@ -449,40 +468,40 @@ describe('enforceLaunchSessionQuota() (A4)', () => {
     fs.utimesSync(withSidecar, new Date(OLD), new Date(OLD));
     const byMtime = makeSizedDir('z-mtime', 1000, OLD - 4 * DAY_MS);
     // ~2090 total > 1500 quota; evicting the sidecar dir lands under it.
-    expect(enforceLaunchSessionQuota(base, 1500)).toBe(1);
+    expect(await enforceLaunchSessionQuota(base, 1500)).toBe(1);
     expect(fs.existsSync(withSidecar)).toBe(false);
     expect(fs.existsSync(byMtime)).toBe(true);
   });
 
-  it('young dirs survive an over-quota base (all-timestamps-past-window predicate)', () => {
+  it('young dirs survive an over-quota base (all-timestamps-past-window predicate)', async () => {
     // The young dir alone busts the quota: it must survive untouched while
     // the sweep takes the expired dirs (and stops with the base still over
     // quota — the quota never overrides the window predicate).
     const dead1 = makeSizedDir('z-dead-1', 1000, OLD - 2 * DAY_MS);
     const dead2 = makeSizedDir('z-dead-2', 1000, OLD - DAY_MS);
     const young = makeSizedDir('a-young', 3000, RECENT);
-    expect(enforceLaunchSessionQuota(base, 1500)).toBe(2);
+    expect(await enforceLaunchSessionQuota(base, 1500)).toBe(2);
     expect(fs.existsSync(dead1)).toBe(false);
     expect(fs.existsSync(dead2)).toBe(false);
     expect(fs.existsSync(young)).toBe(true);
   });
 
-  it('P0: an over-quota base never evicts a dir holding a transcript', () => {
+  it('P0: an over-quota base never evicts a dir holding a transcript', async () => {
     const withTranscript = makeSizedDir('a-transcript', 3000, OLD - 9 * DAY_MS);
     fs.writeFileSync(path.join(withTranscript, 'conv.jsonl'), '{"type":"session"}\n');
     fs.utimesSync(path.join(withTranscript, 'conv.jsonl'), new Date(OLD - 9 * DAY_MS), new Date(OLD - 9 * DAY_MS));
     fs.utimesSync(withTranscript, new Date(OLD - 9 * DAY_MS), new Date(OLD - 9 * DAY_MS));
     const dead = makeSizedDir('z-dead', 1000, OLD);
-    expect(enforceLaunchSessionQuota(base, 1500)).toBe(1);
+    expect(await enforceLaunchSessionQuota(base, 1500)).toBe(1);
     expect(fs.existsSync(path.join(withTranscript, 'conv.jsonl'))).toBe(true);
     expect(fs.existsSync(dead)).toBe(false);
   });
 
-  it('P1-16: a protected launch dir is never a quota eviction candidate', () => {
+  it('P1-16: a protected launch dir is never a quota eviction candidate', async () => {
     const protectedDir = makeSizedDir('z-live', 3000, OLD - DAY_MS);
     protectLaunchSessionDir(protectedDir);
     const dead = makeSizedDir('z-dead', 1000, OLD - 9 * DAY_MS);
-    expect(enforceLaunchSessionQuota(base, 1500)).toBe(1);
+    expect(await enforceLaunchSessionQuota(base, 1500)).toBe(1);
     expect(fs.existsSync(protectedDir)).toBe(true);
     expect(fs.existsSync(dead)).toBe(false);
   });
@@ -504,10 +523,11 @@ describe('startSessionRetentionSweeps() (A4)', () => {
     });
 
     const stop = startSessionRetentionSweeps();
-    await new Promise((resolve) => setImmediate(resolve));
 
     // sweepAll visits every base: pi-sessions, omp-sessions AND pi-bolt-sessions.
-    for (const dead of deads) expect(fs.existsSync(dead)).toBe(false);
+    await vi.waitFor(() => {
+      for (const dead of deads) expect(fs.existsSync(dead)).toBe(false);
+    });
     stop();
     for (const b of bases) fs.rmSync(b, { recursive: true, force: true });
   });

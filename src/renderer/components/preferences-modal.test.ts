@@ -339,7 +339,7 @@ describe('showPreferencesModal theme preference', () => {
   });
 });
 
-describe('General section plan-mode defaults', () => {
+describe('Setup section default coding tool + plan-mode defaults', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
@@ -368,11 +368,35 @@ describe('General section plan-mode defaults', () => {
     });
   });
 
+  it('is not on the General page', async () => {
+    const { showPreferencesModal } = await import('./preferences-modal.js');
+
+    showPreferencesModal('general');
+
+    expect(selectState.instances.has('pref-default-provider')).toBe(false);
+    expect(findById(docBody, 'pref-plan-mode-claude')).toBeNull();
+  });
+
+  it('renders the default coding tool select on Setup and saves it on Done', async () => {
+    const { showPreferencesModal } = await import('./preferences-modal.js');
+
+    showPreferencesModal();
+    selectPreferencesSection('setup');
+
+    const select = selectState.instances.get('pref-default-provider')!;
+    expect(select.getValue()).toBe('claude');
+    select.setValue('pi');
+    click(getElement('preferences-confirm'));
+
+    expect(mockState.setPreference).toHaveBeenCalledWith('defaultProvider', 'pi');
+    expect(select.destroyCount).toBe(1);
+  });
+
   it('renders only the selected default tool row, persists toggles immediately, and re-renders on tool change', async () => {
     const { showPreferencesModal } = await import('./preferences-modal.js');
 
     showPreferencesModal();
-    selectPreferencesSection('general');
+    selectPreferencesSection('setup');
 
     const claude = getElement('pref-plan-mode-claude');
     expect(claude.type).toBe('checkbox');
@@ -444,9 +468,9 @@ describe('Enter confirmation is stack-aware', () => {
     // Every document keydown listener in play: Preferences' Enter handler plus
     // modal-manager's capture-phase ESC listener, dispatched as a real document
     // would deliver one keypress.
-    const keydown = ((document as any).addEventListener as ReturnType<typeof vi.fn>).mock.calls
-      .filter(([type]: [string]) => type === 'keydown')
-      .map(([, cb]: [string, (e: Record<string, unknown>) => void]) => cb);
+    const keydown = (((document as any).addEventListener as ReturnType<typeof vi.fn>).mock.calls as unknown[][])
+      .filter((call) => call[0] === 'keydown')
+      .map((call) => call[1] as (e: Record<string, unknown>) => void);
     const pressEnter = () => {
       for (const listener of keydown) listener({ key: 'Enter', preventDefault: () => {} });
     };

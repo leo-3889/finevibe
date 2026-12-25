@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import type { ImportableLegacyProject } from '../shared/types';
 import type { DiskHealth, PerfStats } from '../shared/types';
-import type { BackgroundTask, CostData, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, InspectorEvent, CliSessionStatus, GitWorktree, McpResult, ProviderConfig, ReadFileResult, FileStatResult, TopFilesResult, FsChange, DeepSearchResult, DeepSearchScope, GithubFetchResult, GithubRepo, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, StartupPrefs, ArchivedSession, LeadReviewNote } from '../shared/types';
+import type { BackgroundTask, CostData, ProviderId, CliProviderMeta, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, InspectorEvent, CliSessionStatus, GitWorktree, McpResult, ProviderConfig, ReadFileResult, FileStatResult, FsChange, DeepSearchResult, DeepSearchScope, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, StartupPrefs, ArchivedSession, LeadReviewNote } from '../shared/types';
 // Mirrors ZOOM_MIN/ZOOM_MAX from src/shared/types.ts. These two values are
 // duplicated rather than imported because the main window runs with
 // sandbox: true, and a sandboxed preload's polyfilled require cannot load
@@ -51,7 +51,6 @@ export interface FineVibeApi {
     cloneRepo(url: string, destPath: string): Promise<{ ok: boolean; error?: string }>;
     ensureDirectory(dirPath: string): Promise<{ ok: boolean; path?: string; error?: string }>;
     listFiles(cwd: string, query: string): Promise<string[]>;
-    topFilesByTokens(cwd: string, limit: number): Promise<TopFilesResult>;
     exists(filePath: string): Promise<boolean>;
     readFile(filePath: string): Promise<ReadFileResult>;
     stat(filePath: string): Promise<FileStatResult>;
@@ -122,6 +121,8 @@ export interface FineVibeApi {
   };
   perf: {
     reportBoot(ms: number): void;
+    /** OPEN-28 prereq: the renderer's PerformanceObserver FCP time (ms). */
+    reportPaint(ms: number): void;
     onStats(callback: (sample: PerfStats) => void): () => void;
   };
   app: {
@@ -172,19 +173,6 @@ export interface FineVibeApi {
     readResource(id: string, uri: string): Promise<McpResult>;
     getPrompt(id: string, name: string, args: Record<string, string>): Promise<McpResult>;
     addServer(name: string, config: unknown, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<McpResult>;
-    removeServer(name: string, filePath: string, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<McpResult>;
-  };
-  readiness: {
-    analyze(projectPath: string, excludedProviders?: string[]): Promise<ReadinessResult>;
-  };
-  github: {
-    isAvailable(): Promise<boolean>;
-    detectRepo(projectPath: string): Promise<GithubRepo | null>;
-    listPRs(repo: string, state: 'open' | 'closed' | 'all', max: number): Promise<GithubFetchResult>;
-    listIssues(repo: string, state: 'open' | 'closed' | 'all', max: number): Promise<GithubFetchResult>;
-  };
-  stats: {
-    getCache(): Promise<StatsCache | null>;
   };
   settings: {
     onWarning(callback: (data: SettingsWarningData) => void): () => void;
@@ -292,7 +280,6 @@ const api: FineVibeApi = {
     cloneRepo: (url: string, destPath: string) => ipcRenderer.invoke('fs:cloneRepo', url, destPath),
     ensureDirectory: (dirPath: string) => ipcRenderer.invoke('fs:ensureDirectory', dirPath),
     listFiles: (cwd: string, query: string) => ipcRenderer.invoke('fs:listFiles', cwd, query),
-    topFilesByTokens: (cwd: string, limit: number) => ipcRenderer.invoke('fs:topFilesByTokens', cwd, limit),
     exists: (filePath: string) => ipcRenderer.invoke('fs:exists', filePath),
     readFile: (filePath: string) => ipcRenderer.invoke('fs:readFile', filePath),
     stat: (filePath: string) => ipcRenderer.invoke('fs:stat', filePath),
@@ -368,6 +355,8 @@ const api: FineVibeApi = {
   perf: {
     /** Echo of the renderer's own parse+first-paint time into the boot log. */
     reportBoot: (ms: number) => { ipcRenderer.send('perf:reportBoot', ms); },
+    /** OPEN-28 prereq: echo the renderer's real first-contentful-paint. */
+    reportPaint: (ms: number) => { ipcRenderer.send('perf:reportPaint', ms); },
     onStats: (cb) => onChannel('perf:stats', (sample) => cb(sample as PerfStats)),
   },
   app: {
@@ -409,19 +398,6 @@ const api: FineVibeApi = {
     readResource: (id: string, uri: string) => ipcRenderer.invoke('mcp:readResource', id, uri),
     getPrompt: (id: string, name: string, args: Record<string, string>) => ipcRenderer.invoke('mcp:getPrompt', id, name, args),
     addServer: (name: string, config: unknown, scope: 'user' | 'project', projectPath?: string, configDir?: string) => ipcRenderer.invoke('mcp:addServer', name, config, scope, projectPath, configDir),
-    removeServer: (name: string, filePath: string, scope: 'user' | 'project', projectPath?: string, configDir?: string) => ipcRenderer.invoke('mcp:removeServer', name, filePath, scope, projectPath, configDir),
-  },
-  readiness: {
-    analyze: (projectPath: string, excludedProviders?: string[]) => ipcRenderer.invoke('readiness:analyze', projectPath, excludedProviders),
-  },
-  github: {
-    isAvailable: () => ipcRenderer.invoke('github:isAvailable'),
-    detectRepo: (projectPath: string) => ipcRenderer.invoke('github:detectRepo', projectPath),
-    listPRs: (repo: string, state: 'open' | 'closed' | 'all', max: number) => ipcRenderer.invoke('github:listPRs', repo, state, max),
-    listIssues: (repo: string, state: 'open' | 'closed' | 'all', max: number) => ipcRenderer.invoke('github:listIssues', repo, state, max),
-  },
-  stats: {
-    getCache: () => ipcRenderer.invoke('stats:getCache'),
   },
   settings: {
     onWarning: (cb) => onChannel('settings:warning', (data) => cb(data as SettingsWarningData)),
@@ -468,13 +444,4 @@ contextBridge.exposeInMainWorld('finevibe', api);
 contextBridge.exposeInMainWorld(
   '__FINEVIBE_CLIPBOARD_TIMING__',
   process.env.FINEVIBE_CLIPBOARD_TIMING === '1'
-);
-
-// Row 121 resize trace: same forwarding idiom — the renderer's `fit`/`data`
-// probes read this global (terminal-pane.ts); without the bridge the H2/H5
-// discriminating points stayed dark even with the env set (found in the
-// 2026-11-05 repro).
-contextBridge.exposeInMainWorld(
-  '__FINEVIBE_RESIZE_TRACE__',
-  process.env.FINEVIBE_RESIZE_TRACE === '1'
 );

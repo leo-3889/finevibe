@@ -386,6 +386,28 @@ describe('reinstallSettings(configDir) (P2-127)', () => {
       }),
     );
   });
+
+  // OPEN-246: hooks Fix, Fix All and the hooks banner all land here.
+  it.each([
+    ['the default dir', undefined, { statusLineConsent: 'declined', statusLineConsentCommand: FOREIGN_STATUSLINE }],
+    ['a command-less legacy Keep', undefined, { statusLineConsent: 'declined', statusLineConsentCommand: null }],
+    ['a profile dir', PROFILE_DIR, { statusLineConsentByDir: { [KEY]: { consent: 'declined', command: FOREIGN_STATUSLINE } } }],
+  ])('repairs only the hooks when the user kept the statusLine: %s', (_name, dir, preferences) => {
+    vi.mocked(loadState).mockReturnValue({ preferences } as never);
+    reinstallSettings(dir);
+    expect(installHooksOnly).toHaveBeenCalledWith(dir);
+    expect(installStatusLine).not.toHaveBeenCalled();
+    expect(saveState).not.toHaveBeenCalled();
+  });
+
+  it('still replaces a foreign statusLine the Keep was not about', () => {
+    vi.mocked(loadState).mockReturnValue({
+      preferences: { statusLineConsent: 'declined', statusLineConsentCommand: '/usr/bin/older-tool' },
+    } as never);
+    reinstallSettings();
+    expect(installStatusLine).toHaveBeenCalledWith(undefined);
+    expect(saveState).toHaveBeenCalledTimes(1);
+  });
 });
 
 // C3M-05: the by-dir consent map grew unbounded and kept records for
@@ -492,9 +514,13 @@ describe('consentDirKey canonicalization', () => {
 // settings-guard-ui.ts, setup-checks.ts and the per-spawn warning in
 // ipc-handlers.ts).
 describe('validateSettings with an undetectable CLI version (P1-13)', () => {
+  // OPEN-133 widened the candidate set with the elicitation events; the
+  // "undetectable" fixture installs every CURRENT candidate so the complete
+  // case keeps meaning "everything the guard could expect".
   const ALL_EVENTS = [
     'SessionStart', 'UserPromptSubmit', 'PostToolUse',
     'PostToolUseFailure', 'Stop', 'StopFailure', 'PermissionRequest',
+    'Elicitation', 'ElicitationResult',
   ];
 
   function settingsWithHooks(events: string[]): Record<string, unknown> {
@@ -549,6 +575,64 @@ describe('validateSettings with an undetectable CLI version (P1-13)', () => {
   });
 });
 
+// OPEN-133: Elicitation/ElicitationResult joined the candidate set. The
+// version filter must drop them on CLIs that predate support (no reinstall
+// loop on old installs) and require them on CLIs that have them.
+describe('validateSettings elicitation events (OPEN-133)', () => {
+  const OLD_EVENTS = [
+    'SessionStart', 'UserPromptSubmit', 'PostToolUse',
+    'PostToolUseFailure', 'Stop', 'StopFailure', 'PermissionRequest',
+  ];
+  const NEW_EVENTS = [...OLD_EVENTS, 'Elicitation', 'ElicitationResult'];
+
+  function settingsWithHooks(events: string[]): Record<string, unknown> {
+    return {
+      statusLine: { type: 'command', command: STATUSLINE_SCRIPT },
+      hooks: Object.fromEntries(events.map(e => [e, [{
+        matcher: '',
+        hooks: [{ type: 'command', command: `echo ${e}:working # finevibe-hook` }],
+      }]])),
+    };
+  }
+
+  afterEach(() => {
+    // Restore the file-wide hoisted default (full OLD support) for later suites.
+    supportedHookEvents.mockImplementation(() => new Set(OLD_EVENTS));
+  });
+
+  it('old CLI without elicitation support: the new events are filtered out, full old install stays complete', () => {
+    vi.mocked(readJsonSafe).mockReturnValue(settingsWithHooks(OLD_EVENTS));
+    supportedHookEvents.mockReturnValue(new Set(OLD_EVENTS));
+
+    const result = validateSettings();
+
+    expect(result.hooks).toBe('complete');
+    expect(result.hookDetails.Elicitation).toBeUndefined();
+    expect(result.hookDetails.ElicitationResult).toBeUndefined();
+  });
+
+  it('new CLI: missing elicitation hooks downgrade to partial and list them unverified', () => {
+    vi.mocked(readJsonSafe).mockReturnValue(settingsWithHooks(OLD_EVENTS));
+    supportedHookEvents.mockReturnValue(new Set(NEW_EVENTS));
+
+    const result = validateSettings();
+
+    expect(result.hooks).toBe('partial');
+    expect(result.hookDetails.Elicitation).toBe(false);
+    expect(result.hookDetails.ElicitationResult).toBe(false);
+  });
+
+  it('new CLI: full install including the elicitation hooks is complete', () => {
+    vi.mocked(readJsonSafe).mockReturnValue(settingsWithHooks(NEW_EVENTS));
+    supportedHookEvents.mockReturnValue(new Set(NEW_EVENTS));
+
+    const result = validateSettings();
+
+    expect(result.hooks).toBe('complete');
+    expect(Object.values(result.hookDetails).every(Boolean)).toBe(true);
+  });
+});
+
 // B1: the probe memo is module state with no bound — a long-lived session
 // touching many config dirs wrote a probe result per dir forever. The fill
 // below saturates the memo past the cap, so every dir an EARLIER suite
@@ -570,5 +654,17 @@ describe('foldsCase memo cap (B1)', () => {
 
     consentDirKey(dirs[dirs.length - 1]!); // recent: memo hit, zero probes
     expect(vi.mocked(fs.writeFileSync).mock.calls.length).toBe(1);
+  });
+});
+
+describe('validateSettings on a hand-edited hooks block', () => {
+  it.each([
+    ['a string', { Stop: 'oops' }],
+    ['a null matcher', { Stop: [null] }],
+    ['a null handler and a numeric command', { Stop: [{ hooks: [null, { command: 5 }] }] }],
+    ['a list instead of an object', []],
+  ])('reads %s as missing instead of throwing', (_name, hooks) => {
+    vi.mocked(readJsonSafe).mockReturnValue({ hooks } as never);
+    expect(validateSettings().hooks).toBe('missing');
   });
 });

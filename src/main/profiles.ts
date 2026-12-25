@@ -68,11 +68,26 @@ function foldsCase(dir: string): boolean {
  */
 function canonicalDir(dir: string): string {
   let resolved = path.resolve(dir);
+  // OPEN-130: realpathSync throws on a not-yet-existing tail, and the old
+  // catch kept the raw resolve form — so a target under a SYMLINKED existing
+  // ancestor compared as "inside home" while the filesystem would create it
+  // wherever the link points. Walk to the deepest EXISTING ancestor, realpath
+  // that (collapsing the link), and re-join the missing suffix; if the
+  // ancestor's real location leaves home, the containment check in
+  // provisionProfileDir then rejects the re-joined target naturally.
+  const missing: string[] = [];
+  let anchor = resolved;
+  while (!fs.existsSync(anchor)) {
+    const parent = path.dirname(anchor);
+    if (parent === anchor) break;
+    missing.push(path.basename(anchor));
+    anchor = parent;
+  }
   try {
-    resolved = fs.realpathSync(resolved);
+    resolved = path.join(fs.realpathSync(anchor), ...missing.reverse());
   } catch {
-    // Not created yet (the common case for a fresh profile dir); the resolved
-    // path is the best available answer.
+    // Even the anchor is unresolvable (unreachable root): the resolved path
+    // is the best available answer.
   }
   return foldsCase(resolved) ? resolved.toLowerCase() : resolved;
 }

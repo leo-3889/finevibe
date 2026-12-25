@@ -35,3 +35,14 @@ export const STDIN_UTF8_GUARD =
   '    sys.stdin.reconfigure(encoding="utf-8")\n' +
   'except Exception:\n' +
   '    pass\n';
+
+/**
+ * The interpreter as it starts a hook command line. On POSIX it is the absolute
+ * path `command -v` printed, and a folder with a space in it needs quotes. On
+ * Windows it is a command (`python`, `py -3`), never a path, and runs in UTF-8
+ * mode (see STDIN_UTF8_GUARD).
+ */
+export function pythonCommand(bin: string, isWin: boolean): string {
+  if (isWin) return `${bin} -X utf8`;
+  return /^[\w@%+=:,./-]+$/.test(bin) ? bin : `'${bin.replace(/'/g, `'\\''`)}'`;
+}

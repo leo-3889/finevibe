@@ -65,9 +65,9 @@ describe('sanitizeArgPrompt', () => {
       const prompt = sanitizeArgPrompt('focus [id="x"] run&calc.exe');
       const r = resolveWindowsShell(CLAUDE_CMD, [prompt]);
       expect(r.shell).toBe('cmd.exe');
-      expect(r.args[0]).toBe('/c');
-      expect(r.args[1]).toBe(CLAUDE_CMD);
-      expect(r.args[2]).toBe(`"focus [id='x'] run&calc.exe"`);
+      // OPEN-61: string command line, every token quoted inside one double
+      // outer wrap that /s strips (node-pty appends string args raw).
+      expect(r.args).toBe(`/d /s /c ""${CLAUDE_CMD}" "focus [id='x'] run&calc.exe""`);
     });
 
     it('kills the spawn when the raw quote-bearing prompt skips sanitizing', () => {
@@ -79,14 +79,17 @@ describe('sanitizeArgPrompt', () => {
       expect(sanitizeArgPrompt('summarize\nsecond line\r\nthird'))
         .toBe('summarize | second line | third');
       const r = resolveWindowsShell(CLAUDE_CMD, [sanitizeArgPrompt('a\nb\r\nc')]);
-      expect(r.args[2]).toBe('"a | b | c"');
+      // OPEN-61: string command line; the flattened prompt is one quoted token
+      // inside the single outer wrap (reads as a double quote at each end).
+      expect(r.args).toBe(`/d /s /c ""${CLAUDE_CMD}" "a | b | c""`);
     });
 
     it('leaves text without quotes or newlines byte-identical', () => {
       const prompt = sanitizeArgPrompt('summarize the page');
       expect(prompt).toBe('summarize the page');
       const r = resolveWindowsShell(CLAUDE_CMD, [prompt]);
-      expect(r.args[2]).toBe('summarize the page');
+      // OPEN-61: every token is quoted inside the wrap; the text itself is untouched.
+      expect(r.args).toBe(`/d /s /c ""${CLAUDE_CMD}" "summarize the page""`);
     });
   });
 

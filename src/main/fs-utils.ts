@@ -48,17 +48,15 @@ export function isWithin(root: string, target: string): boolean {
 export function expandUserPath(filePath: string): string {
   let expanded = filePath;
   if (expanded === '~' || expanded.startsWith('~/') || (isWin && expanded.startsWith('~\\'))) {
-    // Join the remainder COMPONENT-WISE. It arrives in whatever spelling the user
-    // typed (`git\my-project`, `git/my-project`, mixed); on a POSIX host
-    // `path.join(home, 'git\\my-project')` keeps the backslash as literal filename
-    // data — correct for POSIX, and the reason the Windows branch produced
-    // `<home>/\git\my-project` on a Linux runner. Splitting into components is the
-    // one form both hosts agree on, and it leaves the POSIX `~/…` output identical.
-    expanded = path.join(os.homedir(), ...expanded.slice(1).split(/[\\/]+/).filter(Boolean));
+    // Join the remainder component-wise: on Windows it arrives as `git\my-project`,
+    // `git/my-project` or a mix. Elsewhere only `/` separates, and a backslash is
+    // part of the name.
+    const separators = isWin ? /[\\/]+/ : /\/+/;
+    expanded = path.join(os.homedir(), ...expanded.slice(1).split(separators).filter(Boolean));
     // A trailing separator the user typed is part of the spelling (`~/` names the
     // home dir AS a directory); the component split drops it, so it is re-appended
     // in the host spelling — the exact output `path.join(home, '/')` produced.
-    if (/[\\/]$/.test(filePath.slice(1))) expanded += path.sep;
+    if ((isWin ? /[\\/]$/ : /\/$/).test(filePath.slice(1))) expanded += path.sep;
   }
   if (isWin && expanded.includes('%')) {
     expanded = expanded.replace(WIN_ENV_REF_RE, (ref, name: string) =>
@@ -179,6 +177,16 @@ let lastRootsSignature: string | null = null;
  * history) leaves the cache warm. Returns whether the root set CHANGED —
  * the caller drops every other root-keyed memo (store.ts' gate-root memo,
  * B2) on the same delta.
+ *
+ * OPEN-110: the FIRST observation seeds the baseline and reports no change.
+ * `lastRootsSignature` is only ever null before this function has run once,
+ * and both caches it guards start empty in that same window, so the old
+ * unconditional `changed = true` made the first store:save of every process
+ * drop root-keyed memos that could not hold stale entries. The documented
+ * cost: a caller that populates a root-keyed memo WITHOUT going through this
+ * hook before the first store:save keeps that memo across the first persist -
+ * every memo in the tree is derived from the same state the signature
+ * captures, so it cannot be stale on the first write.
  */
 export function invalidateCanonicalPathIfRootsChanged(state: {
   projects?: { path?: unknown }[];
@@ -188,7 +196,7 @@ export function invalidateCanonicalPathIfRootsChanged(state: {
     (state.projects ?? []).map(p => p.path),
     (state.profiles ?? []).map(p => p.configDir),
   ]);
-  const changed = lastRootsSignature === null || signature !== lastRootsSignature;
+  const changed = lastRootsSignature !== null && signature !== lastRootsSignature;
   lastRootsSignature = signature;
   if (changed) invalidateCanonicalPathCache();
   return changed;
@@ -284,4 +292,18 @@ const MAC_PACKAGE_EXTENSIONS = new Set([
 /** True when `dirPath` is a directory macOS would launch rather than browse. */
 export function isMacPackagePath(dirPath: string): boolean {
   return MAC_PACKAGE_EXTENSIONS.has(path.extname(dirPath).toLowerCase());
+}
+
+/**
+ * Take an existing directory under the shared `/tmp` for this user alone. Its
+ * name is guessable, so another user can create it first: false means it is
+ * theirs (or a link), and nothing private may be written there. One of our own
+ * that others can open is closed to them. Windows' `%TEMP%` is already per user.
+ */
+export function claimPrivateDir(dir: string): boolean {
+  if (isWin) return true;
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.uid !== process.getuid?.()) return false;
+  if (st.mode & 0o077) fs.chmodSync(dir, 0o700);
+  return true;
 }

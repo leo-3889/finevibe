@@ -2,20 +2,21 @@ import * as path from 'path';
 import { homedir } from 'os';
 import { readFileSafe } from './fs-utils';
 import { dedupeByName, readAgentsFromDir, readSkillsFromDir } from './provider-config-utils';
+import { tomlScalar, tomlTableHeader } from './toml-lines';
 import type { McpServer, ProviderConfig } from '../shared/types';
 
 function splitTomlSectionPath(sectionPath: string): string[] {
   const parts: string[] = [];
   let current = '';
-  let inQuotes = false;
+  let quote = '';
 
   for (let i = 0; i < sectionPath.length; i++) {
     const char = sectionPath[i];
-    if (char === '"') {
-      inQuotes = !inQuotes;
+    if (quote ? char === quote : char === '"' || char === "'") {
+      quote = quote ? '' : char;
       continue;
     }
-    if (char === '.' && !inQuotes) {
+    if (char === '.' && !quote) {
       if (current) parts.push(current);
       current = '';
       continue;
@@ -25,14 +26,6 @@ function splitTomlSectionPath(sectionPath: string): string[] {
 
   if (current) parts.push(current);
   return parts;
-}
-
-function parseTomlString(rawValue: string): string {
-  const value = rawValue.trim();
-  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith('\'') && value.endsWith('\''))) {
-    return value.slice(1, -1);
-  }
-  return value;
 }
 
 /**
@@ -52,9 +45,9 @@ export function parseMcpServersFromTomlContent(
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
 
-    const sectionMatch = line.match(/^\[(.+)\]$/);
-    if (sectionMatch) {
-      const sectionPath = splitTomlSectionPath(sectionMatch[1].trim());
+    const header = tomlTableHeader(line);
+    if (header !== null) {
+      const sectionPath = splitTomlSectionPath(header);
       currentServerName = sectionPath[0] === 'mcp_servers' && sectionPath[1] ? sectionPath[1] : null;
       if (currentServerName && !servers.has(currentServerName)) {
         servers.set(currentServerName, {
@@ -73,7 +66,7 @@ export function parseMcpServersFromTomlContent(
     if (eqIndex === -1) continue;
 
     const key = line.slice(0, eqIndex).trim();
-    const value = parseTomlString(line.slice(eqIndex + 1));
+    const value = tomlScalar(line.slice(eqIndex + 1));
     if (key !== 'url' && key !== 'command') continue;
 
     const server = servers.get(currentServerName);
@@ -108,6 +101,9 @@ export async function getCodexConfig(projectPath: string): Promise<ProviderConfi
     readAgentsFromDir(path.join(projectCodexDir, 'agents'), 'project'),
   );
 
+  // Codex today lists BOTH same-name project and user skills active (open
+  // issue openai/codex#25324); user-first dedupe here is a FineVibe opinion,
+  // not a CLI convention (OPEN-88).
   const skills = dedupeByName(
     readSkillsFromDir(path.join(codexDir, 'skills'), 'user'),
     readSkillsFromDir(path.join(projectCodexDir, 'skills'), 'project'),
@@ -117,6 +113,9 @@ export async function getCodexConfig(projectPath: string): Promise<ProviderConfi
     mcpServers: Array.from(serverMap.values()),
     agents,
     skills,
+    // The CLI's prompt/slash-command surface is UNVERIFIED — declared unread,
+    // not "none configured".
     commands: [],
+    unreadSections: ['commands'],
   };
 }

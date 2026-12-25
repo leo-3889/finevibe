@@ -9,6 +9,8 @@ import { t } from '../i18n.js';
 export interface ActiveSessionRow {
   projectId: string;
   projectName: string;
+  /** The project is starred (`ProjectRecord.favorite`); its rows sort first. */
+  favorite: boolean;
   sessionId: string;
   sessionName: string;
   status: SessionStatus;
@@ -19,15 +21,15 @@ type ActiveStatusConfig = NonNullable<Preferences['activeSessionStatuses']>;
 /**
  * Every `SessionStatus` the panel can list, and the canonical default set. All
  * six are keys so no status is unlistable; the defaults decide what a fresh
- * install shows (`working`/`input`/`completed` on, `waiting`/`idle`/`stopped` off).
+ * install shows (`working`/`input`/`completed` on, `waiting`/`ready`/`stopped` off).
  */
-export const ACTIVE_STATUS_KEYS = ['working', 'waiting', 'input', 'completed', 'idle', 'stopped'] as const;
+export const ACTIVE_STATUS_KEYS = ['working', 'waiting', 'input', 'completed', 'ready', 'stopped'] as const;
 export const DEFAULT_ACTIVE_SESSION_STATUSES: ActiveStatusConfig = {
   working: true,
   waiting: false,
   input: true,
   completed: true,
-  idle: false,
+  ready: false,
   stopped: false,
 };
 
@@ -41,8 +43,9 @@ export function resolveActiveStatuses(
 
 /**
  * Pure selector: gather every open CLI session whose live status is in
- * `activeStatuses`, ordered by urgency (`STATUS_PRIORITY`) then project name
- * then session name. Live status is display and ordering; the configured set
+ * `activeStatuses`, ordered starred projects first, then by urgency
+ * (`STATUS_PRIORITY`), then project name, then session name. Starring only
+ * reorders: it never lists a session the status filter hides. Live status is display and ordering; the configured set
  * decides which statuses are listed at all (an empty set hides the section).
  * DOM-free so it can be unit-tested. */
 export function selectActiveSessions(
@@ -59,6 +62,7 @@ export function selectActiveSessions(
       rows.push({
         projectId: project.id,
         projectName: project.name,
+        favorite: project.favorite === true,
         sessionId: session.id,
         sessionName: session.name,
         status,
@@ -66,6 +70,9 @@ export function selectActiveSessions(
     }
   }
   rows.sort((a, b) => {
+    // Starred projects first; the order below holds inside each group.
+    const fav = Number(b.favorite) - Number(a.favorite);
+    if (fav !== 0) return fav;
     // Every state is in STATUS_PRIORITY now; the -1 fallback only covers a state
     // added to SessionStatus without being added there.
     const rank = (s: SessionStatus) => {
@@ -75,7 +82,7 @@ export function selectActiveSessions(
     const pa = rank(a.status);
     const pb = rank(b.status);
     if (pa !== pb) return pa - pb;
-    // urgency → project → session
+    // starred → urgency → project → session
     const pn = a.projectName.localeCompare(b.projectName);
     if (pn !== 0) return pn;
     return a.sessionName.localeCompare(b.sessionName);
@@ -120,16 +127,21 @@ function renderActiveSessions(): void {
   `;
 }
 
-/** One panel row: status glyph, session, project. Exported for tests. */
+/** One panel row: status glyph, session, project (★ before a starred project). */
 function rowHtml(row: ActiveSessionRow): string {
   // The bare project name. There is no host or remote branch here: multi-host
   // SSH was extracted out of the product, and this row never carried a suffix.
   const title = row.projectName;
+  // Decorative marker, not a toggle: a click falls through to the row handler.
+  const label = row.favorite ? t('sidebar.activeSessions.starredProject') : '';
+  const star = row.favorite
+    ? `<span class="active-session-favorite" role="img" aria-label="${esc(label)}" title="${esc(label)}">★</span>`
+    : '';
   return `
     <div class="active-session-row" data-project-id="${esc(row.projectId)}" data-session-id="${esc(row.sessionId)}" title="${esc(title)}">
       <span class="project-status ${row.status}" aria-hidden="true">${STATUS_GLYPH[row.status]}</span>
       <span class="active-session-name">${esc(row.sessionName)}</span>
-      <span class="active-session-project">${esc(row.projectName)}</span>
+      <span class="active-session-project">${star}<span class="active-session-project-name">${esc(row.projectName)}</span></span>
     </div>
   `;
 }

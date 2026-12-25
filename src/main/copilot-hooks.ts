@@ -4,22 +4,26 @@ import { STATUS_DIR, SCRIPT_DIR } from './hook-status';
 import { installEventScript, installHookScripts } from './hook-commands';
 import { readFileSafe, readJsonSafe } from './fs-utils';
 import { isWin, pythonBin } from './platform';
-import { STDIN_UTF8_GUARD } from '../shared/python';
+import { STDIN_UTF8_GUARD, pythonCommand } from '../shared/python';
 import type { SettingsValidationResult, InspectorEventType } from '../shared/types';
 
-type HookStatus = 'waiting' | 'working' | 'completed';
+type HookStatus = 'ready' | 'working' | 'completed';
 
 export const COPILOT_HOOK_MARKER = '# finevibe-hook';
 export const SESSION_ID_VAR = 'FINEVIBE_SESSION_ID';
 
 const HOOK_FILENAME = 'finevibe-copilot-hooks.json';
+// Repo-relative exclude entry for the hook file (OPEN-51): local to the
+// user's clone, never committed, so the hook file stops showing up as
+// untracked in their `git status` while FineVibe runs.
+const EXCLUDE_ENTRY = `.github/hooks/${HOOK_FILENAME}`;
 const EVENT_CAPTURE_SCRIPT = 'copilot_event_capture.py';
 
 // Per https://docs.github.com/en/copilot/concepts/agents/cloud-agent/about-hooks
 // Each Copilot hook event is mapped to a session status transition and an
 // inspector event type consumed by the renderer timeline.
 const COPILOT_EVENTS: Record<string, { status: HookStatus; type: InspectorEventType }> = {
-  sessionStart:        { status: 'waiting',   type: 'session_start' },
+  sessionStart:        { status: 'ready',     type: 'session_start' },
   userPromptSubmitted: { status: 'working',   type: 'user_prompt' },
   preToolUse:          { status: 'working',   type: 'pre_tool_use' },
   postToolUse:         { status: 'working',   type: 'tool_use' },
@@ -54,8 +58,14 @@ function hookFilePath(projectPath: string): string {
   return path.join(projectPath, '.github', 'hooks', HOOK_FILENAME);
 }
 
-function isIdeHook(h: HookEntry): boolean {
-  return !!(h.bash?.includes(COPILOT_HOOK_MARKER) || h.powershell?.includes(COPILOT_HOOK_MARKER));
+/**
+ * True when an event's entries include one of ours. The file sits in the project,
+ * so a cloned repository can bring any JSON shape: a non-list event or a null entry
+ * is "not ours", never a throw. The boot sweep reads this file in every known project.
+ */
+function hasIdeHook(entries: unknown): boolean {
+  return Array.isArray(entries) && entries.some((h: Partial<HookEntry> | null) =>
+    [h?.bash, h?.powershell].some((cmd) => typeof cmd === 'string' && cmd.includes(COPILOT_HOOK_MARKER)));
 }
 
 // The Python dispatcher script handles all six events. Dispatched by argv[1].
@@ -161,12 +171,13 @@ function buildHookEntry(event: string): HookEntry {
   // UTF-8 mode on Windows: Python <3.15 decodes stdin with the ANSI code
   // page, and a non-ASCII payload kills this script (see STDIN_UTF8_GUARD,
   // which the body carries for the POSIX side).
-  const py = isWin ? `${pythonBin} -X utf8` : pythonBin;
+  const py = pythonCommand(pythonBin, isWin);
   const bash = `${py} "${script}" ${argv} ${COPILOT_HOOK_MARKER}`;
   // P2-23: PowerShell reads the same live `pythonBin` binding as bash — a
   // literal `python` here dies silently on installs where the interpreter
   // was re-pointed (py -3 launcher on Windows, probed candidate on POSIX).
-  const powershell = `${py} "${script}" ${argv} ${COPILOT_HOOK_MARKER}`;
+  // PowerShell runs a quoted path only through its call operator.
+  const powershell = `${py.startsWith("'") ? '& ' : ''}${py} "${script}" ${argv} ${COPILOT_HOOK_MARKER}`;
   return { type: 'command', bash, powershell };
 }
 
@@ -206,6 +217,64 @@ export function installCopilotHooks(projectPath?: string): void {
   // Tracked for quit cleanup even when the write was skipped: the identical
   // on-disk content IS the payload we would have written, so it is managed.
   installedHookFiles.add(filePath);
+  excludeHookFileFromGit(target);
+}
+
+/**
+ * OPEN-51: add the hook file to the project's `.git/info/exclude` so it never
+ * shows as untracked in the user's own repository. Local-only (the exclude
+ * file is never committed), idempotent, and best-effort: a read-only repo or
+ * a missing `.git` must not break the install. Only fires when the project
+ * root IS a git repo with a real `.git` DIRECTORY (`<project>/.git`); a
+ * worktree/submodule `.git` FILE is skipped - its exclude lives under the
+ * main repo's `.git/worktrees/<name>/info/exclude`, not here.
+ */
+function excludeHookFileFromGit(projectPath: string): void {
+  try {
+    const gitDir = path.join(projectPath, '.git');
+    let isGitDir = false;
+    try {
+      isGitDir = fs.statSync(gitDir).isDirectory();
+    } catch {
+      return; // no .git at all
+    }
+    if (!isGitDir) return; // .git file (worktree/submodule): not our exclude
+    const infoDir = path.join(gitDir, 'info');
+    const excludePath = path.join(infoDir, 'exclude');
+    fs.mkdirSync(infoDir, { recursive: true });
+    let current = '';
+    try {
+      current = fs.readFileSync(excludePath, 'utf8');
+    } catch {
+      // No exclude file yet: an empty baseline is fine.
+    }
+    const lines = current.split(/\r?\n/);
+    if (lines.some((l) => l.trim() === EXCLUDE_ENTRY)) return;
+    // A pre-existing exclude file without a trailing newline needs one before
+    // our line, or the two merge into one bad pattern.
+    const needsNewline = current.length > 0 && !current.endsWith('\n');
+    fs.writeFileSync(excludePath, `${current}${needsNewline ? '\n' : ''}${EXCLUDE_ENTRY}\n`);
+  } catch {
+    // Best-effort: exclusion is a courtesy, the hooks still work without it.
+  }
+}
+
+/**
+ * OPEN-51 boot sweep: unlink Copilot hook files left behind by a crash or
+ * kill (quit cleanup covers the normal path). Only files whose content
+ * still carries our marker are touched — a user's own hooks at the same path
+ * are theirs. Call with the known project paths; never throws.
+ */
+export function sweepStaleCopilotHooks(projectPaths: readonly string[]): void {
+  for (const projectPath of projectPaths) {
+    const filePath = hookFilePath(projectPath);
+    if (!isManagedHookFile(filePath)) continue;
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // already gone / not removable: nothing to do at boot
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -226,8 +295,7 @@ export function validateCopilotHooks(projectPath?: string): SettingsValidationRe
   const hooks: HooksConfig = (raw?.hooks ?? {}) as HooksConfig;
   let found = 0;
   for (const event of EXPECTED_HOOK_EVENTS) {
-    const entries = hooks[event];
-    const installed = entries?.some((h) => isIdeHook(h)) ?? false;
+    const installed = hasIdeHook(hooks[event]);
     hookDetails[event] = installed;
     if (installed) found++;
   }
@@ -249,7 +317,7 @@ function isManagedHookFile(filePath: string): boolean {
   // Same marker test the validation path uses: a file at our path whose
   // content was replaced with a user's own hooks is theirs, not ours to
   // unlink.
-  return Object.values(hooks).some((entries) => entries?.some(isIdeHook) ?? false);
+  return Object.values(hooks).some(hasIdeHook);
 }
 
 export function cleanupCopilotHooks(projectPath?: string): void {

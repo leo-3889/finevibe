@@ -1,11 +1,10 @@
 // @vitest-environment jsdom
-// mcp-add-modal.ts is the "Add MCP Server" dialog. It is recorded as OPEN-22 in
-// todos/AUDIT_STATUS.md as a hand-rolled overlay that should move to
-// createModalShell, so every assertion here is about behaviour a rebuild has to
-// keep: which fields exist, what the type radio swaps, what Enter and Cancel do,
-// which validation messages appear, and exactly what reaches the main process.
-// Nothing keys off the overlay's internal markup.
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// mcp-add-modal.ts is the "Add MCP Server" dialog, rebuilt on createModalShell +
+// bindModalDismiss (OPEN-22 closed 2026-12-16). Every assertion here is about
+// behaviour the dialog keeps: which fields exist, what the type radio swaps,
+// what Enter and Cancel do, which validation messages appear, and exactly what
+// reaches the main process. Nothing keys off the overlay's internal markup.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -27,6 +26,20 @@ vi.mock('./modal-manager.js', () => ({
     h.escHandlers.push(entry.onEscape!);
     const fn = vi.fn(() => {
       h.escHandlers = h.escHandlers.filter((cb) => cb !== entry.onEscape);
+    });
+    h.unregisters.push(fn);
+    return fn;
+  },
+  // Mirrors the real bindModalDismiss contract the rebuilt modal uses: the
+  // close callback is the ESC entry, the returned teardown unregisters it
+  // (idempotent, like the real one) so the ESC/unregister assertions hold.
+  bindModalDismiss({ onClose }: { onClose: () => void; closeOnOverlayClick?: boolean }) {
+    h.escHandlers.push(onClose);
+    let removed = false;
+    const fn = vi.fn(() => {
+      if (removed) return;
+      removed = true;
+      h.escHandlers = h.escHandlers.filter((cb) => cb !== onClose);
     });
     h.unregisters.push(fn);
     return fn;
@@ -83,18 +96,10 @@ beforeEach(async () => {
   h.escHandlers = [];
   addServer = vi.fn(async () => ({ success: true })) as McpApi['addServer'];
   (globalThis as unknown as { window: { finevibe: { mcp: McpApi } } }).window.finevibe = { mcp: { addServer } };
-  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
-    cb(0);
-    return 1;
-  });
   // Module-level state (the open overlay, the pending cleanup, the add callback)
   // has to be per-test, otherwise one test's modal leaks into the next.
   vi.resetModules();
   ({ showMcpAddModal } = await import('./mcp-add-modal.js'));
-});
-
-afterEach(() => {
-  vi.unstubAllGlobals();
 });
 
 describe('showMcpAddModal - rendering', () => {

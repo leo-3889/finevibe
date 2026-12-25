@@ -4,12 +4,13 @@ import * as path from 'path';
 import { registerIpcHandlers, resetHookWatcher, removeIsoPartitionDirs } from './ipc-handlers';
 import { sweepEnumerationCaches } from './ipc/fs-domains';
 import { sweepImportTempDirs } from './chrome-import/copy';
+import { sweepStaleCopilotHooks } from './copilot-hooks';
 import { killAllPtys, getFullPathAsync } from './pty-manager';
-import { flushState, loadState } from './store';
+import { flushState, loadState, getKnownProjectPaths } from './store';
 import { createAppMenu } from './menu';
 import { restartAndResync } from './hook-status';
 import { initProviders, getAllProviders } from './providers/registry';
-import { initAutoUpdater } from './auto-updater';
+import { disposeAutoUpdater, scheduleAutoUpdater } from './auto-updater-lazy';
 import { stopGitWatcher } from './git-watcher';
 import { stopConfigWatcher } from './config-watcher';
 import { stopAllFileWatchers } from './file-watcher';
@@ -27,9 +28,9 @@ import { migrateLegacyUserData, retireLegacyUserData } from './userdata-migratio
 import { startSessionRetentionSweeps } from './launch-session-dir';
 
 import { installConsoleThrottle } from './log-throttle';
-import { installLogFile } from './log-file';
+import { installLogFile, installUnhandledRejectionGuard } from './log-file';
 import { startDiskHealthPreflight } from './disk-health';
-import { finishBoot, finishBootPhase, markBoot, reportRendererBoot, startPerfSampler, stopPerfSampler } from './boot-timing';
+import { finishBoot, finishBootPhase, markBoot, markRendererPageLoaded, reportRendererBoot, reportRendererPaint, startPerfSampler, stopPerfSampler } from './boot-timing';
 import { getMainWindow, restoredWindowBounds, saveWindowBounds, showAndFocusWindow } from './main-window';
 
 // 2026-10-23 ENOSPC incident: the state writer logged a full stack on every
@@ -47,7 +48,6 @@ let stopDiskHealthPreflight: (() => void) | null = null;
 // registerWindowBoundHandlers, run by runQuitCleanup: module scope so both lanes
 // share one binding. It is `null` until the window exists, exactly the state the
 // startMainProcess-local `let` it replaced had at every earlier read.
-let disposeAutoUpdater: (() => void) | null = null;
 // The UI boots ONLY for the single-instance lock winner:
 // startMainProcess() (below createWindow) drives the boot phases — the
 // second-instance handler, the whenReady renderer-boot chain and the close/quit
@@ -276,28 +276,6 @@ function createWindow(): void {
     stopConfigWatcher();
     mainWindow = null;
   });
-
-  // Row 121 repro harness — ships dark, same env-gate idiom as the trace.
-  // FINEVIBE_RESIZE_REPRO=1 drives REAL window traffic (no xdotool needed):
-  // alternating setSize every 900 ms exercises fit → resizePty → PTY, and the
-  // minimize/restore pair probes H5 (minimized 2x1 geometry). Console lines
-  // interleave with [fv-resize] as `ev: winRepro` so every fit/resizePty can
-  // be attributed to a deliberate step.
-  if (process.env.FINEVIBE_RESIZE_REPRO === '1') {
-    const win = mainWindow;
-    const cycle = [{ width: 1100, height: 700 }, { width: 760, height: 480 }];
-    let step = 0;
-    const timer = setInterval(() => {
-      if (!win || win.isDestroyed()) { clearInterval(timer); return; }
-      if (step === 6) win.minimize();
-      if (step === 8) win.restore();
-      const s = cycle[step % 2];
-      win.setSize(s.width, s.height);
-      console.log(`[fv-resize] ${JSON.stringify({ ev: 'winRepro', step, w: s.width, h: s.height, t: Date.now() })}`);
-      step++;
-      if (step > 12) clearInterval(timer);
-    }, 900);
-  }
 }
 
 // Windows app identity. Without an explicit AppUserModelID the process
@@ -319,8 +297,8 @@ function claimWindowsIdentity(): void {
 // died with the app, and no message ever surfaced — users then launched
 // bare `electron` and landed on the stock Electron welcome window. Fail
 // loudly BEFORE the first window: name the exact missing artifact and the
-// fix, then quit. VITEST-gated like installConsoleThrottle (line 38): the
-// mocked-boot suites (main-single-instance, main-app-user-model-id) boot
+// fix, then quit. VITEST-gated like installConsoleThrottle (top of file):
+// the mocked-boot suites (main-single-instance, main-app-user-model-id) boot
 // main.ts from the SOURCE tree, where this dist-relative path never exists
 // — ungated, the guard would abort every mocked boot. The guard's own
 // suite (main-not-built.test.ts) unsets VITEST around its import to
@@ -393,7 +371,7 @@ function migrateAndRetireLegacyUserData(): void {
 }
 
 // Boot phase (pre-`ready` handler): the log tee, the app:// handler and the
-// three stale-dir sweeps, in this exact order — the log file FIRST so every
+// two stale-dir sweeps, in this exact order — the log file FIRST so every
 // later boot line (including a sweep failure) is on disk for a packaged app
 // with no console, the scheme handler before the first window loads, and the
 // provider registry before anything reads a profile.
@@ -403,19 +381,16 @@ function runPreIpcBootSweeps(): void {
   // have no console the user can read (owner request 2026-10-26). VITEST
   // gate mirrors the throttle above: test console spies stay pristine.
   if (!process.env.VITEST) installLogFile(app.getPath('logs'));
+  // OPEN-43: logging-only last-resort net for promise rejections (writes the
+  // reason + stack through the console tee, never exits). Installed even under
+  // VITEST: it registers no console output of its own and the guard is
+  // idempotent, so test runs gain the same protection as the app.
+  installUnhandledRejectionGuard();
   markBoot('ready');
   // Serve the built renderer over app:// (registered at module scope). Must
   // run before the first window loads; the root is the directory index.html
   // lives in, so a moved build tree moves the served root with it.
   installAppScheme(path.dirname(RENDERER_INDEX_PATH));
-  // P2-47 pin (boot call site; the after-import sweep lives in
-  // ipc-handlers.ts chromeImport:run): quit/crash mid-import used to
-  // leave the Chrome cookie snapshot in the OS temp dir for the
-  // machine's life. Sweep stale finevibe-chrome-import-* dirs at boot,
-  // mirroring the finevibe-screenshots prune's 24h bound — an in-flight
-  // fresh dir is never touched. Never throws; tmpdir-sized, negligible
-  // on the boot path.
-  sweepImportTempDirs();
   // A5: isolated browser partitions are per-session ephemera — every
   // `session:release` removes its own jar (ipc-handlers.ts), but a quit
   // or crash between close and release leaves `finevibe-browser-iso-*`
@@ -423,6 +398,11 @@ function runPreIpcBootSweeps(): void {
   // them at boot; no live session exists this early, so every
   // re-validating iso dir is by definition orphaned. Never throws.
   removeIsoPartitionDirs(app.getPath('userData'));
+  // OPEN-51: a crash or kill between install and quit cleanup strands the
+  // Copilot hook file in the user's own repo. Sweep the managed ones from
+  // every known project at boot (marker-checked, never throws). Exclusion
+  // via .git/info/exclude keeps fresh installs out of `git status` either way.
+  sweepStaleCopilotHooks(getKnownProjectPaths());
   // A4: Pi/OMP session-dir retention used to be armed ONLY by the first
   // Pi/OMP launch — an install that never launches one grew the two base
   // dirs forever. Sweep both bases at boot (setImmediate, off the boot
@@ -524,7 +504,7 @@ function registerWindowBoundHandlers(): void {
   // unregistered, and turned any installHooks throw into an unhandled
   // rejection (Electron: crash dialog). They gate on nothing: register
   // them the moment the window exists.
-  disposeAutoUpdater = initAutoUpdater();
+  scheduleAutoUpdater();
   // Audit P1: first-paint is the boot number a user feels; everything after
   // it reports as a post-window phase. The sampler pushes RSS/heap/handle
   // counts to the renderer debug ring (Ctrl+Shift+D) every minute.
@@ -534,6 +514,12 @@ function registerWindowBoundHandlers(): void {
   // The renderer echoes its own parse+paint time on this channel; the
   // summary lands in the same log stream, so one launch reads top-to-bottom.
   ipcMain.on('perf:reportBoot', (_event, ms: unknown) => reportRendererBoot(ms));
+  // OPEN-28 prereq: the renderer echoes its PerformanceObserver first-contentful-
+  // paint into the same log stream (perf:reportPaint); dom-loaded is the
+  // main-side proxy marker between window-shown and that echo.
+  ipcMain.on('perf:reportPaint', (_event, ms: unknown) => reportRendererPaint(ms));
+  const bootWin = mainWindow;
+  if (bootWin) bootWin.webContents.on('did-finish-load', () => markRendererPageLoaded());
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -618,7 +604,7 @@ async function probeProvidersAfterWindow(): Promise<CliProvider[] | null> {
 // installProviderHooks bakes the live pythonBin binding into the generated
 // hook commands, so the binding is re-pointed before any install runs. The
 // phase marks are inside it so the boot log keeps its post-window split.
-async function warnIfPythonMissing(): Promise<void> {
+async function warnIfPythonMissing(probe: Promise<string | null>): Promise<void> {
   // PA-16: async Python probe (was 2×execSync(timeout 3000) straight
   // after createWindow — up to 6 s of main-thread block on first paint).
   // Awaiting it here does not block the paint — the window is up. The
@@ -626,7 +612,7 @@ async function warnIfPythonMissing(): Promise<void> {
   // binding into the generated hook commands, so the binding must be
   // re-pointed (setPythonBin mutates it in place; nothing synchronous
   // gates on it) before the installs run.
-  const pythonWarning = await checkPythonAvailable();
+  const pythonWarning = await probe;
   markBoot('python');
   finishBootPhase('post-window');
   if (pythonWarning) {
@@ -738,7 +724,7 @@ function registerCloseLanes(): void {
 // disposer, state flush, then the watchers/PTYs/providers behind the
 // `app:quitting` notice.
 function runQuitCleanup(): void {
-  disposeAutoUpdater?.();
+  disposeAutoUpdater();
   flushState();
   stopPerfSampler();
   stopDiskHealthPreflight?.();
@@ -784,11 +770,22 @@ async function runRendererBoot(): Promise<void> {
   startDiskHealthMonitor();
   registerWindowBoundHandlers();
 
+  // Independent of the provider probes, so it runs alongside them.
+  const pythonProbe = checkPythonAvailable();
   const available = await probeProvidersAfterWindow();
   if (!available) return;
 
-  await warnIfPythonMissing();
+  await warnIfPythonMissing(pythonProbe);
   installProviderHooks(available);
+  // P2-47 pin (boot call site; the after-import sweep lives in
+  // ipc-handlers.ts chromeImport:run): quit/crash mid-import used to
+  // leave the Chrome cookie snapshot in the OS temp dir for the
+  // machine's life. Sweep stale finevibe-chrome-import-* dirs at boot,
+  // mirroring the finevibe-screenshots prune's 24h bound — an in-flight
+  // fresh dir is never touched, so
+  // it can run last: it lists the whole OS temp dir (30 ms for 13,000 entries),
+  // which used to delay the window. Never throws.
+  sweepImportTempDirs();
 }
 
 function startMainProcess(): void {

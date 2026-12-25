@@ -1,6 +1,8 @@
 ---
 name: code-scout
-description: Bounded read-only probe over a named, small set of files. Use PROACTIVELY for "what does X actually do / is X still referenced / does this claim in the docs match the code" questions with an explicit file or directory list. Not for implementation, not for docs, not for whole-tree or open-ended audits.
+description: Bounded read-only probe over a named, small set of files. Use PROACTIVELY for "what does X
+actually do / is X still referenced / does this claim in the docs match the code" questions with an explicit
+file or directory list. Not for implementation, not for docs, not for whole-tree or open-ended audits.
 aliases: probe, scout, inspect
 acceptanceRole: read-only
 thinking: medium
@@ -11,7 +13,7 @@ tools: read, grep, find, ls, bash
 advertise: true
 excludeTools: subagent
 defaultContext: fresh
-timeoutMs: 1800000
+timeoutMs: 3600000
 defaultProgress: true
 ---
 

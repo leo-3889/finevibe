@@ -43,6 +43,8 @@ export function getCopilotConfig(projectPath: string): ProviderConfig {
     readAgentsFromDir(path.join(projectGithubDir, 'agents'), 'project'),
   );
 
+  // Documented limit: Copilot CLI's skill collision rule is undocumented;
+  // user-first here is a FineVibe pick (OPEN-88).
   const skills = dedupeByName(
     readSkillsFromDir(path.join(copilotDir, 'skills'), 'user'),
     readSkillsFromDir(path.join(projectGithubDir, 'skills'), 'project'),
@@ -52,6 +54,8 @@ export function getCopilotConfig(projectPath: string): ProviderConfig {
     mcpServers: Array.from(serverMap.values()),
     agents,
     skills,
+    // Custom prompts are UNVERIFIED for Copilot CLI — declared unread, not "none configured".
     commands: [],
+    unreadSections: ['commands'],
   };
 }

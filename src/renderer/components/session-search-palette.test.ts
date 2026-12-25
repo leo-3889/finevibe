@@ -21,6 +21,7 @@ const appState = {
     },
   ],
   getSessionHistory: (projectId: string) => history[projectId] ?? [],
+  preferences: {} as { defaultProvider?: string },
   activeProjectId: 'project' as string | null,
   get activeProject() {
     return appState.projects.find((p: { id: string }) => p.id === appState.activeProjectId);
@@ -154,7 +155,7 @@ describe('session search scope chain', () => {
   it('sends undefined in all scope and the project scope object in project scope', async () => {
     const { buttons } = open();
     expect(appState.activeProject).toBeTruthy();
-    expect(input().placeholder).toBe('Search sessions in undefined…'); // fixture project has no name
+    expect(input().placeholder).toBe('Search claude sessions in undefined…'); // fixture project has no name
 
     // Opened on a project, so the initial scope is project — no Tab needed.
     await typeAndSearch('needle');
@@ -194,16 +195,34 @@ describe('session search scope chain', () => {
     const scope = lastScope()!;
 
     expect(scope.projectPath).toBe('/repo');
-    // Live tabs, archived rows and the profile-less variants of this project; the
-    // other project contributes nothing.
+    // Live tabs, archived rows and the profile-less variants of this project, of the
+    // project's coding tool only (Claude Code by default); the other project and the
+    // Codex/Pi sessions contribute nothing.
     expect([...(scope.cliSessionIds ?? [])].sort()).toEqual([
-      sessionIdentityKey('claude', undefined, 'cross-id'),
-      sessionIdentityKey('claude', 'one', 'same-id'),
-      sessionIdentityKey('claude', 'two', 'same-id'),
-      sessionIdentityKey('codex', undefined, 'cross-id'),
-      sessionIdentityKey('pi', undefined, 'archived-id'),
-      sessionIdentityKey('pi', 'p2', 'archived-id'),
+      'cross-id', 'same-id', 'same-id',
     ].sort());
+  });
+
+  it("follows the project's coding tool in project scope, for the ids and the hits", async () => {
+    history['project'] = [
+      { id: 'arch-1', cliSessionId: 'archived-id', providerId: 'pi', profileId: 'p2', name: 'Archived' },
+    ];
+    (appState.projects[0] as { defaultProvider?: string }).defaultProvider = 'pi';
+    const hit = (providerId: string, cliSessionId: string): DeepSearchResult => ({
+      providerId, profileId: undefined, cliSessionId, projectCwd: '/repo', projectSlug: 'repo',
+      derivedName: cliSessionId, score: 1, snippet: 'needle',
+    } as DeepSearchResult);
+    deepSearch.mockResolvedValue([hit('pi', 'archived-id'), hit('claude', 'cross-id')]);
+    try {
+      open();
+      await typeAndSearch('needle');
+      expect(lastScope()!.cliSessionIds).toEqual(['archived-id']);
+      expect(document.querySelectorAll('.session-palette-item')).toHaveLength(1);
+      expect((document.querySelector('.session-palette-input') as HTMLInputElement | null)?.placeholder ?? '')
+        .toContain('pi sessions');
+    } finally {
+      delete (appState.projects[0] as { defaultProvider?: string }).defaultProvider;
+    }
   });
 
   it('yields an empty id list for a project with no sessions instead of dropping the scope', async () => {

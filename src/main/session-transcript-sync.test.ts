@@ -53,6 +53,7 @@ import {
   registerTranscriptSync,
   unregisterTranscriptSync,
   _resetTranscriptSyncForTesting,
+  _setJitterSourceForTesting,
 } from './session-transcript-sync';
 import type { CliProvider } from './providers/provider';
 import type { CliSessionStatus } from '../shared/types';
@@ -85,6 +86,9 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
   _resetTranscriptSyncForTesting();
+  // OPEN-25: pin the jitter to zero so every pre-existing exact-backoff
+  // assertion below stays deterministic; the jitter tests re-pin it per test.
+  _setJitterSourceForTesting(() => 0);
   mockGetProvider.mockImplementation(() => provider);
   filePresent.value = true;
   fileTuple.mtimeMs = 1_000;
@@ -257,7 +261,7 @@ describe('status mirroring', () => {
     expect(mockWriteStatus).toHaveBeenLastCalledWith('ui-1', 'working');
   });
 
-  it('emits waiting once while the provider has no status yet, then stays quiet', () => {
+  it('emits ready once while the provider has no status yet, then stays quiet', () => {
     provider = makeProvider({ polledStatus: true, status: { value: null }, path: '/t.jsonl' });
     registerTranscriptSync('ui-1', 'pi', 'cli-1', '/proj');
     vi.advanceTimersByTime(2000);
@@ -266,12 +270,12 @@ describe('status mirroring', () => {
     // nothing there left the previous conversation's glyph painted. The entry's
     // statusEmitted flag makes the reset fire once, so the quiet ticks after it
     // write nothing.
-    expect(mockWriteStatus).toHaveBeenCalledWith('ui-1', 'waiting');
+    expect(mockWriteStatus).toHaveBeenCalledWith('ui-1', 'ready');
     expect(mockWriteStatus).toHaveBeenCalledTimes(1);
     // The quiet half of the name. One tick cannot show it: the latch only
     // matters from tick 2 onward, so without these the test would still pass if
     // `statusEmitted` were never set - which is exactly the regression 295941c1
-    // fixed (re-emitting 'waiting' on every quiet tick).
+    // fixed (re-emitting it on every quiet tick).
     vi.advanceTimersByTime(6000);
     expect(mockWriteStatus).toHaveBeenCalledTimes(1);
   });
@@ -471,7 +475,7 @@ describe('fs.watch fast path', () => {
   // and is being written. It must lift the C2M-05 read-backoff window, which
   // exists only to pace pure-tick retries.
   it('a watch event lifts the read-backoff window', () => {
-    const status = { value: 'working' as CliSessionStatus | 'idle' };
+    const status = { value: 'working' as CliSessionStatus };
     provider = {
       meta: { capabilities: { selfTitles: true, polledStatus: true } },
       getTranscriptPath: vi.fn(() => '/t.jsonl'),
@@ -486,7 +490,7 @@ describe('fs.watch fast path', () => {
     status.value = 'completed';
     vi.advanceTimersByTime(2000); // t=4000: gate open → status read, read fails → gate 8000
     expect(mockWriteStatus).toHaveBeenCalledTimes(2);
-    status.value = 'idle';
+    status.value = 'waiting';
     vi.advanceTimersByTime(2000); // t=6000: inside the window — tick is gated
     expect(mockWriteStatus).toHaveBeenCalledTimes(2); // no third read
 
@@ -494,7 +498,7 @@ describe('fs.watch fast path', () => {
     watchRecs[0].fire();
     vi.advanceTimersByTime(150); // DEBOUNCE_MS
     expect(mockWriteStatus).toHaveBeenCalledTimes(3); // watch event read through
-    expect(mockWriteStatus).toHaveBeenLastCalledWith('ui-1', 'idle');
+    expect(mockWriteStatus).toHaveBeenLastCalledWith('ui-1', 'waiting');
   });
 });
 
@@ -558,6 +562,44 @@ describe('/clear re-adoption (re-registering the same UI session)', () => {
     expect(watchRecs[0].closed).toBe(true);
     vi.advanceTimersByTime(2000);
     expect(provider.getTranscriptPath).toHaveBeenLastCalledWith('cli-1', '/proj', '/profiles/b', undefined);
+  });
+});
+
+describe('OPEN-25 jitter and stagger', () => {
+  it('same-tick resolve failures spread across ticks instead of retrying in lockstep', () => {
+    // First failure consumes jitter 0, the second 1 (entries resolve in
+    // registration order). ui-a's deadline stays at +2s, ui-b's doubles.
+    const seq = [0, 1];
+    let i = 0;
+    _setJitterSourceForTesting(() => seq[i++] ?? 0);
+    provider = makeProvider({ polledStatus: true, status: { value: 'working' }, path: null });
+    registerTranscriptSync('ui-a', 'pi', 'cli-1', '/proj');
+    registerTranscriptSync('ui-b', 'pi', 'cli-2', '/proj');
+    vi.advanceTimersByTime(2000); // first tick: BOTH due, BOTH fail
+    expect(provider.getTranscriptPath).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(2000); // t=4000: only ui-a (delay 2s + 0) is due
+    expect(provider.getTranscriptPath).toHaveBeenCalledTimes(3);
+    vi.advanceTimersByTime(2000); // t=6000: ui-b (delay 2s + 100%) joins
+    expect(provider.getTranscriptPath).toHaveBeenCalledTimes(4);
+  });
+
+  it('staggers the first resolve of restored (titleOnly) tabs', () => {
+    _setJitterSourceForTesting(() => 1); // full stagger: deadline = now + 30s
+    provider = makeProvider({ selfTitles: true, title: { value: 'T' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-restored', 'omp', 'cli-1', '/proj', undefined, { titleOnly: true });
+    vi.advanceTimersByTime(28000);
+    expect(provider.getTranscriptPath).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(4000);
+    expect(provider.getTranscriptPath).toHaveBeenCalledTimes(1);
+    expect(mockWriteName).toHaveBeenCalledWith('ui-restored', 'T', 'cli-1');
+  });
+
+  it('a live registration is never staggered', () => {
+    _setJitterSourceForTesting(() => 1);
+    provider = makeProvider({ polledStatus: true, status: { value: 'working' }, path: '/t.jsonl' });
+    registerTranscriptSync('ui-live', 'pi', 'cli-1', '/proj');
+    vi.advanceTimersByTime(2000);
+    expect(mockWriteStatus).toHaveBeenCalledWith('ui-live', 'working');
   });
 });
 

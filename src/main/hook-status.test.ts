@@ -632,13 +632,13 @@ sys.stdout.write(json.dumps({'with':with_rl.get('rate_limits'),'without':'rate_l
       ] as any);
 
       vi.mocked(fs.readFileSync)
-        .mockReturnValueOnce('waiting')         // s1.status
+        .mockReturnValueOnce('ready')           // s1.status
         .mockReturnValueOnce('claude-sess-1')   // s2.sessionid
         .mockReturnValueOnce(JSON.stringify({ cost: {} })); // s3.cost
 
       resyncAllSessions(win);
 
-      expect(mockSend).toHaveBeenCalledWith('session:hookStatus', 's1', 'waiting', '');
+      expect(mockSend).toHaveBeenCalledWith('session:hookStatus', 's1', 'ready', '');
       expect(mockSend).toHaveBeenCalledWith('session:cliSessionId', 's2', 'claude-sess-1');
       expect(mockSend).toHaveBeenCalledWith('session:costData', 's3', { cost: {} });
       expect(mockSend).toHaveBeenCalledTimes(3);
@@ -854,6 +854,22 @@ sys.stdout.write(json.dumps({'with':with_rl.get('rate_limits'),'without':'rate_l
         // The next attempt succeeds and the push watch is back.
         await vi.advanceTimersByTimeAsync(WATCHER_REARM_MS);
         expect(chokidarState.addCalls).toHaveLength(2);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('survives a throwing restart on wake from sleep and re-arms', async () => {
+      const win = createMockWin();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        vi.mocked(fs.mkdirSync).mockImplementationOnce(() => {
+          throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        });
+        expect(() => restartAndResync(win)).not.toThrow();
+        expect(chokidarState.addCalls).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(WATCHER_REARM_MS);
+        expect(chokidarState.addCalls).toHaveLength(1);
       } finally {
         warn.mockRestore();
       }

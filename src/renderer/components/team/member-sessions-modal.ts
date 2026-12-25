@@ -1,8 +1,9 @@
-import type { ArchivedSession, SessionRecord, TeamMember } from '../../../shared/types.js';
+import type { ArchivedSession, ProviderId, SessionRecord, TeamMember } from '../../../shared/types.js';
 import { appState } from '../../state.js';
 import { closeModal, registerModalCleanup } from '../modal.js';
 import { pushModal } from '../modal-manager.js';
 import { isCliSession } from '../../session-utils.js';
+import { isResumableHistoryRow } from '../../state/session-archive.js';
 import { getProviderDisplayName } from '../../provider-availability.js';
 import { getLocale, t } from '../../i18n.js';
 
@@ -21,12 +22,19 @@ interface SessionRow {
   onClick?: () => void;
 }
 
-export function showMemberSessionsModal(member: TeamMember, projectId: string): void {
+/**
+ * @param tool when given (the caller scoped to the project's coding tool),
+ * only that tool's sessions are listed; a session without a providerId is a
+ * Claude Code session. Other tools' sessions are hidden, not removed.
+ */
+export function showMemberSessionsModal(member: TeamMember, projectId: string, tool?: ProviderId): void {
   const project = appState.projects.find((p) => p.id === projectId);
   if (!project) return;
+  const inTool = (providerId: ProviderId | undefined): boolean =>
+    tool === undefined || (providerId || 'claude') === tool;
 
   const active = project.sessions
-    .filter((s) => s.teamMemberId === member.id && isCliSession(s))
+    .filter((s) => s.teamMemberId === member.id && isCliSession(s) && inTool(s.providerId))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   // The spawn-time history record mirrors the live tab via liveSessionId and
@@ -36,19 +44,26 @@ export function showMemberSessionsModal(member: TeamMember, projectId: string): 
   const activeLiveIds = new Set(active.map((s) => s.id));
   const archived = (project.sessionHistory ?? [])
     .filter((a) => a.teamMemberId === member.id
+      && inTool(a.providerId)
+      && isResumableHistoryRow(a)
       && !(a.cliSessionId && activeCliIds.has(a.cliSessionId))
       && !(a.liveSessionId && activeLiveIds.has(a.liveSessionId)))
     .sort((a, b) => (b.closedAt ?? b.createdAt).localeCompare(a.closedAt ?? a.createdAt));
 
   closeModal();
 
-  titleEl.textContent = t('team.sessions.title', { name: member.name });
+  const toolName = tool === undefined ? '' : getProviderDisplayName(tool);
+  titleEl.textContent = tool === undefined
+    ? t('team.sessions.title', { name: member.name })
+    : t('team.sessions.titleForTool', { name: member.name, tool: toolName });
   bodyEl.innerHTML = '';
 
   if (active.length === 0 && archived.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'team-sessions-empty';
-    empty.textContent = t('team.sessions.empty', { name: member.name });
+    empty.textContent = tool === undefined
+      ? t('team.sessions.empty', { name: member.name })
+      : t('team.sessions.emptyForTool', { name: member.name, tool: toolName });
     bodyEl.appendChild(empty);
   } else {
     const list = document.createElement('div');

@@ -1,6 +1,6 @@
 import type { ProviderId, TeamMember } from '../../../shared/types.js';
 import { appState } from '../../state.js';
-import { getTeamChatProviderMetas } from '../../provider-availability.js';
+import { getProviderDisplayName, getTeamChatProviderMetas } from '../../provider-availability.js';
 import { resolvePinnedTeamProfile } from '../../state/team-state.js';
 import { showContextMenu } from '../board/board-context-menu.js';
 import { t } from '../../i18n.js';
@@ -19,14 +19,23 @@ interface TeamChatControlClasses {
 
 /**
  * Build the Chat control for a team member. Shared by the Team tab card and the
- * Overview team widget so the pin rule stays in one place: a member pinned to a
- * team-capable Profile launches directly on that backend with the provider
+ * project chat entry points so the pin rule stays in one place: a member pinned
+ * to a team-capable Profile launches directly on that backend with the provider
  * chevron hidden; an unpinned member keeps the chevron to pick a provider.
  */
 export function buildTeamChatControl(
   projectId: string,
   member: TeamMember,
   classes: TeamChatControlClasses,
+  opts: {
+    /**
+     * Launch only in this coding tool, with no provider chevron (the caller is
+     * scoped to the project's coding tool). When the tool cannot run personas
+     * the button is disabled and says so. A member pinned to this tool's
+     * profile still uses its pin (same provider).
+     */
+    provider?: ProviderId;
+  } = {},
 ): HTMLElement {
   const teamProviders = getTeamChatProviderMetas();
 
@@ -55,6 +64,17 @@ export function buildTeamChatControl(
       requestAnimationFrame(() => requestAnimationFrame(() => { chatBtn.disabled = false; }));
     }
   };
+  if (opts.provider !== undefined) {
+    const fixed = opts.provider;
+    if (!teamProviders.some((p) => p.id === fixed)) {
+      chatBtn.disabled = true;
+      chatBtn.title = t('team.card.chatToolUnsupportedTooltip', { tool: getProviderDisplayName(fixed) });
+      return chatBtn;
+    }
+    chatBtn.addEventListener('click', () => launch(fixed));
+    return chatBtn;
+  }
+
   chatBtn.addEventListener('click', () => launch());
 
   // A pinned member's backend is fully determined by its Profile, so the

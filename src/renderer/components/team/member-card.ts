@@ -4,7 +4,8 @@ import { showConfirmModal } from '../modal.js';
 import { showTeamMemberModal } from './member-modal.js';
 import { showMemberSessionsModal } from './member-sessions-modal.js';
 import { buildTeamChatControl } from './chat-control.js';
-import { resolvePinnedTeamProfile } from '../../state/team-state.js';
+import { resolvePinnedTeamProfile, memberMatchesProjectTool } from '../../state/team-state.js';
+import { getProjectTool, getProjectToolName } from '../project-tab/project-tool.js';
 import { t } from '../../i18n.js';
 import { initials } from './initials.js';
 
@@ -33,6 +34,19 @@ export function createMemberCard(member: TeamMember, projectId: string): HTMLEle
 
   heading.appendChild(nameEl);
   heading.appendChild(roleEl);
+
+  const project = appState.projects.find((p) => p.id === projectId);
+  const projectTool = getProjectTool(projectId);
+  const matchesTool = memberMatchesProjectTool(member, projectTool, appState.profiles);
+  const storedDefault = project?.defaultPersonaId === member.id;
+  const activeDefault = appState.getProjectDefaultPersonaMember(projectId)?.id === member.id;
+  if (activeDefault) {
+    const defaultBadge = document.createElement('span');
+    defaultBadge.className = 'team-card-default-badge';
+    defaultBadge.textContent = t('team.card.defaultBadge');
+    defaultBadge.title = t('team.card.defaultBadge');
+    heading.appendChild(defaultBadge);
+  }
 
   header.appendChild(avatar);
   header.appendChild(heading);
@@ -73,6 +87,24 @@ export function createMemberCard(member: TeamMember, projectId: string): HTMLEle
   editBtn.textContent = t('team.card.editButton');
   editBtn.addEventListener('click', () => showTeamMemberModal('edit', member));
   actions.appendChild(editBtn);
+
+  const defaultBtn = document.createElement('button');
+  defaultBtn.className = 'btn-secondary team-card-btn team-card-default-btn';
+  if (matchesTool) {
+    defaultBtn.textContent = storedDefault ? t('team.card.clearDefaultButton') : t('team.card.setDefaultButton');
+    defaultBtn.addEventListener('click', () => {
+      appState.setProjectDefaultPersona(projectId, storedDefault ? undefined : member.id);
+    });
+  } else if (storedDefault) {
+    defaultBtn.textContent = t('team.card.clearDefaultButton');
+    defaultBtn.title = t('team.card.defaultUnsupportedTooltip', { tool: getProjectToolName(projectId) });
+    defaultBtn.addEventListener('click', () => appState.setProjectDefaultPersona(projectId, undefined));
+  } else {
+    defaultBtn.textContent = t('team.card.setDefaultButton');
+    defaultBtn.disabled = true;
+    defaultBtn.title = t('team.card.defaultUnsupportedTooltip', { tool: getProjectToolName(projectId) });
+  }
+  actions.appendChild(defaultBtn);
 
   const deleteBtn = document.createElement('button');
   deleteBtn.className = 'btn-secondary danger team-card-btn';

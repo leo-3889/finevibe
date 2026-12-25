@@ -1,4 +1,14 @@
-import type { ProjectRecord } from '../shared/types';
+// Test-local fake shapes: the unread code reads id/name/sessions/activeSessionId
+// (and the fixture's `directory`); the full ProjectRecord/SessionRecord shapes
+// (cliSessionId, createdAt, path) are irrelevant to this suite.
+type FakeSession = { id: string; name: string; providerId: string };
+type FakeProject = {
+  id: string;
+  name: string;
+  directory: string;
+  sessions: FakeSession[];
+  activeSessionId: string | null;
+};
 
 const { statusChangeCallbacks, mockAppState, appStateListeners } = vi.hoisted(() => {
   const listeners = new Map<string, Array<(data?: unknown) => void>>();
@@ -7,9 +17,9 @@ const { statusChangeCallbacks, mockAppState, appStateListeners } = vi.hoisted(()
     appStateListeners: listeners,
     mockAppState: {
       activeProjectId: null as string | null,
-      projects: [] as ProjectRecord[],
-      get activeProject(): ProjectRecord | null {
-        return this.projects.find((p: ProjectRecord) => p.id === this.activeProjectId) ?? null;
+      projects: [] as FakeProject[],
+      get activeProject(): FakeProject | null {
+        return this.projects.find((p: FakeProject) => p.id === this.activeProjectId) ?? null;
       },
       on: vi.fn((event: string, cb: (data?: unknown) => void) => {
         if (!listeners.has(event)) listeners.set(event, []);
@@ -101,6 +111,17 @@ describe('session-unread', () => {
 
     expect(isUnread('s1')).toBe(true);
     expect(hasUnreadInProject('p1')).toBe(true);
+  });
+
+  it('does NOT mark session as unread when it goes from working back to ready', () => {
+    setupProjects();
+    mockAppState.activeProjectId = 'p2';
+    init();
+
+    simulateStatusChange('s1', 'working');
+    simulateStatusChange('s1', 'ready');
+
+    expect(isUnread('s1')).toBe(false);
   });
 
   it('does NOT mark session as unread when it is the active session of the active project', () => {
@@ -339,8 +360,8 @@ describe('session-unread', () => {
   });
 
   it('does not clear a CLI session when a project switch opens a non-CLI tab', async () => {
-    // openProjectTab/openKanbanTab/openTeamTab: setActiveProject, then activate a
-    // tab that is not the CLI session that was active in that project.
+    // openKanbanTab/openTeamTab: setActiveProject, then activate a tab that is
+    // not the CLI session that was active in that project.
     setupProjects();
     mockAppState.activeProjectId = 'p2';
     init();

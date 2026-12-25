@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { tokenizeArgs, findConflictingLaunchFlags, findConflictingEnvKeys } from './launch-args';
+import { promptArg, tokenizeArgs, findConflictingLaunchFlags, findConflictingEnvKeys } from './launch-args';
+
+describe('promptArg', () => {
+  it('keeps a prompt from reading as an option or a file to attach', () => {
+    expect(promptArg('- fix the list')).toBe(' - fix the list');
+    expect(promptArg('--version is wrong')).toBe(' --version is wrong');
+    expect(promptArg('@src/a.ts explain')).toBe(' @src/a.ts explain');
+    expect(promptArg('/review a-b @c')).toBe('/review a-b @c');
+  });
+});
 
 describe('tokenizeArgs', () => {
   it('splits on runs of whitespace', () => {

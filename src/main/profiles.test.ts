@@ -57,4 +57,18 @@ describe('provisionProfileDir containment (P2-39)', () => {
     expect(dir).toBe(path.join(PROFILES_ROOT, 'wave-d-containment-test'));
     expect(fs.existsSync(dir)).toBe(true);
   });
+
+  it('rejects a not-yet-existing dir under a symlinked ancestor that leaves home (OPEN-130)', () => {
+    // The old canonicalDir realpath'd the whole target, failed on the missing
+    // tail, and compared the raw resolve form - which stays "under home"
+    // while the filesystem would create the dir wherever the link points.
+    // Junction on Windows (no admin needed), dir symlink elsewhere.
+    const outsideAnchor = process.platform === 'win32' ? 'C:\\Windows' : '/tmp';
+    const link = path.join(os.homedir(), `.finevibe-symlink-test-${process.pid}`);
+    fs.symlinkSync(outsideAnchor, link, process.platform === 'win32' ? 'junction' : 'dir');
+    dirs.push(link);
+    const target = path.join(link, 'cfg-not-created-yet');
+    expect(() => provisionProfileDir('evil', target, 'claude')).toThrow(/outside your home/);
+    expect(fs.existsSync(target)).toBe(false);
+  });
 });

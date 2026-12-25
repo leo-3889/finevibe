@@ -253,7 +253,7 @@ describe('review fixes (e609bc6a)', () => {
     const project = makeProject();
     const task = makeTaskWithSession('sess-1');
     project.leadReviews = [note({ sessionId: 'ok' }), { v: 1, sessionId: 'x', verdict: 'ship-it', summary: 's', createdAt: 1 } as never];
-    task.leadReview = { v: 1, sessionId: 'sess-1', verdict: 'evil-class', summary: 's'.repeat(9999), createdAt: 1e18 };
+    task.leadReview = { v: 1, sessionId: 'sess-1', verdict: 'evil-class', summary: 's'.repeat(9999), createdAt: 1e18 } as never;
     const state = { projects: [project] } as never;
     ensureProjectDefaults(state);
     expect(project.leadReviews).toHaveLength(1);

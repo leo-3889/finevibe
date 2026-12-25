@@ -407,6 +407,23 @@ describe('handleToolFailure', () => {
   });
 });
 
+describe('onToolAlert unsubscribe', () => {
+  it('stops delivering alerts once the returned unsubscribe ran', () => {
+    const projectId = setupProject();
+    const session = appState.addSession(projectId, 'Session 1')!;
+
+    const alerts: ToolAlert[] = [];
+    const unsubscribe = onToolAlert((alert) => alerts.push(alert));
+
+    handleToolFailure(session.id, makeFailure('gh pr list'));
+    expect(alerts).toHaveLength(1);
+
+    unsubscribe();
+    handleToolFailure(session.id, makeFailure('gh issue list'));
+    expect(alerts).toHaveLength(1);
+  });
+});
+
 describe('_resetForTesting', () => {
   it('clears all module state', () => {
     const projectId = setupProject();

@@ -1,11 +1,13 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
+import { execFileSync } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as vm from 'vm';
 import { PassThrough, Writable } from 'stream';
+import JSZip from 'jszip';
 
 const launcherSource = fs.readFileSync(path.join(process.cwd(), 'bin', 'finevibe.js'), 'utf8');
 const launcherVersion = JSON.parse(
@@ -46,6 +48,8 @@ interface LoadOptions {
   // Replace the fake fs wholesale — desktop-integration tests exercise
   // real readdirSync/copyFileSync against a temp-dir fixture.
   fs?: Record<string, unknown>;
+  // Replace the unzip/PowerShell call, for tests that extract onto a real disk.
+  execFileSync?: Mock;
   platform?: string;
   arch?: string;
   argv?: string[];
@@ -54,10 +58,12 @@ interface LoadOptions {
   homedir?: string;
 }
 
+const PID = 4242;
+
 function loadLauncher(options: LoadOptions = {}) {
   const httpsGet = options.httpsGet ?? vi.fn();
-  const spawn = vi.fn((_command: string, ..._callArgs: unknown[]) => ({ unref: vi.fn() }));
-  const execFileSync = vi.fn();
+  const spawn = vi.fn((_command: string, ..._callArgs: unknown[]) => ({ unref: vi.fn(), on: vi.fn() }));
+  const execFileSync = options.execFileSync ?? vi.fn();
   const homedir = options.homedir ?? '/home/test';
   const fakeFs = {
     readFileSync: vi.fn(() => {
@@ -91,6 +97,7 @@ function loadLauncher(options: LoadOptions = {}) {
     process: {
       platform: options.platform ?? 'linux', arch: options.arch ?? 'x64',
       argv: options.argv ?? ['node', 'finevibe'],
+      pid: PID,
       env: options.env ?? {}, exit: vi.fn(), stdout: { write: vi.fn() },
     },
     console: { log: consoleLog, error: consoleError },
@@ -136,7 +143,7 @@ describe('Linux npm launcher', () => {
   it('starts an installed AppImage and passes app arguments', async () => {
     const source = fs.readFileSync(path.join(process.cwd(), 'bin', 'finevibe.js'), 'utf8');
     const version = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).version as string;
-    const spawn = vi.fn(() => ({ unref: vi.fn() }));
+    const spawn = vi.fn(() => ({ unref: vi.fn(), on: vi.fn() }));
     const fakeFs = {
       readFileSync: vi.fn(() => JSON.stringify({ version })),
       existsSync: vi.fn(() => true),
@@ -180,7 +187,7 @@ describe('Linux npm launcher', () => {
       fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'),
     ).version as string;
     const spawn = vi.fn(
-      (_command: string, _args: string[], _options: Record<string, unknown>) => ({ unref: vi.fn() }),
+      (_command: string, _args: string[], _options: Record<string, unknown>) => ({ unref: vi.fn(), on: vi.fn() }),
     );
     const fakeFs = {
       readFileSync: vi.fn(() => JSON.stringify({ version })),
@@ -405,7 +412,7 @@ describe('launcher digest verification', () => {
 
 describe('launcher download', () => {
   const asset = `FineVibe-${launcherVersion}-linux-x64.AppImage`;
-  const tmpFile = path.join('/home/test', '.finevibe', 'app', `${asset}.tmp`);
+  const tmpFile = path.join('/home/test', '.finevibe', 'app', `${asset}.${PID}.tmp`);
   const content = Buffer.from('finevibe-appimage-payload');
   const contentHex = crypto.createHash('sha256').update(content).digest('hex');
 
@@ -540,8 +547,8 @@ describe('launcher linux asset name', () => {
 
     // The downloaded asset becomes the AppImage the launcher runs, always
     // through the self-extraction path (DEFECT 53).
-    expect(fakeFs.renameSync).toHaveBeenCalledWith(path.join(appDir, `${appImageAsset}.tmp`), appPath);
-    expect(fakeFs.chmodSync).toHaveBeenCalledWith(appPath, 0o755);
+    expect(fakeFs.renameSync).toHaveBeenCalledWith(path.join(appDir, `${appImageAsset}.${PID}.tmp`), appPath);
+    expect(fakeFs.chmodSync).toHaveBeenCalledWith(path.join(appDir, `${appImageAsset}.${PID}.tmp`), 0o755);
     expect(fakeFs.writeFileSync).toHaveBeenCalledWith(
       path.join(appDir, 'version.json'),
       JSON.stringify({ version: launcherVersion }),
@@ -596,33 +603,128 @@ describe('launcher windows asset name', () => {
 // on -Command, so `$`, quotes and `[ ]` in a profile path were expanded or
 // split even with no shell in between. The fix moves the paths to environment
 // variables and the script to -EncodedCommand, and bounds the spawn.
-describe('launcher windows extraction', () => {
+describe('launcher extraction', () => {
+  let home: string;
+  let appDir: string;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-launcher-'));
+    appDir = path.join(home, '.finevibe', 'app');
+    fs.mkdirSync(path.join(appDir, 'resources'), { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'FineVibe.exe'), 'old exe');
+    fs.writeFileSync(path.join(appDir, 'resources', 'app.asar'), 'old asar');
+    fs.writeFileSync(path.join(appDir, 'version.json'), '{"version":"0.0.1"}');
+  });
+  afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const read = (...parts: string[]) => fs.readFileSync(path.join(appDir, ...parts), 'utf8');
+  function download(content: string | Buffer = 'zip'): string {
+    const zipPath = path.join(appDir, `FineVibe-${launcherVersion}-win-x64.zip.${PID}.tmp`);
+    fs.writeFileSync(zipPath, content);
+    return zipPath;
+  }
+  // The launcher starts main() on load; `--version` makes that a no-op here.
+  const windows = { platform: 'win32', arch: 'x64', argv: ['node', 'finevibe', '--version'] };
+  /** Stands in for PowerShell: writes the archive's files into the folder it is given. */
+  const unpacking = (files: Record<string, string>) => vi.fn((_c: string, _a: string[], o: { env: Record<string, string> }) => {
+    for (const [name, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(o.env.FV_DIR, name)), { recursive: true });
+      fs.writeFileSync(path.join(o.env.FV_DIR, name), content);
+    }
+  });
+
   it('passes paths by env and the script by -EncodedCommand, with a timeout', () => {
-    const nastyHome = "C:\\Users\\O'Brien\\$HOME\\[OneDrive]";
-    const { exports, execFileSync } = loadLauncher({
-      platform: 'win32', arch: 'x64', homedir: nastyHome,
-    });
-    const appDir = path.join(nastyHome, '.finevibe', 'app');
-    const zipPath = path.join(appDir, `FineVibe-${launcherVersion}-win-x64.zip.tmp`);
+    const execFileSync = unpacking({ 'FineVibe.exe': 'new exe' });
+    const { exports } = loadLauncher({ ...windows, homedir: home, fs, execFileSync });
+    const zipPath = download();
     exports.extract(zipPath);
 
     expect(execFileSync).toHaveBeenCalledTimes(1);
     const [command, args, options] = execFileSync.mock.calls[0] as unknown as
-      [string, string[], Record<string, unknown>];
+      [string, string[], { env: Record<string, string>; timeout: number }];
     expect(command).toBe('powershell');
     expect(args).toContain('-EncodedCommand');
     expect(args).not.toContain('-Command');
     // -EncodedCommand is base64 of the UTF-16LE script body, which PowerShell
     // decodes verbatim — nothing tokenizes it on the way in.
     const script = Buffer.from(String(args[args.indexOf('-EncodedCommand') + 1]), 'base64').toString('utf16le');
-    expect(script).toBe('Expand-Archive -Force -Path $env:FV_ZIP -DestinationPath $env:FV_DIR');
-    // No path text reaches the re-parsed command stream at all…
-    expect(args.join(' ')).not.toContain(nastyHome);
-    expect(script).not.toContain(nastyHome);
-    expect(script).not.toContain('$HOME');
-    // …the paths arrive through the environment instead.
-    expect(options.env).toMatchObject({ FV_ZIP: zipPath, FV_DIR: appDir });
-    expect(Number(options.timeout)).toBeGreaterThan(0);
+    expect(script).toContain('ExtractToDirectory($env:FV_ZIP, $env:FV_DIR)');
+    // No path text reaches the script; the paths arrive through the environment.
+    expect(script).not.toContain(home);
+    expect(args.join(' ')).not.toContain(home);
+    expect(options.env.FV_ZIP).toBe(zipPath);
+    expect(path.dirname(options.env.FV_DIR)).toBe(appDir);
+    expect(options.timeout).toBeGreaterThan(0);
+  });
+
+  it('replaces the app, keeps unrelated files and leaves nothing behind', () => {
+    const { exports } = loadLauncher({
+      ...windows, homedir: home, fs,
+      execFileSync: unpacking({ 'FineVibe.exe': 'new exe', 'resources/app.asar': 'new asar' }),
+    });
+    exports.extract(download());
+    expect(read('FineVibe.exe')).toBe('new exe');
+    expect(read('resources', 'app.asar')).toBe('new asar');
+    expect(JSON.parse(read('version.json'))).toEqual({ version: launcherVersion });
+    expect(fs.readdirSync(appDir).sort()).toEqual(['FineVibe.exe', 'resources', 'version.json']);
+  });
+
+  it.each([
+    ['unpacking fails', vi.fn(() => { throw new Error('corrupt'); })],
+    ['the archive has no app in it', unpacking({ 'readme.txt': 'x' })],
+  ])('keeps the installed app when %s', (_name, execFileSync) => {
+    const { exports } = loadLauncher({ ...windows, homedir: home, fs, execFileSync });
+    expect(() => exports.extract(download())).toThrow();
+    expect(read('FineVibe.exe')).toBe('old exe');
+    expect(read('resources', 'app.asar')).toBe('old asar');
+    expect(fs.readdirSync(appDir).sort()).toEqual(['FineVibe.exe', 'resources', 'version.json']);
+  });
+
+  it('puts every file back when one of them cannot be replaced', () => {
+    const lockedFs = {
+      ...fs,
+      renameSync: (from: string, to: string) => {
+        if (to === path.join(appDir, 'resources') && from.includes('.new-')) throw new Error('locked');
+        fs.renameSync(from, to);
+      },
+    };
+    const { exports } = loadLauncher({
+      ...windows, homedir: home, fs: lockedFs,
+      execFileSync: unpacking({ 'FineVibe.exe': 'new exe', 'resources/app.asar': 'new asar' }),
+    });
+    expect(() => exports.extract(download())).toThrow(/Close FineVibe and try again/);
+    expect(read('FineVibe.exe')).toBe('old exe');
+    expect(read('resources', 'app.asar')).toBe('old asar');
+    expect(JSON.parse(read('version.json'))).toEqual({ version: '0.0.1' });
+  });
+
+  // Every other case fakes PowerShell, which is how a script it refuses to run
+  // (Expand-Archive on a `.tmp` name) once went unnoticed.
+  it.runIf(process.platform === 'win32')('unpacks a real archive with the real PowerShell', async () => {
+    const zip = new JSZip();
+    zip.file('FineVibe.exe', 'new exe').file('resources/app.asar', 'new asar');
+    const { exports } = loadLauncher({
+      ...windows, homedir: home, fs, env: process.env as Record<string, string>,
+      execFileSync: vi.fn(execFileSync as (...args: unknown[]) => unknown),
+    });
+    exports.extract(download(await zip.generateAsync({ type: 'nodebuffer' })));
+    expect(read('FineVibe.exe')).toBe('new exe');
+    expect(read('resources', 'app.asar')).toBe('new asar');
+  }, 60_000);
+
+  it('removes day-old leftovers before a download, but not another launcher\'s files', async () => {
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    for (const [name, stale] of [['a.zip.1.tmp', true], ['b.zip.2.tmp', false]] as const) {
+      fs.writeFileSync(path.join(appDir, name), 'x');
+      if (stale) fs.utimesSync(path.join(appDir, name), old, old);
+    }
+    const httpsGet = vi.fn((_u: string, _o: unknown, cb: (res: FakeResponse) => void) => {
+      cb(fakeResponse({ statusCode: 404 }));
+      return fakeRequest();
+    });
+    const { exports } = loadLauncher({ ...windows, homedir: home, fs, env: forkEnv, httpsGet });
+    await rejectsWith(exports.download('x.zip'));
+    expect(fs.existsSync(path.join(appDir, 'a.zip.1.tmp'))).toBe(false);
+    expect(fs.existsSync(path.join(appDir, 'b.zip.2.tmp'))).toBe(true);
   });
 });
 
@@ -653,20 +755,32 @@ describe('launcher mac launch', () => {
 
 describe('launcher linux deb dependencies', () => {
   // FpmTarget (node_modules/app-builder-lib/out/targets/FpmTarget.js:160-182)
-  // REPLACES its defaults with whatever the config sets: `deb.depends:
-  // ["libsecret-tools"]` shipped a deb with no libnss3/libgtk-3-0, and any
-  // explicit `recommends` drops the builder default libappindicator3-1. So
-  // libsecret-tools (optional Chrome-import keyring lookup) belongs in
-  // recommends, and depends must stay unset to keep the Electron runtime deps.
-  // libasound2t64 is there for a measured reason (OPEN-18): on a bare Ubuntu
-  // 24.04 the packaged binary dies at exec on `libasound.so.2` while apt still
-  // reports success, and electron-builder's default Depends list carries no ALSA
-  // entry. `t64` is the 24.04 spelling; a recommends that cannot be resolved is
-  // a warning, not a failed install, so older releases are unaffected.
-  it('leaves deb.depends to the builder defaults and recommends the keyring and ALSA libs', () => {
-    const build = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).build;
-    expect(build.deb.depends).toBeUndefined();
-    expect(build.deb.recommends).toEqual(['libsecret-tools', 'libasound2t64']);
+  // REPLACES its defaults with whatever the config sets, so an explicit list has
+  // to repeat every builder default. It is explicit because the defaults miss two
+  // libraries the binary links: without libasound.so.2 (Debian 12) or libgbm.so.1
+  // (Ubuntu 22.04) apt reports success and the app dies at exec. Both ALSA names
+  // are listed: Ubuntu 24.04 renamed the package to `libasound2t64`.
+  const build = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).build;
+
+  it('depends on every builder default plus the ALSA and GBM libraries', () => {
+    const source = fs.readFileSync(path.join(process.cwd(), 'node_modules/app-builder-lib/out/targets/FpmTarget.js'), 'utf8');
+    const defaults = /getDefaultDepends\(target\) \{[\s\S]*?case "deb":\s*return (\[[^\]]*\])/.exec(source);
+    expect(defaults).not.toBeNull();
+    const names = JSON.parse(defaults![1]) as string[];
+    expect(names).toContain('libnss3');
+    expect(build.deb.depends).toEqual(expect.arrayContaining([...names, 'libgbm1', 'libasound2t64 | libasound2']));
+    // The Chrome-import keyring lookup is optional.
+    expect(build.deb.recommends).toEqual(['libsecret-tools']);
+  });
+
+  it('ships its own AppImage start script on the runtime that needs no libfuse2', () => {
+    expect(build.linux.extraFiles).toContainEqual({ from: 'scripts/linux/AppRun', to: 'AppRun' });
+    expect(build.toolsets.appimage).toBe('1.0.2');
+    const script = fs.readFileSync(path.join(process.cwd(), 'scripts/linux/AppRun'), 'utf8');
+    expect(script.startsWith('#!')).toBe(true);
+    expect(script).not.toContain('\r');
+    expect(script).toContain('APPIMAGE_EXIT_AFTER_INSTALL');
+    expect(script).toContain('exec "$APPDIR/finevibe"');
   });
 });
 
@@ -789,9 +903,18 @@ describe('launcher linux desktop entry', () => {
     );
   }
 
+  // Desktop Entry Specification, "The Exec key": double quotes are the only
+  // quoting; the string layer of the file then doubles every backslash.
+  it('quotes and escapes the program the way the spec reads it back', () => {
+    const { exports } = loadLauncher();
+    const exec = (p: string) => exports.buildDesktopEntry('', p).split('\n').find((line: string) => line.startsWith('Exec='));
+    expect(exec('/home/u/a b/F.AppImage')).toBe('Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "/home/u/a b/F.AppImage" %U');
+    expect(exec('/home/$a%/F')).toBe('Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "/home/\\\\$a%%/F" %U');
+  });
+
   it('rewrites Exec to the absolute AppImage path and forces Icon=finevibe', () => {
     const text = builtEntry();
-    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 '${appPath}' --no-sandbox %U`);
+    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" --no-sandbox %U`);
     expect(text).not.toContain('AppRun');
     expect(text).toContain('Icon=finevibe');
     expect(text).not.toContain('Icon=old-icon');
@@ -808,7 +931,7 @@ describe('launcher linux desktop entry', () => {
       '[Desktop Entry]\nExec=/opt/FineVibe/AppRun --no-sandbox --ozone-platform-hint=auto %U\n',
       appPath,
     );
-    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 '${appPath}' --no-sandbox --ozone-platform-hint=auto %U`);
+    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" --no-sandbox --ozone-platform-hint=auto %U`);
     expect(text).not.toContain('/opt/FineVibe/AppRun');
   });
 
@@ -818,7 +941,7 @@ describe('launcher linux desktop entry', () => {
       '[Desktop Entry]\nExec=AppRun --appimage-extract-and-run --no-sandbox %U\n',
       appPath,
     );
-    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 '${appPath}' --no-sandbox %U`);
+    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" --no-sandbox %U`);
     expect(text).not.toContain('--appimage-extract-and-run');
   });
 
@@ -838,15 +961,15 @@ describe('launcher linux desktop entry', () => {
   it('prefixes Exec with env APPIMAGE_EXTRACT_AND_RUN=1 by default', () => {
     const { exports } = loadLauncher();
     const text = exports.buildDesktopEntry('[Desktop Entry]\nExec=AppRun %U\n', appPath);
-    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 '${appPath}' %U`);
-    expect(text).not.toContain(`\nExec='${appPath}' %U\n`);
+    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" %U`);
+    expect(text).not.toContain(`\nExec="${appPath}" %U\n`);
     expect(text).toContain('Icon=finevibe');
   });
 
   it('leaves Exec bare when the FUSE mount path is opted into', () => {
     const { exports } = loadLauncher();
     const text = exports.buildDesktopEntry('[Desktop Entry]\nExec=AppRun %U\n', appPath, true);
-    expect(text).toContain(`Exec='${appPath}' %U`);
+    expect(text).toContain(`Exec="${appPath}" %U`);
     expect(text).not.toContain('APPIMAGE_EXTRACT_AND_RUN');
   });
 
@@ -859,7 +982,7 @@ describe('launcher linux desktop entry', () => {
     expect(text).toContain('Categories=Development;');
     expect(text).toContain('Terminal=false');
     expect(text).toContain('Comment=Tenant IDE for AI CLI tools');
-    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 '${appPath}' %U`);
+    expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" %U`);
     expect(text).toContain('Icon=finevibe');
     expect(text).toContain('StartupWMClass=FineVibe');
   });
@@ -895,7 +1018,7 @@ describe('launcher linux desktop install', () => {
       ).toBe('png-bytes');
       const desktop = fs.readFileSync(path.join(dataDir, 'applications', 'finevibe.desktop'), 'utf8');
       // DEFECT 53: installed entries take the extract-and-run path by default.
-      expect(desktop).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 '${appPath}' %U`);
+      expect(desktop).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" %U`);
       expect(desktop).toContain('Icon=finevibe');
       expect(desktop).toContain('StartupWMClass=FineVibe');
       expect(desktop).toContain('MimeType=x-scheme-handler/finevibe;');
@@ -906,7 +1029,7 @@ describe('launcher linux desktop install', () => {
       });
       expect(
         fs.readFileSync(path.join(dataDir, 'applications', 'finevibe.desktop'), 'utf8'),
-      ).toContain(`Exec='${appPath}' %U`);
+      ).toContain(`Exec="${appPath}" %U`);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -921,7 +1044,7 @@ describe('launcher linux desktop install', () => {
       const desktop = fs.readFileSync(path.join(dataDir, 'applications', 'finevibe.desktop'), 'utf8');
       expect(desktop).toContain('[Desktop Entry]');
       expect(desktop).toContain('Name=FineVibe');
-      expect(desktop).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 '${appPath}' %U`);
+      expect(desktop).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" %U`);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -1007,6 +1130,68 @@ describe('release workflow packaging gates', () => {
     expect(tests).toBeLessThan(restore);
     expect(restore).toBeLessThan(pack);
     expect(win).toMatch(/rmSync\([^)]*\.forge-meta/);
+  });
+
+  it('gates release and artifacts-only dev builds on the shared test gates before bump/tag', () => {
+    // The prepare job is the gate leg for both a real release and the
+    // artifacts_only dev build: docs:check, build+icons freshness, typecheck,
+    // Node-ABI rebuild, unit suite + coverage floor and contained E2E must all
+    // run before npm version/changelog/commit/tag; artifacts_only skips only
+    // those bump/tag/publish steps, not the gates.
+    const prepare = jobSlice('prepare');
+    const rebuild = stepIndex(prepare, 'run: npm rebuild better-sqlite3');
+    const coverage = stepIndex(prepare, 'run: npm run test:coverage');
+    const e2e = stepIndex(prepare, 'run: npm run test:e2e:docker');
+    const typecheck = stepIndex(prepare, 'run: npm run typecheck');
+    const docs = stepIndex(prepare, 'run: npm run docs:check');
+    const build = stepIndex(prepare, 'run: npm run build && npm run icons && git diff --exit-code -- build/');
+    const bump = stepIndex(prepare, 'npm version "$VERSION_INPUT"');
+    expect(rebuild).toBeLessThan(coverage);
+    expect(coverage).toBeLessThan(e2e);
+    expect(e2e).toBeLessThan(bump);
+    expect(typecheck).toBeLessThan(bump);
+    expect(docs).toBeLessThan(bump);
+    expect(build).toBeLessThan(bump);
+    expect(prepare).not.toContain('run: npm test\n');
+    for (const name of [
+      'Rebuild better-sqlite3 for the Node ABI',
+      'Run tests and coverage floor',
+      'Contained E2E',
+      'Typecheck',
+      'Doc pointer and index check',
+      'Build and verify icon masters',
+    ]) {
+      expect(prepare).not.toMatch(new RegExp(`name: ${name}\\n\\s+if: inputs\\.artifacts_only`));
+    }
+  });
+
+  it('leaves the linux leg to the suite prepare ran, with native modules on the Electron ABI', () => {
+    const linux = jobSlice('build-linux');
+    expect(linux).toContain('needs: [prepare]');
+    expect(linux).not.toContain('npm test');
+    expect(linux).not.toContain('npm rebuild better-sqlite3');
+    expect(stepIndex(linux, 'run: npx electron-builder install-app-deps'))
+      .toBeLessThan(stepIndex(linux, 'npx electron-builder --linux'));
+  });
+
+  it('runs the full docs gate and one unit suite per leg in ci.yml', () => {
+    const ci = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'ci.yml'), 'utf8');
+    const docs = stepIndex(ci, 'run: npm run docs:check');
+    const rebuild = stepIndex(ci, 'run: npm rebuild better-sqlite3');
+    const coverage = stepIndex(ci, 'run: npm run test:coverage');
+    expect(docs).toBeLessThan(stepIndex(ci, 'run: npm ci'));
+    expect(rebuild).toBeLessThan(coverage);
+    expect(ci).not.toMatch(/run: npm test\s/);
+  });
+
+  it('gates every local package script on the shared checks', () => {
+    const { scripts } = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+    for (const gate of ['docs:check', 'typecheck', 'test:coverage']) {
+      expect(scripts['test:gates']).toContain(`npm run ${gate}`);
+    }
+    for (const name of ['pack', 'dist', 'dist:win:local']) {
+      expect(scripts[name], name).toMatch(/^npm run test:gates && /);
+    }
   });
 
   it('fails a mac release before the build when notarization credentials are missing', () => {

@@ -66,31 +66,47 @@ export function keychainServiceForConfigDir(configDir: string): string {
   return `${BASE_SERVICE}-${hash}`;
 }
 
-/** True if a generic-password keychain item with this service name exists. */
-function keychainEntryExists(service: string): boolean {
+/**
+ * Outcome of one `security find-generic-password` probe. OPEN-116: a timeout
+ * is NOT an absence — execFileSync kills the child when the 3 s budget
+ * expires (the error carries `signal`/`killed`), while a genuine miss is
+ * find-generic-password's non-zero exit (no signal). Conflating the two let
+ * one transient `security` hang memoize a permanent 'unsupported' verdict and
+ * block profile use.
+ */
+type KeychainProbe = 'exists' | 'absent' | 'timeout';
+
+/** True if the probe error came from the timeout kill, not a real exit. */
+function probeKilledByTimeout(err: unknown): boolean {
+  const e = err as { signal?: string | null; killed?: boolean } | null;
+  return Boolean(e?.signal) || e?.killed === true;
+}
+
+/** Probe one service name; three-state — a timeout is NOT an absence (OPEN-116). */
+function keychainEntryExists(service: string): KeychainProbe {
   try {
     // Metadata lookup only — never prompts to unlock (that needs `-w`/`-g`).
     execFileSync('/usr/bin/security', ['find-generic-password', '-s', service], {
       stdio: 'ignore',
       timeout: 3000,
     });
-    return true;
-  } catch {
-    return false;
+    return 'exists';
+  } catch (err) {
+    return probeKilledByTimeout(err) ? 'timeout' : 'absent';
   }
 }
 
 /** Async twin of {@link keychainEntryExists} (row 17 spawn lane). */
-async function keychainEntryExistsAsync(service: string): Promise<boolean> {
+async function keychainEntryExistsAsync(service: string): Promise<KeychainProbe> {
   try {
     // ponytail (review 8dddea9a ℹ️8): the sync twin's stdio:'ignore' is
     // inexpressible in execFile's async typing (it always pipes into
     // maxBuffer=1 MB). `find-generic-password` without -g prints attribute
     // metadata only (kilobytes); ceiling is far above the real output.
     await execFileP('/usr/bin/security', ['find-generic-password', '-s', service], { timeout: 3000 });
-    return true;
-  } catch {
-    return false;
+    return 'exists';
+  } catch (err) {
+    return probeKilledByTimeout(err) ? 'timeout' : 'absent';
   }
 }
 
@@ -110,22 +126,29 @@ function profileConfigDirs(): string[] {
 /**
  * Empirically confirm the installed build namespaces credentials: probe the
  * keychain for the namespaced entry of every known Claude profile. A single hit
- * proves the build supports per-config-dir isolation.
+ * proves the build supports per-config-dir isolation. 'timeout' (any probe
+ * killed by its budget, no hit) means absence is unproven — OPEN-116.
  */
-function anyProfileKeychainNamespaced(): boolean {
+function anyProfileKeychainNamespaced(): KeychainProbe {
+  let sawTimeout = false;
   for (const configDir of profileConfigDirs()) {
-    if (keychainEntryExists(keychainServiceForConfigDir(configDir))) return true;
+    const result = keychainEntryExists(keychainServiceForConfigDir(configDir));
+    if (result === 'exists') return 'exists';
+    if (result === 'timeout') sawTimeout = true;
   }
-  return false;
+  return sawTimeout ? 'timeout' : 'absent';
 }
 
 /** Async twin of {@link anyProfileKeychainNamespaced} (row 17 spawn lane):
  *  one `security` spawn per Claude profile, in the same short-circuit order. */
-async function anyProfileKeychainNamespacedAsync(): Promise<boolean> {
+async function anyProfileKeychainNamespacedAsync(): Promise<KeychainProbe> {
+  let sawTimeout = false;
   for (const configDir of profileConfigDirs()) {
-    if (await keychainEntryExistsAsync(keychainServiceForConfigDir(configDir))) return true;
+    const result = await keychainEntryExistsAsync(keychainServiceForConfigDir(configDir));
+    if (result === 'exists') return 'exists';
+    if (result === 'timeout') sawTimeout = true;
   }
-  return false;
+  return sawTimeout ? 'timeout' : 'absent';
 }
 
 /**
@@ -158,8 +181,15 @@ function computeStatus(): KeychainStatusResult {
     version = null;
   }
 
-  if (anyProfileKeychainNamespaced()) {
+  const probe = anyProfileKeychainNamespaced();
+  if (probe === 'exists') {
     return { status: 'supported', version };
+  }
+  if (probe === 'timeout') {
+    // OPEN-116: a killed probe proves nothing about absence, so the
+    // version-based 'unsupported' verdict below must not fire on it — and
+    // 'unknown' is never memoized, so a later healthy probe can resolve it.
+    return { status: 'unknown', version };
   }
   // semverGte(LAST, version) === (version <= LAST): builds at or below the last
   // un-namespaced release share one keychain login and can't isolate profiles.
@@ -196,9 +226,15 @@ export async function getKeychainIsolationStatusAsync(): Promise<KeychainStatusR
   } catch {
     version = null;
   }
-  if (await anyProfileKeychainNamespacedAsync()) {
+  const probe = await anyProfileKeychainNamespacedAsync();
+  if (probe === 'exists') {
     cachedVerdict = { status: 'supported', version };
     return cachedVerdict;
+  }
+  if (probe === 'timeout') {
+    // OPEN-116: same rule as the sync lane — a killed probe cannot support a
+    // memoized 'unsupported', and 'unknown' stays uncached.
+    return { status: 'unknown', version };
   }
   if (version && semverGte(LAST_UNNAMESPACED_VERSION, version)) {
     cachedVerdict = { status: 'unsupported', version };

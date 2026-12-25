@@ -1,6 +1,7 @@
 import type { BrowserTabInstance, FlowStep } from './types.js';
 import { buildSelectorOptions } from './selector-ui.js';
 import { sanitizeArgPrompt, safeSend } from './prompt-utils.js';
+import { t } from '../../i18n.js';
 
 export function renderFlowSteps(instance: BrowserTabInstance): void {
   const list = instance.flowStepsList;
@@ -52,7 +53,7 @@ export function renderFlowSteps(instance: BrowserTabInstance): void {
     const removeBtn = document.createElement('button');
     removeBtn.className = 'flow-step-remove';
     removeBtn.textContent = '\u00D7';
-    removeBtn.title = 'Remove step';
+    removeBtn.title = t('browser.pane.flowRemoveStep');
     removeBtn.addEventListener('click', () => {
       instance.flowSteps.splice(i, 1);
       renderFlowSteps(instance);
@@ -67,7 +68,7 @@ export function renderFlowSteps(instance: BrowserTabInstance): void {
   const hasSteps = instance.flowSteps.length > 0;
   instance.flowPanel.style.display = (instance.flowMode || hasSteps) ? 'flex' : 'none';
   instance.flowInputRow.style.display = hasSteps ? 'flex' : 'none';
-  instance.flowPanelLabel.textContent = `Flow (${instance.flowSteps.length} steps)`;
+  instance.flowPanelLabel.textContent = t('browser.pane.flowLabel', { count: instance.flowSteps.length });
 }
 
 // A page that navigates in a loop (auto-redirects, SPAs) appends a step per

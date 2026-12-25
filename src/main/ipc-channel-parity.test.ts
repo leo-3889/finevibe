@@ -82,13 +82,13 @@ const DYNAMIC_HANDLERS = new Map<string, string>([
 
 describe('IPC channel parity (preload ↔ main)', () => {
   it('the scanners see the boundary (floor guards a silent regex miss)', () => {
-    expect(registered.size).toBeGreaterThanOrEqual(100);
+    expect(registered.size).toBeGreaterThanOrEqual(94);
     expect(pushed.size).toBeGreaterThanOrEqual(15);
     // Floor, not an exact count: it exists so a regex that silently stops
     // matching some channel group cannot pass parity by seeing nothing. Measured
-    // 81 after the multi-host extraction removed 18 `hosts:*` invoke channels
-    // (preserved on branch `extract/hosts-standalone`); re-measure rather than
-    // ratchet when a feature legitimately changes the surface.
+    // 94 after removing the Overview-dashboard channels (readiness/github/stats/
+    // top-files/mcp:removeServer); re-measure rather than ratchet when a feature
+    // legitimately changes the surface.
     expect(invoked.size).toBeGreaterThanOrEqual(70);
     expect(listened.size).toBeGreaterThanOrEqual(30);
   });

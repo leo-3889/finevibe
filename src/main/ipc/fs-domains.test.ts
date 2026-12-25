@@ -36,7 +36,6 @@ vi.mock('electron', () => ({
 vi.mock('../store', () => ({ loadState: () => ({ preferences: {} }) }));
 vi.mock('../file-watcher', () => ({ watchDir: vi.fn(), unwatchDir: vi.fn(), setFileWatcherWindow: vi.fn() }));
 vi.mock('../main-window', () => ({ getMainWindow: () => null }));
-vi.mock('../finevibeignore', () => ({ buildFineVibeIgnoreMatcher: () => () => false }));
 
 import { registerFsDomains } from './fs-domains';
 
@@ -44,7 +43,7 @@ const MAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const THEFS_CHANNELS = [
   'fs:browseDirectory', 'fs:cloneRepo', 'fs:ensureDirectory', 'fs:exists', 'fs:expandPath',
   'fs:isDirectory', 'fs:listDir', 'fs:listDirs', 'fs:listFiles', 'fs:readFile', 'fs:readImage',
-  'fs:showInFolder', 'fs:stat', 'fs:topFilesByTokens', 'fs:trashItem', 'fs:unwatchDir', 'fs:watchDir',
+  'fs:showInFolder', 'fs:stat', 'fs:trashItem', 'fs:unwatchDir', 'fs:watchDir',
 ];
 
 describe('fs domain seam (row 26 slice 5)', () => {

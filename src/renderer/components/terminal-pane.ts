@@ -18,7 +18,7 @@ import { TERMINAL_MAC_OPTION_IS_META, TERMINAL_SCROLLBACK } from './terminal-sha
 import { openExternal } from '../open-external.js';
 import { FilePathLinkProvider, GithubLinkProvider } from './terminal-link-provider.js';
 import { attachAltScreenWheelScroll } from './terminal-wheel-scroll.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, initTerminalRenderer, wrapBracketedPaste , releaseTerminalRenderer, writeWithBackpressure} from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, createResizeCoalescer, cleanXtermPaste, initTerminalRenderer, wrapBracketedPaste , releaseTerminalRenderer, showTerminalRenderer, writeWithBackpressure } from './terminal-utils.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
 import { attachHoverCard } from './hover-card.js';
 import { forwardResize } from '../sharing/share-manager.js';
@@ -47,6 +47,8 @@ interface TerminalInstance {
    * for this session. `spawned` is set BEFORE the await (it guards re-entry),
    * so anything that writes to the PTY must gate on this flag. */
   ptyReady: boolean;
+  /** Input sent while the CLI is starting, in order; written once it is up. */
+  earlyInput: string;
   exited: boolean;
   pendingPrompt: string | null;
   pendingSystemPrompt: string | null;
@@ -71,23 +73,21 @@ interface TerminalInstance {
 
 const instances = new Map<string, TerminalInstance>();
 
-// Row 121 trace gates (mirror of pty-manager RESIZE_TRACE; the renderer is a
-// sandboxed world with no process.env, so the global flag is the injection
-// point — same idiom as __FINEVIBE_CLIPBOARD_TIMING__, terminal-utils.ts).
-function resizeTraceOn(): boolean {
-  return (globalThis as { __FINEVIBE_RESIZE_TRACE__?: boolean }).__FINEVIBE_RESIZE_TRACE__ === true;
-}
-
-/** Pending xterm write-buffer depth (H2 probe). xterm INTERNAL: -1 when the
- * private layout moves in a future version. */
-function writeQueueDepth(terminal: Terminal): number {
-  // SAFETY: probe of xterm's private write-buffer shape; every hop is
-  // optional-chained and the Array.isArray guard returns -1 on any drift,
-  // so a wrong-shape guess can never dereference garbage.
-  const core = (terminal as unknown as { _core?: { _writeBuffer?: { _writeBuffer?: unknown[] } } })._core?._writeBuffer?._writeBuffer;
-  return Array.isArray(core) ? core.length : -1;
-}
 let focusedSessionId: string | null = null;
+
+/** Lookups in flight, by project path. Restoring a project creates all its panes
+ * at once and each lookup is a `git` process in main, so they share one. Dropped
+ * on settle: a pane opened later sees a remote that was added since. */
+const remoteUrlLookups = new Map<string, Promise<string | null>>();
+
+function remoteUrlFor(projectPath: string): Promise<string | null> {
+  let lookup = remoteUrlLookups.get(projectPath);
+  if (!lookup) {
+    lookup = window.finevibe.git.getRemoteUrl(projectPath).finally(() => remoteUrlLookups.delete(projectPath));
+    remoteUrlLookups.set(projectPath, lookup);
+  }
+  return lookup;
+}
 
 export function createTerminalPane(
   sessionId: string,
@@ -157,7 +157,7 @@ export function createTerminalPane(
     }
   }));
 
-  const writeToPty = (data: string) => window.finevibe.pty.write(sessionId, data);
+  const writeToPty = (data: string) => writeInput(sessionId, data);
   // Local Windows PTY: ConPTY advertises win32-input-mode (`?9001h`) as the
   // first output bytes at spawn, before this parser exists — latch it at
   // creation so Escape never goes out as a bare ESC to the armed ConPTY.
@@ -173,7 +173,7 @@ export function createTerminalPane(
     const handled = handleWin32Key(e);
     if (handled !== undefined) return handled;
     if (e.shiftKey && e.key === 'Enter') {
-      if (e.type === 'keydown') window.finevibe.pty.write(sessionId, '\x1b[13;2u');
+      if (e.type === 'keydown') writeToPty('\x1b[13;2u');
       e.preventDefault();
       return false;
     }
@@ -197,6 +197,7 @@ export function createTerminalPane(
     wasResumed: isResume,
     spawned: false,
     ptyReady: false,
+    earlyInput: '',
     exited: false,
     pendingPrompt: null,
     pendingSystemPrompt: null,
@@ -230,7 +231,7 @@ export function createTerminalPane(
   // have disposed this terminal (or createTerminalPane replaced it). Register
   // only while the map still holds THIS instance - xterm-6 tolerates it, but
   // a provider on a disposed terminal is a dead closure holding the tree.
-  window.finevibe.git.getRemoteUrl(projectPath).then((repoUrl) => {
+  remoteUrlFor(projectPath).then((repoUrl) => {
     if (repoUrl && instances.get(sessionId)?.terminal === terminal) {
       terminal.registerLinkProvider(new GithubLinkProvider(repoUrl, terminal));
     }
@@ -238,7 +239,7 @@ export function createTerminalPane(
 
   // Handle user input → PTY
   terminal.onData((data) => {
-    window.finevibe.pty.write(sessionId, data);
+    writeToPty(cleanXtermPaste(data));
   });
 
   // Focus tracking. Capture phase: under a mouse-grabbing TUI the gated
@@ -310,16 +311,24 @@ export function setPendingSystemPrompt(sessionId: string, prompt: string): void 
   }
 }
 
+/** Every write of user input. Main drops a write for a session it has no PTY
+ * for yet, so what arrives while the CLI is starting waits for it. */
+function writeInput(sessionId: string, data: string): void {
+  const instance = instances.get(sessionId);
+  if (instance?.spawned && !instance.ptyReady) instance.earlyInput += data;
+  else window.finevibe.pty.write(sessionId, data);
+}
+
 export function injectTextIntoRunningSession(sessionId: string, text: string): boolean {
   const instance = instances.get(sessionId);
   if (!instance || !instance.spawned || instance.exited) return false;
-  window.finevibe.pty.write(sessionId, wrapBracketedPaste(instance.terminal, text));
+  writeInput(sessionId, wrapBracketedPaste(instance.terminal, text, !instance.ptyReady));
   return true;
 }
 
 export function injectPromptIntoRunningSession(sessionId: string, prompt: string): boolean {
   if (!injectTextIntoRunningSession(sessionId, prompt)) return false;
-  window.finevibe.pty.write(sessionId, '\r');
+  writeInput(sessionId, '\r');
   return true;
 }
 
@@ -394,6 +403,9 @@ export async function spawnTerminal(sessionId: string): Promise<void> {
   // already true while `pty:create` was suspended (Copilot awaits a hook
   // install), and a file dropped into the pane was written to nothing.
   instance.ptyReady = true;
+  const { earlyInput } = instance;
+  instance.earlyInput = '';
+  if (earlyInput) writeInput(sessionId, earlyInput);
   instance.isResume = true; // subsequent spawns (e.g. Restart Session) should resume
 
   // Callers fire this un-awaited and fit the pane immediately after, so that fit
@@ -441,6 +453,7 @@ export function showPane(sessionId: string, split: boolean): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
   instance.element.classList.remove('hidden');
+  showTerminalRenderer(instance.terminal);
   if (split) {
     instance.element.classList.add('split');
   } else {
@@ -462,15 +475,6 @@ export function fitTerminal(sessionId: string): void {
   try {
     instance.fitAddon.fit();
     const { cols, rows } = instance.terminal;
-    // Row 121 trace (see pty-manager.ts RESIZE_TRACE): a fit with queue>0 is
-    // a synchronous grid change landing AHEAD of queued writes (H2); cols:2/
-    // rows:1 is the minimized-window geometry (H5). The _core write-buffer
-    // probe is an xterm INTERNAL — future xterm versions report -1
-    // (ponytail: accepted, the grid fields are the payload).
-    if (resizeTraceOn()) {
-      const wrap = instance.element.querySelector('.xterm-wrap');
-      console.log(`[fv-resize] ${JSON.stringify({ ev: 'fit', sid: sessionId, cols, rows, lastSize: instance.lastSize, parentH: wrap ? wrap.clientHeight : -1, queue: writeQueueDepth(instance.terminal), t: Date.now() })}`);
-    }
     // renderLayout() ends in a fitAllVisible(), and a redundant resize makes the
     // CLI redraw underneath an in-progress selection.
     const size = `${cols}x${rows}`;
@@ -546,13 +550,6 @@ export function setFocused(sessionId: string): void {
 export function handlePtyData(sessionId: string, data: string): void {
   const instance = instances.get(sessionId);
   if (instance) {
-    // Row 121 trace: `cols/rows` here is the grid the chunk lands in — any
-    // value differing from the last accepted resize for this sid is the
-    // spawn-vs-pane geometry gap (H1); buf:'alternate' marks the
-    // never-reflows amplifier (H3).
-    if (resizeTraceOn()) {
-      console.log(`[fv-resize] ${JSON.stringify({ ev: 'data', sid: sessionId, bytes: data.length, cols: instance.terminal.cols, rows: instance.terminal.rows, buf: instance.terminal.buffer.active.type, queue: writeQueueDepth(instance.terminal), t: Date.now() })}`);
-    }
     // OPEN-24: backpressure-gated write - survives xterm's 5e7-char discard
     // throw and asks main to pause the PTY when the queue runs deep.
     writeWithBackpressure(instance.terminal, sessionId, data);

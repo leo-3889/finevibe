@@ -19,4 +19,5 @@ const { agentDir, sessionsRoot } = createCompatibleTranscriptModule(
   path.join(os.homedir(), '.omp', 'agent')
 );
 
+export const ompAgentDir = agentDir;
 export const ompSessionsRoot = sessionsRoot;

@@ -15,6 +15,42 @@ export const isLinux = process.platform === 'linux';
 /** PATH environment variable separator. */
 export const pathSep = isWin ? ';' : ':';
 
+/**
+ * Take the AppImage's own entries out of `env`, in place. The image's start
+ * script points LD_LIBRARY_PATH at bundled libraries; left there, every
+ * terminal, git and hook the app starts would load those instead of the
+ * system's, and an empty entry means "the current folder". ARGV0 makes zsh
+ * rename every command it runs. The dynamic loader read LD_LIBRARY_PATH when
+ * this process started, so the app's own fallbacks keep working.
+ * APPIMAGE and APPIMAGE_EXTRACT_AND_RUN stay: electron-updater needs them to
+ * replace and restart the file. Terminals drop them too (`terminalEnv`).
+ */
+export function stripAppImageEnv(env: Record<string, string | undefined>): void {
+  const appDir = env.APPDIR;
+  if (!appDir) return;
+  for (const name of ['LD_LIBRARY_PATH', 'PATH', 'XDG_DATA_DIRS', 'GSETTINGS_SCHEMA_DIR']) {
+    const value = env[name];
+    if (value === undefined) continue;
+    const kept = value.split(':').filter((entry) => entry && entry !== appDir && !entry.startsWith(`${appDir}/`));
+    if (kept.length > 0) env[name] = kept.join(':');
+    else delete env[name];
+  }
+  delete env.APPDIR;
+  delete env.ARGV0;
+  delete env.OWD;
+}
+
+/** A copy of `env` for a terminal: nothing in it says "you run inside FineVibe's AppImage". */
+export function terminalEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const copy = { ...env };
+  delete copy.APPIMAGE;
+  delete copy.APPIMAGE_EXTRACT_AND_RUN;
+  return copy;
+}
+
+// At module load, before the first child process (the python probe below).
+if (isLinux) stripAppImageEnv(process.env);
+
 /** Command used to resolve a binary on PATH. */
 export const whichCmd = isWin ? 'where' : 'which';
 

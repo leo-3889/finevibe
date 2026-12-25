@@ -79,6 +79,25 @@ describe('quick-open search races', () => {
     expect(renderedFiles()).toEqual(['beta.ts']);
   });
 
+  it('Enter right after typing opens a hit of the typed query, not of the previous one', async () => {
+    const pending = installFileLister();
+    const { showQuickOpen } = await import('./quick-open.js');
+    const { openFileReaderChecked } = await import('../open-file-reader.js');
+    showQuickOpen();
+    typeQuery('alpha');
+    vi.advanceTimersByTime(150);
+    pending.get('alpha')!.resolve(['src/alpha.ts']);
+    await vi.runAllTimersAsync();
+
+    typeQuery('beta:12');
+    const input = document.querySelector('.quick-open-input') as HTMLInputElement;
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(openFileReaderChecked).not.toHaveBeenCalled();
+    pending.get('beta')!.resolve(['src/beta.ts']);
+    await vi.runAllTimersAsync();
+    expect(vi.mocked(openFileReaderChecked).mock.calls).toEqual([['p1', 'src/beta.ts', 12]]);
+  });
+
   it('drops an in-flight search when the overlay is dismissed', async () => {
     const pending = installFileLister();
     const { showQuickOpen } = await import('./quick-open.js');

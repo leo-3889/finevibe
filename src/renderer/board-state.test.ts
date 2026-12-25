@@ -123,7 +123,7 @@ describe('board-state', () => {
     });
 
     it('persists assigneeId when provided', () => {
-      const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' });
+      const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' })!;
       const task = addTask({ title: 'T', prompt: 'p', assigneeId: member.id });
       expect(task!.assigneeId).toBe(member.id);
     });
@@ -188,7 +188,7 @@ describe('board-state', () => {
     });
 
     it('sets and clears assigneeId', () => {
-      const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' });
+      const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' })!;
       const task = addTask({ title: 'T', prompt: 'p' })!;
       updateTask(task.id, { assigneeId: member.id });
       expect(task.assigneeId).toBe(member.id);
@@ -489,6 +489,17 @@ describe('board-state', () => {
       expect(backlogTasks).toHaveLength(1);
     });
 
+    it('a background project keeps its tasks: its own inbox, not the active one', () => {
+      const other = appState.projects[0];
+      const custom = addColumn('Custom')!;
+      addTask({ title: 'T', prompt: 'p', columnId: custom.id });
+      const active = appState.addProject('Active', '/active');
+      active.board = { columns: [{ id: 'active-inbox', title: 'Backlog', order: 0, behavior: 'inbox' }], tasks: [] };
+      deleteColumn(custom.id, other.id);
+      expect(other.board!.tasks.map((t) => t.columnId)).toEqual(['col-backlog']);
+      expect(addTask({ title: 'U', prompt: 'p' }, other.id)!.columnId).toBe('col-backlog');
+    });
+
     it('deleteColumn prevents deleting behavior columns', () => {
       deleteColumn('col-backlog'); // inbox behavior
       const board = getBoard()!;
@@ -633,9 +644,50 @@ describe('board-state', () => {
     it('refuses new tags past MAX_BOARD_TAGS but keeps duplicates resolving', () => {
       const board = getBoard()!;
       board.tags = Array.from({ length: MAX_BOARD_TAGS }, (_, i) => ({ name: `tag-${i}`, color: 'blue' }));
+      vi.mocked(showBoardNotice).mockClear();
       expect(addTag('One too many')).toBeUndefined();
+      expect(showBoardNotice).toHaveBeenCalledWith(expect.stringContaining(String(MAX_BOARD_TAGS)));
       expect(board.tags).toHaveLength(MAX_BOARD_TAGS);
       expect(addTag('tag-0')).toEqual({ name: 'tag-0', color: 'blue' });
     });
+  });
+});
+
+describe('OPEN-208 project-scoped board mutators', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    uuidCounter = 0;
+    _resetForTesting();
+    const active = appState.addProject('Active', '/active');
+    active.board = {
+      columns: [{ id: 'a-col', title: 'A', order: 0, behavior: 'inbox' as const }],
+      tasks: [],
+    };
+    const other = appState.addProject('Other', '/other');
+    other.board = {
+      columns: [
+        { id: 'b-col', title: 'B', order: 0, behavior: 'inbox' as const },
+        { id: 'b-run', title: 'Run', order: 1, behavior: 'active' as const },
+      ],
+      tasks: [],
+    };
+    appState.setActiveProject(active.id);
+  });
+
+  it('mutators with projectId write that project, never the active one', () => {
+    const active = appState.projects.find(p => p.name === 'Active')!;
+    const other = appState.projects.find(p => p.name === 'Other')!;
+    const created = addTask({ title: 'T', prompt: 'p', columnId: 'b-col' }, other.id);
+    expect(created).toBeDefined();
+    expect(getBoard(other.id)!.tasks).toHaveLength(1);
+    expect(getBoard(active.id)!.tasks).toHaveLength(0);
+    addColumn('New', undefined, other.id);
+    expect(getBoard(other.id)!.columns.some(c => c.title === 'New')).toBe(true);
+    expect(getBoard(active.id)!.columns.some(c => c.title === 'New')).toBe(false);
+    addTagToTask(created!.id, 'tag', other.id);
+    expect(getBoard(other.id)!.tasks[0].tags).toEqual(['tag']);
+    deleteTask(created!.id, other.id);
+    expect(getBoard(other.id)!.tasks).toHaveLength(0);
+    expect(getBoard(active.id)!.tasks).toHaveLength(0);
   });
 });

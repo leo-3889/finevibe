@@ -1,10 +1,11 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import type { BrowserWindow } from 'electron';
 import type { CliProvider, TranscriptDiscovery } from './provider';
-import type { CliProviderMeta, CliSessionStatus, McpServer, ProviderConfig, SettingsValidationResult } from '../../shared/types';
+import type { CliProviderMeta, CliSessionStatus, Command, McpServer, ProviderConfig, ProviderConfigSection, SettingsValidationResult, Skill } from '../../shared/types';
 import { removeEnvKey } from '../../shared/env-vars';
-import { tokenizeArgs } from '../../shared/launch-args';
+import { promptArg, tokenizeArgs } from '../../shared/launch-args';
 import { getFullPath } from '../pty-manager';
 import type { CompatibleSessionWatcher } from '../pi-compatible-session-watcher';
 import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
@@ -14,8 +15,11 @@ import type { SessionExitReason } from './pi-compatible-transcripts';
 import { launchSessionDir, launchSessionBaseDir, ensureLaunchSessionDir, writeLaunchSessionMeta, readLaunchSessionMetaCached, listLaunchSessionDirs, profileIdForConfigDir, systemPromptArg } from '../launch-session-dir';
 import type { LaunchSessionProvider } from '../launch-session-dir';
 import { ensureSessionReportExtension, sessionReportPath, SESSION_REPORT_ENV } from '../session-report-extension';
-import { copyLegacyLaunchTranscripts, copyLegacyTranscriptSync, isLaunchDirCopied } from '../legacy-transcript-copy';
+import { copyLegacyLaunchTranscripts, copyLegacyTranscriptSync, findLegacyTranscriptInUnmarkedDirs, isLaunchDirCopied, launchDirCopiedFiles } from '../legacy-transcript-copy';
 import type { LegacyCopyResult } from '../legacy-transcript-copy';
+import { canonicalRoot, readFileSafe, readJsonSafe } from '../fs-utils';
+import { parseFrontmatter, parseFrontmatterContent } from '../frontmatter';
+import { dedupeByName, readAgentsFromDir, readCommandsFromDir, readSkillsFromDir } from '../provider-config-utils';
 
 /**
  * The ONE implementation of the three Pi-compatible providers — Pi, Pi-Bolt
@@ -61,10 +65,15 @@ export interface PiCompatibleProviderConfig {
    */
   copiesLegacyTranscripts: boolean;
   /**
+   * Config sections this provider's reader cannot see, declared per provider
+   * (the `ProviderConfig.unreadSections` contract). Pi/Pi-Bolt read all four;
+   * OMP reads mcp/skills/prompts but has no on-disk agents dir.
+   */
+  unreadSections?: ProviderConfigSection[];
+  /**
    * Agent dir holding the Pi `mcp.json` this provider reads (`getConfig`), or
    * undefined when the provider's config is not surfaceable in the
-   * ProviderConfig shape (OMP's `config.yml`) — which also clears the
-   * `configReading` capability.
+   * ProviderConfig shape.
    */
   mcpConfigDir?: (configDir?: string) => string;
   /**
@@ -133,7 +142,7 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
         costTracking: false,
         contextWindow: false,
         hookStatus: false,
-        configReading: config.mcpConfigDir !== undefined,
+        mcpWritable: false,
         shiftEnterNewline: false,
         pendingPromptTrigger: 'startup-arg',
         systemPromptInjection: true,
@@ -215,7 +224,7 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
       }
       if (opts.initialPrompt) {
         // All three take the initial prompt as a positional message arg.
-        args.push(opts.initialPrompt);
+        args.push(promptArg(opts.initialPrompt));
       }
       return args;
     }
@@ -232,38 +241,74 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
 
     reinstallSettings(): void {}
 
-    async getConfig(_projectPath: string, configDir?: string): Promise<ProviderConfig> {
-      const empty: ProviderConfig = { mcpServers: [], agents: [], skills: [], commands: [] };
-      if (!config.mcpConfigDir) {
-        // The provider's config is a format ProviderConfig cannot surface
-        // (OMP's config.yml) — report an empty config rather than guess.
-        return empty;
+    async getConfig(projectPath: string, configDir?: string): Promise<ProviderConfig> {
+      // The pinned profile's agent dir is the user-scope root: falling back to
+      // the default dir for a profiled project would surface a different
+      // login's config. OPEN-90: the `settings.json` resource arrays
+      // (`skills`, `prompts`) are resolved here (path entries: dirs are walked,
+      // `.md` files count as one entry); `extensions` and the `packages` array
+      // stay unresolved except for the bounded npm-package skill scan below.
+      const agentDirRoot = config.mcpConfigDir;
+      if (!agentDirRoot) {
+        // A provider whose config has no surfaceable tree reports every
+        // section unread rather than guess (none do today; this keeps the
+        // optional field honest).
+        return {
+          mcpServers: [], agents: [], skills: [], commands: [],
+          unreadSections: ['mcpServers', 'agents', 'skills', 'commands'],
+        };
       }
-      // Pi's settings.json only carries display prefs (theme, quietStartup, …);
-      // its MCP servers live in mcp.json — the only config the ProviderConfig
-      // shape can surface. Read it from the pinned profile's own agent tree:
-      // falling back to the default dir for a profiled project would surface a
-      // different login's servers, tokens included.
-      const mcpPath = path.join(config.mcpConfigDir(configDir ? path.resolve(configDir) : undefined), 'mcp.json');
-      try {
-        const raw = JSON.parse(await fs.promises.readFile(mcpPath, 'utf-8'));
-        const servers = raw?.mcpServers;
-        if (!servers || typeof servers !== 'object') return empty;
-        const mcpServers: McpServer[] = Object
-          .entries(servers as Record<string, unknown>)
-          // A null/malformed entry must not throw and wipe the valid ones.
-          .filter(([, cfg]) => typeof cfg === 'string' || (cfg !== null && typeof cfg === 'object'))
-          .map(([name, cfg]) => ({
-            name,
-            url: serverUrl(cfg),
-            status: 'configured',
-            scope: 'user',
-            filePath: mcpPath,
-          }));
-        return { ...empty, mcpServers };
-      } catch {
-        return empty;
-      }
+      const agentDir = agentDirRoot(configDir ? path.resolve(configDir) : undefined);
+      const projectRoot = path.resolve(projectPath);
+      // The CLI loads project-scope `.pi/mcp.json`, `.pi/skills` and
+      // `.pi/prompts` only after the project is granted trust; without this
+      // gate FineVibe would show config the CLI itself refuses to load. The
+      // ancestor `.agents/skills` walk is trust-gated the same way (pi's
+      // package-manager collects it only for trusted projects).
+      const trusted = isProjectTrusted(agentDir, projectRoot);
+      const agentSettings = readJsonSafe(path.join(agentDir, 'settings.json'));
+      const projectSettings = trusted ? readJsonSafe(path.join(projectRoot, '.pi', 'settings.json')) : null;
+      // pi resolves settings-array entries against the dir owning the settings
+      // file: the agent dir for the global one, `<cwd>/.pi` for the project
+      // one (resolveLocalEntries/resolvePathFromBase, package-manager.js).
+      const projectSettingsBase = path.join(projectRoot, '.pi');
+      return {
+        // MCP: project wins on a same-name collision (pi docs: "A project
+        // entry replaces a user-level entry with the same name").
+        mcpServers: dedupeByName(
+          await readMcpJson(path.join(agentDir, 'mcp.json'), 'user'),
+          trusted ? await readMcpJson(path.join(projectRoot, '.pi', 'mcp.json'), 'project') : [],
+        ),
+        // `agents/` is extension-owned (the subagent extension), not a Pi-core
+        // section, but it is where an agent dir's agent files actually live.
+        agents: readAgentsFromDir(path.join(agentDir, 'agents'), 'user'),
+        // Order after the two auto-walked dirs is a documented pick (OPEN-88:
+        // Pi does not document its discovery order; user-first is FineVibe's):
+        // user settings-array paths, project settings-array paths, `~/.agents/skills`
+        // (always, like pi), the trusted project's ancestor `.agents/skills` dirs
+        // (bounded walk, stops at the git root), then npm-package skills from
+        // `<agentDir>/npm/node_modules` (bounded scan, MAX_NPM_SKILL_PACKAGES,
+        // NO recursion into a package's own dependencies).
+        skills: dedupeByName(
+          readSkillsFromDir(path.join(agentDir, 'skills'), 'user'),
+          trusted ? readSkillsFromDir(path.join(projectRoot, '.pi', 'skills'), 'project') : [],
+          readSkillsFromResourcePaths(settingsResourcePaths(agentSettings?.skills, agentDir), 'user'),
+          trusted ? readSkillsFromResourcePaths(settingsResourcePaths(projectSettings?.skills, projectSettingsBase), 'project') : [],
+          readSkillsFromResourcePaths([homeAgentsSkillsDir()], 'user'),
+          ...(trusted ? ancestorAgentsSkillsDirs(projectRoot).map((d) => readSkillsFromResourcePaths([d], 'project')) : []),
+          npmPackageSkills(path.join(agentDir, 'npm', 'node_modules')),
+        ),
+        // Documented limit: Pi's prompt-template collision rule is undocumented;
+        // user-first here is FineVibe's pick (OPEN-88). The settings.json
+        // `prompts` arrays are resolved after the auto-walked dirs, same rule.
+        commands: dedupeByName(
+          readCommandsFromDir(path.join(agentDir, 'prompts'), 'user'),
+          trusted ? readCommandsFromDir(path.join(projectRoot, '.pi', 'prompts'), 'project') : [],
+          readCommandsFromResourcePaths(settingsResourcePaths(agentSettings?.prompts, agentDir), 'user'),
+          trusted ? readCommandsFromResourcePaths(settingsResourcePaths(projectSettings?.prompts, projectSettingsBase), 'project') : [],
+        ),
+        ...(config.unreadSections ? { unreadSections: config.unreadSections } : {}),
+      };
     }
 
     getShiftEnterSequence(): string | null {
@@ -303,12 +348,19 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
       // be the legacy dir too: both are legacy candidates, never shadowing
       // the store.
       const inStore = this.getTranscriptPath(cliSessionId, cwd, configDir);
+      const knownLegacyDirs = [opts?.sourceSessionDir, sessionDir].filter((d): d is string => !!d);
       const legacyFile = inStore
         ? null
-        : [opts?.sourceSessionDir, sessionDir]
-          .filter((d): d is string => !!d)
+        : knownLegacyDirs
           .map((d) => findTranscriptPathInFlatDir(d, cliSessionId, cwd))
-          .find((f): f is string => !!f) ?? null;
+          .find((f): f is string => !!f)
+          // OPEN-72a: the boot copy is a background pass; a pre-move row resumed
+          // before it reached the row's dir must not dead-end on "No session
+          // found". Any UNMARKED legacy dir of the provider is a copy
+          // candidate (marked dirs are in the store, checked above).
+          ?? (config.copiesLegacyTranscripts
+            ? findLegacyTranscriptInUnmarkedDirs(launchSessionBaseDir(config.id), cliSessionId, cwd, knownLegacyDirs)
+            : null);
       const copied = legacyFile && config.copiesLegacyTranscripts
         ? copyLegacyTranscriptSync(legacyFile, path.dirname(config.sessionsRoot(configDir)), config.readsSettingsSessionDir)
         : null;
@@ -399,11 +451,24 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
             scan.descriptors.push(...await scanTranscriptSessionsRoot(root, profileId, signal));
           });
         }
-        // The user's session-folder override (flat), when one is set globally.
-        const override = this.sessionDirOverride(undefined, undefined);
-        if (override && !signal?.aborted) {
+        // The user's session-folder override (flat) per agent dir: the default
+        // one AND every profile's (OPEN-72c) - a profile's or a relocated agent
+        // dir's `settings.json`/env override held transcripts the global-only scan
+        // never saw. The env override resolves identically for every dir, so the
+        // seen-set keeps one scan per distinct folder.
+        const seenOverrides = new Set<string>();
+        const overrideRoots: Array<[string, string | undefined]> = [];
+        for (const [root, profileId] of collectProfileRoots(config.id, config.sessionsRoot(), 'sessions')) {
+          const override = this.sessionDirOverride(path.dirname(root), undefined);
+          if (override && !seenOverrides.has(path.resolve(override))) {
+            seenOverrides.add(path.resolve(override));
+            overrideRoots.push([override, profileId]);
+          }
+        }
+        for (const [override, profileId] of overrideRoots) {
+          if (signal?.aborted) break;
           await scan.collect(override, async () => {
-            scan.descriptors.push(...await scanFlatSessionDir(override, undefined, signal));
+            scan.descriptors.push(...await scanFlatSessionDir(override, profileId, signal));
           });
         }
       }
@@ -417,10 +482,14 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
       for (const { dir: sessionDir, mtimeMs } of await listLaunchSessionDirs(launchSessionBaseDir(config.id))) {
         if (signal?.aborted) break;
         if (isLaunchDirCopied(sessionDir)) continue;
+        // OPEN-72b: a dir left incomplete by a partial copy pass keeps its
+        // already-copied files out of the scan - the store holds the live copy.
+        const copiedFiles = launchDirCopiedFiles(sessionDir);
         const meta = await readLaunchSessionMetaCached(sessionDir, mtimeMs);
         const profileId = profileIdForConfigDir(config.id, meta?.configDir);
         await scan.collect(sessionDir, async () => {
-          scan.descriptors.push(...await scanFlatSessionDir(sessionDir, profileId, signal));
+          const found = await scanFlatSessionDir(sessionDir, profileId, signal);
+          scan.descriptors.push(...found.filter((d) => !copiedFiles.has(path.basename(d.transcriptPath))));
         });
       }
       return scan.result();
@@ -444,6 +513,190 @@ export function createPiCompatibleProvider(config: PiCompatibleProviderConfig) {
       return indexCompatibleTranscript(transcriptPath);
     }
   };
+}
+
+/**
+ * Read one `mcp.json` (`{ mcpServers: { name: {...} } }`) into ProviderConfig
+ * entries. A missing file, bad JSON or a null/malformed entry yields [] / skips
+ * the entry instead of throwing away the valid ones.
+ */
+async function readMcpJson(filePath: string, scope: 'user' | 'project'): Promise<McpServer[]> {
+  try {
+    const raw = JSON.parse(await fs.promises.readFile(filePath, 'utf-8'));
+    const servers = raw?.mcpServers;
+    if (!servers || typeof servers !== 'object') return [];
+    return Object
+      .entries(servers as Record<string, unknown>)
+      .filter(([, cfg]) => typeof cfg === 'string' || (cfg !== null && typeof cfg === 'object'))
+      .map(([name, cfg]) => ({
+        name,
+        url: serverUrl(cfg),
+        status: 'configured',
+        scope,
+        filePath,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Mirrors the CLI's trust gate: `<agentDir>/trust.json` is a JSON map of
+ * absolute project paths to booleans. Missing, unparseable or non-true means
+ * untrusted, so project-scope config is not surfaced. Both sides are
+ * canonicalized (case, separators, junctions) so a trust key written with a
+ * different casing or separator style still matches.
+ */
+function isProjectTrusted(agentDir: string, projectPath: string): boolean {
+  const trust = readJsonSafe(path.join(agentDir, 'trust.json'));
+  if (!trust) return false;
+  const wanted = canonicalRoot(projectPath);
+  return Object.entries(trust).some(([key, trusted]) => trusted === true && canonicalRoot(key) === wanted);
+}
+
+/**
+ * `~/.agents/skills`: the one ancestor-scope dir pi always loads (user scope,
+ * no trust gate), kept separate from the project-ancestor walk.
+ */
+function homeAgentsSkillsDir(): string {
+  return path.join(os.homedir(), '.agents', 'skills');
+}
+
+/**
+ * A settings.json resource array (`skills`/`prompts`) flattened to resolvable
+ * paths: plain strings only (objects and numbers are skipped and documented
+ * as such), relative entries resolved against the array's base dir (the agent
+ * dir for the global settings, the project root for `.pi/settings.json`),
+ * deduped in order.
+ */
+function settingsResourcePaths(value: unknown, baseDir: string): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !entry.trim()) continue;
+    const resolved = path.resolve(baseDir, entry);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    out.push(resolved);
+  }
+  return out;
+}
+
+/**
+ * The ancestor `.agents/skills` walk (OPEN-90): from the project root upward,
+ * each dir's `.agents/skills`, stopping AT the git repo root (pi's
+ * findGitRepoRoot rule) or at MAX_ANCESTOR_AGENT_SKILL_DEPTH / the filesystem
+ * root, whichever comes first. `~/.agents/skills` is excluded (user scope,
+ * added separately). Trust-gated by the caller, like pi.
+ */
+export const MAX_ANCESTOR_AGENT_SKILL_DEPTH = 16;
+
+function ancestorAgentsSkillsDirs(startDir: string): string[] {
+  const home = path.resolve(os.homedir());
+  const homeAgents = path.join(home, '.agents', 'skills');
+  const dirs: string[] = [];
+  let dir = path.resolve(startDir);
+  for (let depth = 0; depth < MAX_ANCESTOR_AGENT_SKILL_DEPTH; depth++) {
+    const candidate = path.join(dir, '.agents', 'skills');
+    if (candidate !== homeAgents) dirs.push(candidate);
+    if (fs.existsSync(path.join(dir, '.git'))) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return dirs;
+}
+
+/**
+ * npm-package skills (OPEN-90), bounded scan: the packages under
+ * `<agentDir>/npm/node_modules` (pi's per-agent-dir install root), one level
+ * deep for scoped names, each contributing its `skills/` dir. Documented
+ * limits: at most MAX_NPM_SKILL_PACKAGES packages (alphabetical, so the cut
+ * is deterministic); a package's `pi` manifest field and the project-scope
+ * `.pi/npm` root are not read; NO recursion into a package's own
+ * `node_modules` - that is the dependency-dir walk pi does and this must not.
+ */
+export const MAX_NPM_SKILL_PACKAGES = 64;
+
+function npmPackageSkills(nodeModulesDir: string): Skill[] {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(nodeModulesDir);
+  } catch {
+    return [];
+  }
+  const packages: string[] = [];
+  for (const name of entries.sort()) {
+    if (name.startsWith('.')) continue;
+    if (name.startsWith('@')) {
+      let scoped: string[];
+      try {
+        scoped = fs.readdirSync(path.join(nodeModulesDir, name));
+      } catch {
+        continue;
+      }
+      for (const child of scoped.sort()) packages.push(`${name}/${child}`);
+    } else {
+      packages.push(name);
+    }
+    if (packages.length >= MAX_NPM_SKILL_PACKAGES) break;
+  }
+  const skills: Skill[] = [];
+  for (const pkg of packages.slice(0, MAX_NPM_SKILL_PACKAGES)) {
+    skills.push(...readSkillsFromDir(path.join(nodeModulesDir, pkg, 'skills'), 'user'));
+  }
+  return skills;
+}
+
+/** One settings-array skill entry: a walked dir, or a lone `.md` skill file. */
+function readSkillsFromResourcePath(resourcePath: string, scope: 'user' | 'project'): Skill[] {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resourcePath);
+  } catch {
+    return [];
+  }
+  if (stat.isDirectory()) return readSkillsFromDir(resourcePath, scope);
+  if (stat.isFile() && resourcePath.endsWith('.md')) {
+    const fm = parseFrontmatterContent(readFileSafe(resourcePath) ?? '');
+    return [{
+      name: fm.name || path.basename(resourcePath, '.md'),
+      description: fm.description || '',
+      scope,
+      filePath: resourcePath,
+    }];
+  }
+  return [];
+}
+
+function readSkillsFromResourcePaths(resourcePaths: readonly string[], scope: 'user' | 'project'): Skill[] {
+  return resourcePaths.flatMap((p) => readSkillsFromResourcePath(p, scope));
+}
+
+/** One settings-array prompt entry: a walked dir, or a lone `.md` template. */
+function readCommandsFromResourcePath(resourcePath: string, scope: 'user' | 'project'): Command[] {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resourcePath);
+  } catch {
+    return [];
+  }
+  if (stat.isDirectory()) return readCommandsFromDir(resourcePath, scope);
+  if (stat.isFile() && resourcePath.endsWith('.md')) {
+    const fm = parseFrontmatter(resourcePath);
+    return [{
+      name: fm.name || path.basename(resourcePath, '.md'),
+      description: fm.description || '',
+      scope,
+      filePath: resourcePath,
+    }];
+  }
+  return [];
+}
+
+function readCommandsFromResourcePaths(resourcePaths: readonly string[], scope: 'user' | 'project'): Command[] {
+  return resourcePaths.flatMap((p) => readCommandsFromResourcePath(p, scope));
 }
 
 /** Flatten one mcp.json server entry to the display string ProviderConfig carries. */

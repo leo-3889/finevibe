@@ -33,7 +33,7 @@ describe('debug-panel', () => {
     expect(first.querySelector('.debug-type')!.textContent).toBe('ptyExit');
     // >12-char ids render as `first8..` with the full id kept in the title.
     expect(first.querySelector('.debug-session')!.textContent).toBe('sess-abc..');
-    expect(first.querySelector('.debug-session')!.title).toBe('sess-abcdefghij123');
+    expect(first.querySelector<HTMLElement>('.debug-session')!.title).toBe('sess-abcdefghij123');
     const data = first.querySelector('.debug-data')!;
     expect(data.textContent).toContain('"code": 0');
     expect(data.textContent!.endsWith('...')).toBe(false); // short payload: no truncation
@@ -50,7 +50,7 @@ describe('debug-panel', () => {
     const rows = document.querySelectorAll('#debug-panel .debug-event-row');
     expect(rows.length).toBe(500);
     // The two earlier events were evicted; the newest survives.
-    const titles = [...rows].map((r) => r.querySelector('.debug-session')!.title);
+    const titles = [...rows].map((r) => r.querySelector<HTMLElement>('.debug-session')!.title);
     expect(titles).toContain('s599');
     expect(titles).not.toContain('sess-abcdefghij123');
   });

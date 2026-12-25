@@ -60,9 +60,8 @@ describe('isGroupableTab', () => {
   });
 
   it('rejects the pinned project tools (mirrors the rename guard)', () => {
-    expect(isGroupableTab(special('s1', 'project-tab'))).toBe(false);
-    expect(isGroupableTab(special('s2', 'kanban'))).toBe(false);
-    expect(isGroupableTab(special('s3', 'team'))).toBe(false);
+    expect(isGroupableTab(special('s1', 'kanban'))).toBe(false);
+    expect(isGroupableTab(special('s2', 'team'))).toBe(false);
   });
 });
 
@@ -166,7 +165,7 @@ describe('groupTabsInProject', () => {
   });
 
   it('rejects non-groupable tabs on either side', () => {
-    for (const type of ['project-tab', 'kanban', 'team'] as const) {
+    for (const type of ['kanban', 'team'] as const) {
       const p = makeProject('a', 'b');
       p.sessions[1] = special('b', type);
       expect(groupTabsInProject(p, 'a', 'b')).toBeNull();

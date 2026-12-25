@@ -128,6 +128,26 @@ const DEBOUNCE_MS = 150;
 const RESOLVE_BACKOFF_BASE_MS = 2000;
 const RESOLVE_BACKOFF_CAP_MS = 60000;
 
+// OPEN-25: a pure `now + delay` deadline makes every same-tick failure retry
+// on the SAME tick forever (lockstep), and restored tabs all register due
+// immediately, so the first tick after a restart runs N tree scans
+// back-to-back. The retry delay gains a random fraction (up to 100% extra)
+// and restored (titleOnly) registrations gain a stagger under
+// RESTORED_STAGGER_MS, so N failures/N restores spread across ticks instead
+// of colliding. The source is injectable purely so tests stay deterministic;
+// production keeps Math.random.
+let jitterSource: () => number = Math.random;
+
+/** @internal Test-only: pin the jitter source (e.g. `() => 0` for exact old backoff). */
+export function _setJitterSourceForTesting(fn: () => number): void {
+  jitterSource = fn;
+}
+
+// Restored-but-not-resumed tabs (the restart burst) spread their first
+// resolve across this window instead of all landing on the first tick. Well
+// under any user-visible bar: a dead tab's title mirror is not urgent.
+const RESTORED_STAGGER_MS = 30000;
+
 /**
  * Start mirroring a session's title/status. What to poll is derived from
  * the provider's capabilities (and the presence of the matching reader),
@@ -189,7 +209,9 @@ export function registerTranscriptSync(
     lastStatus: null,
     statusEmitted: false,
     resolveFailures: 0,
-    nextResolveAt: 0,
+    // OPEN-25: restored (titleOnly) tabs are the restart burst - stagger
+    // their first resolve; a live registration stays due immediately.
+    nextResolveAt: titleOnly ? Date.now() + jitterSource() * RESTORED_STAGGER_MS : 0,
     backoffLogged: false,
     readFailures: 0,
     nextReadAt: 0,
@@ -315,7 +337,9 @@ function noteResolveFailure(sessionId: string, e: TranscriptSyncEntry): void {
     RESOLVE_BACKOFF_BASE_MS * 2 ** (e.resolveFailures - 1),
     RESOLVE_BACKOFF_CAP_MS
   );
-  e.nextResolveAt = Date.now() + delay;
+  // OPEN-25: the jitter fraction breaks lockstep - entries that failed on the
+  // same tick get different deadlines, so the retry load spreads over ticks.
+  e.nextResolveAt = Date.now() + delay + jitterSource() * delay;
   if (delay >= RESOLVE_BACKOFF_CAP_MS && !e.backoffLogged) {
     e.backoffLogged = true;
     console.warn(
@@ -431,7 +455,7 @@ function syncEntry(sessionId: string, e: TranscriptSyncEntry): void {
       // its own reset - and cannot resurrect an exited session, whose entry
       // already emitted. The first version of this gate read
       // `e.lastStatus === undefined`, which can never be true.
-      const effective: CliSessionStatus | null = status ?? (e.statusEmitted ? null : 'waiting');
+      const effective: CliSessionStatus | null = status ?? (e.statusEmitted ? null : 'ready');
       if (effective) {
         try {
           writeStatus(sessionId, effective);
@@ -463,13 +487,13 @@ function syncEntry(sessionId: string, e: TranscriptSyncEntry): void {
     }
   }
 
-  if (!deferred) {
+  if (deferred) {
+    armReadBackoff(e);
+  } else {
     e.lastStatMtimeMs = stat.mtimeMs;
     e.lastStatSize = stat.size;
     e.readFailures = 0;
     e.nextReadAt = 0;
-  } else {
-    armReadBackoff(e);
   }
 }
 
@@ -491,17 +515,19 @@ function tick(): void {
 }
 
 function armReadBackoff(e: TranscriptSyncEntry): void {
-  if (e.nextReadAt <= Date.now()) {
-    e.readFailures += 1;
-    e.nextReadAt = Date.now() + Math.min(
-      RESOLVE_BACKOFF_BASE_MS * 2 ** (e.readFailures - 1),
-      RESOLVE_BACKOFF_CAP_MS
-    );
-  }
+  // No due-time guard: the sole call path (syncEntry's read-failure branch)
+  // only runs once the entry is due, so `e.nextReadAt <= Date.now()` was
+  // always true here (OPEN-198).
+  e.readFailures += 1;
+  e.nextReadAt = Date.now() + Math.min(
+    RESOLVE_BACKOFF_BASE_MS * 2 ** (e.readFailures - 1),
+    RESOLVE_BACKOFF_CAP_MS
+  );
 }
 
 /** @internal Test-only: stop the poller and drop all entries. */
 export function _resetTranscriptSyncForTesting(): void {
+  jitterSource = Math.random;
   if (pollInterval) {
     clearInterval(pollInterval);
     pollInterval = null;

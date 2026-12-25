@@ -5,9 +5,11 @@ const SALT = 'saltysalt';
 const ITERATIONS = 1;
 const KEY_LENGTH = 16;
 const IV = Buffer.alloc(16, ' ');
+/** Chrome's fixed password: every `v10` value, and all there is to try for `v11` without a keyring. */
 const FALLBACK_PASS = 'peanuts';
 
 let cachedKey: Buffer | null = null;
+let cachedFixedKey: Buffer | null = null;
 let keyringError: string | null = null;
 
 /** Bounded so a keyring/D-Bus unlock that can never be answered (headless)
@@ -36,23 +38,30 @@ function trySecretTool(): string | null {
   return null;
 }
 
-function getKey(): Buffer {
-  if (cachedKey) return cachedKey;
-  const pass = trySecretTool() || FALLBACK_PASS;
-  cachedKey = crypto.pbkdf2Sync(pass, SALT, ITERATIONS, KEY_LENGTH, 'sha1');
-  return cachedKey;
+function deriveKey(pass: string): Buffer {
+  return crypto.pbkdf2Sync(pass, SALT, ITERATIONS, KEY_LENGTH, 'sha1');
+}
+
+/** `v11`: the keyring password. */
+function getKeyringKey(): Buffer {
+  return cachedKey ??= deriveKey(trySecretTool() || FALLBACK_PASS);
+}
+
+/** `v10`: Chrome ran without a keyring, so none is asked. */
+function getFixedKey(): Buffer {
+  return cachedFixedKey ??= deriveKey(FALLBACK_PASS);
 }
 
 export function decryptValue(encrypted: Buffer): Buffer {
   if (encrypted.length === 0) return Buffer.alloc(0);
   let payload = encrypted;
   if (encrypted[0] === 0x76 && (encrypted[1] === 0x31) && (encrypted[2] === 0x30 || encrypted[2] === 0x31)) {
-    // v10 or v11 (gnome-keyring marker); both use the same scheme on Linux.
+    // Same cipher for both; the prefix says which password made the key.
     payload = encrypted.subarray(3);
   } else {
     return Buffer.from(encrypted);
   }
-  const key = getKey();
+  const key = encrypted[2] === 0x31 ? getKeyringKey() : getFixedKey();
   const decipher = crypto.createDecipheriv('aes-128-cbc', key, IV);
   return Buffer.concat([decipher.update(payload), decipher.final()]);
 }
@@ -64,5 +73,6 @@ export function getKeyError(): string | null {
 
 export function _resetCache(): void {
   cachedKey = null;
+  cachedFixedKey = null;
   keyringError = null;
 }

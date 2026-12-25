@@ -20,6 +20,7 @@ vi.mock('fs', async (importOriginal) => {
     ...actual,
     $realWriteSync: actual.writeSync,
     writeSync: vi.fn(actual.writeSync),
+    readdirSync: vi.fn(actual.readdirSync),
   };
 });
 
@@ -72,6 +73,17 @@ describe('migrateLegacyUserData', () => {
     expect(fs.readFileSync(path.join(userData, 'indexeddb', 'level'), 'utf8')).toBe('index');
     expect(report.home.errors).toEqual([]);
     expect(report.appData.errors).toEqual([]);
+  });
+
+  it.runIf(process.platform !== 'win32')('keeps the copies private to the user', () => {
+    const root = tmpRoot();
+    const { home, appData, userData, legacyHome } = layout(root);
+    fs.chmodSync(path.join(legacyHome, 'state.json'), 0o644);
+
+    migrateLegacyUserData({ homedir: home, appDataDir: appData, userDataDir: userData });
+
+    expect(fs.statSync(path.join(home, '.finevibe')).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(path.join(home, '.finevibe', 'state.json')).mode & 0o777).toBe(0o600);
   });
 
   it('purges old-prefix browser partitions instead of copying them', () => {
@@ -262,9 +274,14 @@ function readLedgerFile(userData: string): MigrationLedgerRecord[] {
 function ageLedger(userData: string, id: string, ageMs: number): void {
   const file = path.join(userData, '.finevibe-migrations.json');
   const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  raw.migrations.find((r: MigrationLedgerRecord) => r.id === id).completedAt =
-    new Date(Date.now() - ageMs).toISOString();
+  const record = raw.migrations.find((r: MigrationLedgerRecord) => r.id === id);
+  record.completedAt = new Date(Date.now() - ageMs).toISOString();
   fs.writeFileSync(file, JSON.stringify(raw));
+  // The legacy files predate the copy, as they do on a real install.
+  const before = new Date(Date.now() - ageMs - 60_000);
+  for (const rel of fs.readdirSync(record.from, { recursive: true, encoding: 'utf8' })) {
+    fs.utimesSync(path.join(record.from, rel), before, before);
+  }
 }
 
 describe('migration ledger (A3)', () => {
@@ -389,6 +406,46 @@ describe('retireLegacyUserData (A3)', () => {
     expect(log).toHaveLength(1);
     expect(log[0]!.outcome).toBe('removed');
     expect(log[0]!.from).toBe(legacyUserData);
+  });
+
+  it('keeps the legacy tree when the old app wrote to it after the copy', () => {
+    const root = tmpRoot();
+    const { home, appData, userData, legacyUserData } = layout(root);
+    migrateLegacyUserData({ homedir: home, appDataDir: appData, userDataDir: userData });
+    ageLedger(userData, 'appData', GRACE_ELAPSED);
+    write(path.join(legacyUserData, 'indexeddb', 'level'), 'written last week');
+
+    const [entry] = retireLegacyUserData({ userDataDir: userData, appDataDir: appData });
+
+    expect(entry).toMatchObject({ outcome: 'kept', reason: expect.stringContaining('used since the copy') });
+    expect(fs.existsSync(legacyUserData)).toBe(true);
+  });
+
+  it('an unreadable folder fails the copy pass and blocks the deletion', () => {
+    const root = tmpRoot();
+    const { home, appData, userData, legacyUserData } = layout(root);
+    const locked = path.join(legacyUserData, 'indexeddb');
+    const readdir = vi.mocked(fs.readdirSync);
+    const realReaddir = readdir.getMockImplementation()! as (dir: string, opts: unknown) => unknown;
+    const refuse = () => readdir.mockImplementation(((dir: string, opts: unknown) => {
+      if (dir === locked) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return realReaddir(dir, opts);
+    }) as never);
+    const allow = () => readdir.mockImplementation(realReaddir as never);
+
+    refuse();
+    const report = migrateLegacyUserData({ homedir: home, appDataDir: appData, userDataDir: userData });
+    expect(report.appData.errors).toEqual([expect.stringContaining('indexeddb')]);
+    expect(fs.existsSync(path.join(userData, '.finevibe-migrated'))).toBe(false);
+    allow();
+
+    migrateLegacyUserData({ homedir: home, appDataDir: appData, userDataDir: userData });
+    ageLedger(userData, 'appData', GRACE_ELAPSED);
+    refuse();
+    const [entry] = retireLegacyUserData({ userDataDir: userData, appDataDir: appData });
+    allow();
+    expect(entry).toMatchObject({ outcome: 'kept', reason: expect.stringContaining('could not be read') });
+    expect(fs.existsSync(legacyUserData)).toBe(true);
   });
 
   it('second launch is a no-op: no entries, audit log unchanged', () => {

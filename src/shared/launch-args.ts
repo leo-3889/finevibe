@@ -23,6 +23,15 @@
 
 const DELIMITERS = ' \t\n\r';
 
+/**
+ * A first prompt as an argv value the CLI cannot take for something else: a
+ * leading `-` reads as an option (Claude, Codex, Gemini, Pi) and a leading `@`
+ * as a file to attach (Pi). A space in front keeps it text.
+ */
+export function promptArg(prompt: string): string {
+  return /^[-@]/.test(prompt) ? ` ${prompt}` : prompt;
+}
+
 export function tokenizeArgs(input: string): string[] {
   const args: string[] = [];
   let current = '';

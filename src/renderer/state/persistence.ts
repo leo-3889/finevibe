@@ -1,14 +1,12 @@
-import type { BoardColumn, BoardData, PersistedState, Preferences, ProjectRecord, SessionRecord } from '../../shared/types.js';
+import type { BoardColumn, BoardData, PersistedState, Preferences, ProjectFolder, ProjectRecord, SessionRecord } from '../../shared/types.js';
 import { restoreCost } from '../session-cost.js';
 import { restoreContext } from '../session-context.js';
 import { buildKanbanSession } from './session-factory.js';
+import { isResumableHistoryRow, pruneClosedHistoryRows } from './session-archive.js';
 import { normalizeTabGroups } from './tab-group-state.js';
+import { pinProjectTabs } from './layout-state.js';
 import { normalizeLeadReview } from '../../shared/lead-review.js';
 import type { LeadReviewNote } from '../../shared/types.js';
-
-// PA-31 (docs/performance.md growth table "age-prune"): githubLastSeen gains
-// one entry per viewed PR/issue, forever. Drop entries older than 90 days at load.
-const GITHUB_SEEN_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 export function createDefaultBoard(): BoardData {
   const columns: BoardColumn[] = [
@@ -48,6 +46,39 @@ function dropLegacyHostKeys(state: PersistedState): void {
   }
 }
 
+/** Project-folder normalization, shared by load and runtime prune: a
+ * hand-edited or downgraded file (or a runtime folder left behind) may carry
+ * malformed entries, ids naming no project, a project in two folders (first
+ * folder wins) or a folder left with zero members. Drop all of those and
+ * return what is kept; an empty result means the caller deletes the key so no
+ * `projectFolders: []` is ever saved. */
+export function normalizeProjectFolders(raw: unknown, liveProjectIds: Iterable<string>): ProjectFolder[] {
+  if (!Array.isArray(raw)) return [];
+  const live = new Set(liveProjectIds);
+  const seenFolders = new Set<string>();
+  const seenProjects = new Set<string>();
+  const kept: ProjectFolder[] = [];
+  for (const folder of raw) {
+    if (!folder || typeof folder.id !== 'string' || typeof folder.name !== 'string') continue;
+    if (seenFolders.has(folder.id)) continue;
+    seenFolders.add(folder.id);
+    const projectIds: string[] = [];
+    for (const id of Array.isArray(folder.projectIds) ? folder.projectIds : []) {
+      if (typeof id !== 'string' || !live.has(id) || seenProjects.has(id)) continue;
+      seenProjects.add(id);
+      projectIds.push(id);
+    }
+    if (projectIds.length === 0) continue;
+    const entry: ProjectFolder = { id: folder.id, name: folder.name, projectIds };
+    // Only a literal `true` survives; expanded (absent) is the default shape.
+    if ((folder as { collapsed?: unknown }).collapsed === true) entry.collapsed = true;
+    const after = (folder as { afterProjectId?: unknown }).afterProjectId;
+    if (typeof after === 'string' && live.has(after)) entry.afterProjectId = after;
+    kept.push(entry);
+  }
+  return kept;
+}
+
 /** Sub-keys absent from a saved object inherit the default (see hydrateLoadedState). */
 function mergePrefKeys<D extends object>(defaults: D | undefined, saved: Partial<D> | undefined): D | undefined {
   if (!defaults) return undefined;
@@ -59,10 +90,53 @@ function mergePrefKeys<D extends object>(defaults: D | undefined, saved: Partial
 }
 
 /**
+ * Normalize one project's loaded sessionHistory in place: dedupe ids,
+ * default/finalize row states, prune unresumable rows, then apply the OPEN-27
+ * closed-row retention window (newest 50 closed rows; bookmarks and live
+ * rows exempt) so a bloated archive is trimmed at load and the next save
+ * writes a bounded history. Returns true when any row was dropped.
+ */
+function normalizeLoadedHistory(project: ProjectRecord): boolean {
+  let pruned = false;
+  const history = project.sessionHistory;
+  if (!history) return false;
+  const seenIds = new Set<string>();
+  const liveIds = new Set(project.sessions.map((s) => s.id));
+  for (const entry of history) {
+    if (seenIds.has(entry.id)) entry.id = crypto.randomUUID();
+    seenIds.add(entry.id);
+    // Pre-history-on-create entries are closed archives.
+    if (!entry.state) entry.state = 'closed';
+    // An 'active' entry whose live session did not survive the last quit
+    // (crash / hard kill skipped removeSession): finalize it on load.
+    // PA-06: finalizing crash-orphans also makes them cap-eligible —
+    // enforceHistoryCap no longer exempts active rows without a live tab.
+    if (entry.state === 'active' && !liveIds.has(entry.liveSessionId ?? '')) {
+      entry.state = 'closed';
+      entry.closedAt = entry.closedAt ?? new Date().toISOString();
+    }
+  }
+  // Transcript-missing rows cannot be resumed: prune them at load so old
+  // state files do not keep showing dead history entries (shared predicate).
+  const before = history.length;
+  project.sessionHistory = history.filter(isResumableHistoryRow);
+  if (project.sessionHistory.length !== before) pruned = true;
+  // OPEN-27 retention runs after the finalize loop so crash-orphans count
+  // as closed rows.
+  const retained = pruneClosedHistoryRows(project.sessionHistory);
+  if (retained) {
+    project.sessionHistory = retained;
+    pruned = true;
+  }
+  return pruned;
+}
+
+/**
  * Apply forward-compat migrations and runtime priming to a freshly-loaded state.
  * Mutates `state` in place.
  */
-export function hydrateLoadedState(state: PersistedState, defaultPreferences: Preferences): void {
+export function hydrateLoadedState(state: PersistedState, defaultPreferences: Preferences): boolean {
+  let historyPruned = false;
   state.preferences = { ...defaultPreferences, ...state.preferences };
   // The multi-host SSH feature is out of the app (preserved on branch
   // `extract/hosts-standalone`), but a user's existing state.json still carries
@@ -73,12 +147,22 @@ export function hydrateLoadedState(state: PersistedState, defaultPreferences: Pr
   // validated independently below, so a pre-extraction state.json keeps all of
   // its projects and sessions.
   dropLegacyHostKeys(state);
+  const keptFolders = normalizeProjectFolders(state.projectFolders, state.projects.map((p) => p.id));
+  if (keptFolders.length === 0) delete state.projectFolders;
+  else state.projectFolders = keptFolders;
   // Per-key merge: a save written before a new sidebar section existed must
   // inherit its default instead of leaving the key undefined (the shallow
   // spread above replaces the whole object). Same for a partial
   // `activeSessionStatuses`, whose missing sub-key would otherwise read false
   // and silently switch that status row off.
   state.preferences.sidebarViews = mergePrefKeys(defaultPreferences.sidebarViews, state.preferences.sidebarViews);
+  // `ready` split from `waiting` (OPEN-49): new and restored tabs used to be listed
+  // by the `waiting` box, so an older save keeps showing them. The retired `idle`
+  // key is dropped by the merge, which copies known keys only.
+  const savedStatuses = state.preferences.activeSessionStatuses;
+  if (savedStatuses && savedStatuses.ready === undefined && savedStatuses.waiting !== undefined) {
+    savedStatuses.ready = savedStatuses.waiting;
+  }
   state.preferences.activeSessionStatuses = mergePrefKeys(
     defaultPreferences.activeSessionStatuses, state.preferences.activeSessionStatuses,
   );
@@ -92,55 +176,28 @@ export function hydrateLoadedState(state: PersistedState, defaultPreferences: Pr
     }
     delete (state.preferences as { defaultProfileId?: string }).defaultProfileId;
   }
-  // One clock for the whole hydrate: every project shares the PA-31 cutoff.
-  const now = Date.now();
   for (const project of state.projects) {
     // C5R-01: remote-terminal tabs exist only inside a live share — the pane
     // instance is created by share-manager and split-layout skips creating
     // one for this type at hydration, so a resurrected session renders a
     // blank dead-end tab on every restart. Drop it at load; rejoining a
     // share goes through a fresh connection code.
-    project.sessions = project.sessions.filter((s) => s.type !== 'remote-terminal');
+    // Legacy `project-tab` sessions are the same story: the type no longer
+    // exists in SessionType, and split-layout has no pane builder for it.
+    const isDroppedType = (s: SessionRecord): boolean =>
+      s.type === 'remote-terminal' || (s.type as string | undefined) === 'project-tab';
+    const activeWasDropped = project.sessions.some((s) => s.id === project.activeSessionId && isDroppedType(s));
+    project.sessions = project.sessions.filter((s) => !isDroppedType(s));
+    // If the active tab was one of the dropped sessions, repair the pointer:
+    // fall back to the first remaining session, or null when none survive.
+    if (activeWasDropped) project.activeSessionId = project.sessions[0]?.id ?? null;
     for (const session of project.sessions) {
       if (session.cost) restoreCost(session.id, session.cost);
       if (session.contextWindow) restoreContext(session.id, session.contextWindow);
     }
-    if (project.sessionHistory) {
-      const seenIds = new Set<string>();
-      const liveIds = new Set(project.sessions.map((s) => s.id));
-      for (const entry of project.sessionHistory) {
-        if (seenIds.has(entry.id)) entry.id = crypto.randomUUID();
-        seenIds.add(entry.id);
-        // Pre-history-on-create entries are closed archives.
-        if (!entry.state) entry.state = 'closed';
-        // An 'active' entry whose live session did not survive the last quit
-        // (crash / hard kill skipped removeSession): finalize it on load.
-        // PA-06: finalizing crash-orphans also makes them cap-eligible —
-        // enforceHistoryCap no longer exempts active rows without a live tab.
-        if (entry.state === 'active' && !liveIds.has(entry.liveSessionId ?? '')) {
-          entry.state = 'closed';
-          entry.closedAt = entry.closedAt ?? new Date().toISOString();
-        }
-      }
-    }
-    // PA-31: age-prune githubLastSeen (see GITHUB_SEEN_RETENTION_MS). An
-    // unparseable timestamp cannot be aged and is useless to the unread
-    // logic, so drop it too (non-string values guarded; Date.parse never throws).
-    const seen = project.githubLastSeen;
-    if (seen) {
-      const cutoff = now - GITHUB_SEEN_RETENTION_MS;
-      const drop: string[] = [];
-      for (const [key, ts] of Object.entries(seen)) {
-        const time = typeof ts === 'string' ? Date.parse(ts) : NaN;
-        if (Number.isNaN(time) || time < cutoff) drop.push(key);
-      }
-      if (drop.length) {
-        for (const key of drop) delete seen[key];
-        // Drop the empty map so serializeForSave does not write `{}` per project.
-        if (Object.keys(seen).length === 0) delete project.githubLastSeen;
-      }
-    }
+    if (normalizeLoadedHistory(project)) historyPruned = true;
   }
+  return historyPruned;
 }
 
 /**
@@ -179,6 +236,10 @@ export function ensureProjectDefaults(state: PersistedState): void {
       if (!existingKanban) project.sessions.push(kanbanSession);
       project.activeSessionId = kanbanSession.id;
     }
+
+    // Hand-edited/older state.json may carry the pinned tools (overview,
+    // kanban, team) out of order; the strip always shows them first.
+    pinProjectTabs(project);
   }
 }
 
@@ -212,10 +273,17 @@ export const PREDEFINED_CACHE_PERSIST_MAX_SUGGESTIONS = 200;
 export function serializeForSave(state: PersistedState): PersistedState {
   const out: PersistedState = {
     ...state,
-    projects: state.projects.map((p: ProjectRecord) => ({
-      ...p,
-      sessions: p.sessions.map(({ pendingInitialPrompt: _pip, pendingSystemPrompt: _psp, envVars: _env, ...rest }: SessionRecord) => rest as SessionRecord),
-    })),
+    projects: state.projects.map((p: ProjectRecord) => {
+      // OPEN-27: the disk invariant. A long session may close more rows than
+      // the retention window allows; the save keeps only the newest window
+      // (bookmarks and active rows exempt) without mutating live memory.
+      const history = pruneClosedHistoryRows(p.sessionHistory);
+      return {
+        ...p,
+        ...(history ? { sessionHistory: history } : {}),
+        sessions: p.sessions.map(({ pendingInitialPrompt: _pip, pendingSystemPrompt: _psp, envVars: _env, ...rest }: SessionRecord) => rest as SessionRecord),
+      };
+    }),
   };
   const cache = state.team?.predefinedCache;
   if (cache) {

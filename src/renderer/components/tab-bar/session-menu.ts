@@ -12,13 +12,16 @@ import { hideTabContextMenu, setActiveContextMenu, positionMenu } from './menu.j
 import { t } from '../../i18n.js';
 import { defaultSessionName, nextNumberFor, nextSessionNumber, MCP_INSPECTOR_NAME_KEY } from '../../state/session-naming.js';
 import { setPendingPrompt } from '../terminal-pane.js';
-import { resolvePinnedTeamProfile, type TeamChatOpts } from '../../state/team-state.js';
+import { memberMatchesProjectTool, resolvePinnedTeamProfile, type TeamChatOpts } from '../../state/team-state.js';
 import { isPlanModeSupported, resolvePlanModePreference } from '../../state/specialized-sessions.js';
+import { getProjectTool } from '../project-tab/project-tool.js';
 
 export function quickNewSession(): void {
   const project = appState.activeProject;
   if (!project) return;
   (document.activeElement as HTMLElement)?.blur?.();
+  const member = appState.getProjectDefaultPersonaMember(project.id);
+  if (member && appState.startTeamChat(project.id, member)) return;
   appState.addSession(project.id, defaultSessionName(project));
 }
 
@@ -76,8 +79,10 @@ const startTeamChatWithOpts: (
   opts?: TeamChatOpts,
 ) => SessionRecord | undefined = appState.startTeamChat.bind(appState);
 
-export async function promptNewSession(onCreated?: (session: SessionRecord) => void, opts?: { activate?: boolean }): Promise<void> {
-  const project = appState.activeProject;
+export async function promptNewSession(onCreated?: (session: SessionRecord) => void, opts?: { activate?: boolean; projectId?: string }): Promise<void> {
+  const project = opts?.projectId
+    ? appState.projects.find((p) => p.id === opts.projectId)
+    : appState.activeProject;
   if (!project) return;
 
   const sessionNum = nextSessionNumber(project);
@@ -155,6 +160,10 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
 
   const sessionNamePlaceholder = t('tab.newSessionModal.namePlaceholder', { num: sessionNum });
   const teamMembers = appState.team.members;
+  const projectTool = getProjectTool(project.id);
+  const matchingMembers = teamMembers.filter((m) => memberMatchesProjectTool(m, projectTool, appState.profiles));
+  const modalPersonaMembers = matchingMembers.length > 0 ? matchingMembers : teamMembers;
+  const defaultPersona = appState.getProjectDefaultPersonaMember(project.id);
 
   // The provider the dialog opens with (project default → global default →
   // first installed → claude). Computed up front because the plan-mode row
@@ -174,16 +183,16 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
   // The custom-prompt row rides along below it: the user's first message to
   // the persona, delivered at spawn via setPendingPrompt — the persona's
   // system prompt is a separate slot, so no composition is needed.
-  if (teamMembers.length > 0) {
+  if (modalPersonaMembers.length > 0) {
     fields.push(
       {
         label: t('tab.newSessionModal.personaLabel'),
         id: 'persona',
         type: 'select',
-        defaultValue: '',
+        defaultValue: defaultPersona?.id ?? '',
         options: [
           { value: '', label: t('tab.newSessionModal.personaNone') },
-          ...teamMembers.map((m) => ({ value: m.id, label: `${m.name} — ${m.role}` })),
+          ...modalPersonaMembers.map((m) => ({ value: m.id, label: `${m.name} — ${m.role}` })),
         ],
         onSelectChange: (value) => setPersonaFieldPin(value),
       },
@@ -297,10 +306,12 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
     // Persona path: `startTeamChat` resolves the team-chat backend, builds
     // the session with the member's systemPrompt (pendingSystemPrompt) and
     // the modal's name/args/env. Unlike board-card's "task must run"
-    // fallback, the user explicitly picked a persona: a backend that can't
-    // run personas is a hard error, surfaced on the persona row with the
-    // modal still open — never a silent persona-less session.
-    const personaId = values['persona']?.trim();
+    // fallback, the user explicitly picked a persona: a backend of a
+    // team-capable provider that fails to start is a hard error, surfaced on
+    // the persona row with the modal still open - never a silent
+    // persona-less session. Non-team-capable providers are a separate path:
+    // the select is hidden for them and the persona value is ignored below.
+    const personaId = getTeamCapableProviderIds().has(providerId) ? values['persona']?.trim() : '';
     if (personaId) {
       const member = appState.getTeamMemberById(personaId);
       const session = member
@@ -309,13 +320,18 @@ export async function promptNewSession(onCreated?: (session: SessionRecord) => v
             // it at that default keeps the member-derived name
             // ("CMO - Session 2").
             name: name === sessionNamePlaceholder ? undefined : name,
-            args,
+            args: spawnArgs,
             envVars,
           })
         : undefined;
       if (!session) {
         setModalError('persona', t('tab.newSessionModal.personaNotCapable', { name: getProviderDisplayName(providerId) }));
         return;
+      }
+      // A persona selected here that matches the project's coding tool becomes
+      // the project's default persona for subsequent new sessions.
+      if (member && memberMatchesProjectTool(member, projectTool, appState.profiles)) {
+        appState.setProjectDefaultPersona(project.id, member.id);
       }
       project.defaultArgs = keepArgs ? (args || undefined) : undefined;
       project.defaultEnv = keepEnv ? (envVars || undefined) : undefined;

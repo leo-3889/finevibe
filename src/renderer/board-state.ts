@@ -1,6 +1,7 @@
 import { appState } from './state.js';
 import { showBoardNotice } from './board-notice.js';
 import { t } from './i18n.js';
+import { isTagFilterActive, toggleTagFilter } from './board-filter.js';
 import type { BoardTask, BoardColumn, BoardData, ColumnBehavior, ProjectRecord, TagDefinition } from '../shared/types.js';
 
 // C5G-08: growth caps for persisted board data. Entries are written to the
@@ -45,13 +46,17 @@ export function getTaskByCliSessionId(cliSessionId: string): BoardTask | undefin
   return board.tasks.find(t => t.cliSessionId === cliSessionId);
 }
 
-export function addTask(partial: Partial<BoardTask>): BoardTask | undefined {
-  const board = getBoard();
+// OPEN-208: every board mutator takes an optional projectId so a per-pane DOM
+// trigger (a background kanban pane's column menu, task modal, settings gear)
+// mutates THAT pane's project board instead of whichever project happens to be
+// active. Omitted = the active project (the historical behavior).
+export function addTask(partial: Partial<BoardTask>, projectId?: string): BoardTask | undefined {
+  const board = getBoard(projectId);
   if (!board) return undefined;
   // C5G-08: refuse past the persisted-task cap.
   if (board.tasks.length >= MAX_BOARD_TASKS) return undefined;
 
-  const columnId = partial.columnId ?? getColumnByBehavior('inbox')?.id ?? board.columns[0]?.id;
+  const columnId = partial.columnId ?? getColumnByBehavior('inbox', projectId)?.id ?? board.columns[0]?.id;
   if (!columnId) return undefined;
 
   const tasksInColumn = board.tasks.filter(t => t.columnId === columnId);
@@ -145,8 +150,8 @@ export function updateTask(taskId: string, updates: Partial<BoardTask>, projectI
   appState.notifyBoardChanged();
 }
 
-export function deleteTask(taskId: string): void {
-  const board = getBoard();
+export function deleteTask(taskId: string, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   const task = board.tasks.find(t => t.id === taskId);
   if (!task) return;
@@ -203,8 +208,8 @@ export function moveTask(taskId: string, toColumnId: string, toOrder: number, pr
   return true;
 }
 
-export function addColumn(title: string, afterColumnId?: string): BoardColumn | undefined {
-  const board = getBoard();
+export function addColumn(title: string, afterColumnId?: string, projectId?: string): BoardColumn | undefined {
+  const board = getBoard(projectId);
   if (!board) return undefined;
   // C5G-08: refuse past the persisted-column cap.
   if (board.columns.length >= MAX_BOARD_COLUMNS) return undefined;
@@ -233,8 +238,8 @@ export function addColumn(title: string, afterColumnId?: string): BoardColumn | 
   return column;
 }
 
-export function renameColumn(columnId: string, title: string): void {
-  const board = getBoard();
+export function renameColumn(columnId: string, title: string, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   const column = board.columns.find(c => c.id === columnId);
   if (!column) return;
@@ -242,8 +247,8 @@ export function renameColumn(columnId: string, title: string): void {
   appState.notifyBoardChanged();
 }
 
-export function deleteColumn(columnId: string): void {
-  const board = getBoard();
+export function deleteColumn(columnId: string, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
 
   const column = board.columns.find(c => c.id === columnId);
@@ -256,7 +261,7 @@ export function deleteColumn(columnId: string): void {
   if (column.behavior !== 'none') return;
 
   // Move orphaned tasks to inbox column
-  const inboxCol = getColumnByBehavior('inbox') ?? board.columns.find(c => c.id !== columnId)!;
+  const inboxCol = getColumnByBehavior('inbox', projectId) ?? board.columns.find(c => c.id !== columnId)!;
   const orphanedTasks = board.tasks.filter(t => t.columnId === columnId);
   const maxInboxOrder = board.tasks
     .filter(t => t.columnId === inboxCol.id)
@@ -273,8 +278,8 @@ export function deleteColumn(columnId: string): void {
   appState.notifyBoardChanged();
 }
 
-export function reorderColumns(columnIds: string[]): void {
-  const board = getBoard();
+export function reorderColumns(columnIds: string[], projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   for (let i = 0; i < columnIds.length; i++) {
     const col = board.columns.find(c => c.id === columnIds[i]);
@@ -285,17 +290,21 @@ export function reorderColumns(columnIds: string[]): void {
 
 export const TAG_COLORS = ['blue', 'green', 'amber', 'red', 'purple', 'cyan', 'pink', 'gray'];
 
-export function addTag(name: string, color?: string): TagDefinition | undefined {
-  const board = getBoard();
+export function addTag(name: string, color?: string, projectId?: string): TagDefinition | undefined {
+  const board = getBoard(projectId);
   if (!board) return undefined;
   if (!board.tags) board.tags = [];
 
   const normalized = name.toLowerCase().trim();
-  if (board.tags.some(t => t.name === normalized)) return board.tags.find(t => t.name === normalized);
+  const known = board.tags.find(tag => tag.name === normalized);
+  if (known) return known;
 
   // C5G-08: refuse new tags past the cap; a duplicate of an existing tag is
   // always allowed (resolved above) and does not grow the list.
-  if (board.tags.length >= MAX_BOARD_TAGS) return undefined;
+  if (board.tags.length >= MAX_BOARD_TAGS) {
+    showBoardNotice(t('board.tagLimit', { max: MAX_BOARD_TAGS }));
+    return undefined;
+  }
 
   const tagColor = color ?? TAG_COLORS[board.tags.length % TAG_COLORS.length];
   const tag: TagDefinition = { name: normalized, color: tagColor };
@@ -304,8 +313,8 @@ export function addTag(name: string, color?: string): TagDefinition | undefined 
   return tag;
 }
 
-export function removeTag(name: string): void {
-  const board = getBoard();
+export function removeTag(name: string, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board || !board.tags) return;
 
   const normalized = name.toLowerCase().trim();
@@ -315,11 +324,16 @@ export function removeTag(name: string): void {
       task.tags = task.tags.filter(t => t !== normalized);
     }
   }
+  // OPEN-181: a tag filter for a now-deleted tag can never match again; drop it
+  // so the "N/M tasks" indicator and the inactive-pill styling clear.
+  if (isTagFilterActive(normalized)) {
+    toggleTagFilter(normalized);
+  }
   appState.notifyBoardChanged();
 }
 
-export function updateTagColor(name: string, color: string): void {
-  const board = getBoard();
+export function updateTagColor(name: string, color: string, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board || !board.tags) return;
 
   const normalized = name.toLowerCase().trim();
@@ -330,8 +344,8 @@ export function updateTagColor(name: string, color: string): void {
   }
 }
 
-export function addTagToTask(taskId: string, tagName: string): void {
-  const board = getBoard();
+export function addTagToTask(taskId: string, tagName: string, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   const task = board.tasks.find(t => t.id === taskId);
   if (!task) return;
@@ -339,8 +353,11 @@ export function addTagToTask(taskId: string, tagName: string): void {
   const normalized = tagName.toLowerCase().trim();
   if (!normalized) return;
 
-  // Auto-create the tag in the palette if it doesn't exist
-  addTag(normalized);
+  // Auto-create the tag in the palette if it doesn't exist. OPEN-194: check the
+  // result — a refused addTag (palette at MAX_BOARD_TAGS) must not leave the
+  // task pointing at a tag that is not in the palette (uncolorable, unfilterable).
+  const tag = addTag(normalized, undefined, projectId);
+  if (!tag) return;
 
   if (!task.tags) task.tags = [];
   if (task.tags.includes(normalized)) return;
@@ -349,8 +366,8 @@ export function addTagToTask(taskId: string, tagName: string): void {
   appState.notifyBoardChanged();
 }
 
-export function removeTagFromTask(taskId: string, tagName: string): void {
-  const board = getBoard();
+export function removeTagFromTask(taskId: string, tagName: string, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   const task = board.tasks.find(t => t.id === taskId);
   if (!task || !task.tags) return;
@@ -361,14 +378,14 @@ export function removeTagFromTask(taskId: string, tagName: string): void {
   appState.notifyBoardChanged();
 }
 
-export function getTagColor(tagName: string): string {
-  const board = getBoard();
+export function getTagColor(tagName: string, projectId?: string): string {
+  const board = getBoard(projectId);
   const tag = board?.tags?.find(t => t.name === tagName);
   return tag?.color ?? 'gray';
 }
 
-export function getTagCount(tagName: string): number {
-  const board = getBoard();
+export function getTagCount(tagName: string, projectId?: string): number {
+  const board = getBoard(projectId);
   if (!board) return 0;
   return board.tasks.filter(t => t.tags?.includes(tagName)).length;
 }

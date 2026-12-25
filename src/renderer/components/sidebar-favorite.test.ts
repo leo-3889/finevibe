@@ -31,7 +31,7 @@ vi.mock('./hover-card.js', () => ({ attachHoverCard: vi.fn() }));
 vi.mock('./git-panel.js', () => ({ mountGitPanel: vi.fn(), closeGitPanel: vi.fn() }));
 vi.mock('./project-settings.js', () => ({ promptProjectSettings: vi.fn() }));
 vi.mock('../session-unread.js', () => ({ hasUnreadInProject: vi.fn(() => false), onChange: vi.fn() }));
-vi.mock('../session-activity.js', () => ({ onChange: vi.fn(), STATUS_GLYPH: {}, getStatus: vi.fn(() => 'idle') }));
+vi.mock('../session-activity.js', () => ({ onChange: vi.fn(), STATUS_GLYPH: {}, getStatus: vi.fn(() => 'stopped') }));
 vi.mock('../git-status.js', () => ({ gitChangeCount: vi.fn(() => null), onChange: vi.fn() }));
 vi.mock('../discussions-badge.js', () => ({
   init: vi.fn(),
@@ -165,6 +165,7 @@ describe('project favorite toggle', () => {
 
   it('persists the flag through the store path (serializeForSave → store.save)', async () => {
     const { appState, save } = await setup();
+    await appState.load(); // nothing is written before the saved state was read
     const p = appState.addProject('P', '/p');
     appState.setActiveProject(null);
 

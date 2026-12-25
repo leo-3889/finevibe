@@ -34,6 +34,7 @@ interface FakeMember {
 }
 
 let activeProjectVal: Record<string, unknown> | null = null;
+let projectsVal: Array<Record<string, unknown>> = [];
 let teamMembersVal: FakeMember[] = [];
 let profilesVal: Array<{ id: string; name: string; providerId: string }> = [];
 let prefsVal: Record<string, unknown> = {};
@@ -45,16 +46,31 @@ const startTeamChat = vi.fn((): FakeSession => ({ id: 's-team', name: 'CMO - Ses
 const getTeamMemberById = vi.fn((id: string): FakeMember | undefined =>
   teamMembersVal.find((m) => m.id === id),
 );
+const getProjectDefaultPersonaMember = vi.fn((projectId: string): FakeMember | undefined => {
+  const p = projectsVal.find((x) => x.id === projectId);
+  const id = p?.['defaultPersonaId'];
+  if (typeof id !== 'string') return undefined;
+  return teamMembersVal.find((m) => m.id === id);
+});
+const setProjectDefaultPersona = vi.fn((projectId: string, personaId: string | undefined) => {
+  const p = projectsVal.find((x) => x.id === projectId);
+  if (!p) return;
+  if (personaId) p['defaultPersonaId'] = personaId;
+  else delete p['defaultPersonaId'];
+});
 
 vi.mock('../../state.js', () => ({
   appState: {
     get activeProject() { return activeProjectVal; },
+    get projects() { return projectsVal; },
     get team() { return { members: teamMembersVal }; },
     get profiles() { return profilesVal; },
     get preferences() { return prefsVal; },
     addSession,
     startTeamChat,
     getTeamMemberById,
+    getProjectDefaultPersonaMember,
+    setProjectDefaultPersona,
     toggleSwarm,
     addMcpInspectorSession,
   },
@@ -62,6 +78,7 @@ vi.mock('../../state.js', () => ({
 
 const providerMetas = [
   { id: 'claude', displayName: 'Claude', capabilities: { profiles: true, systemPromptInjection: true, planModeArg: '--permission-mode plan' } },
+  { id: 'codex', displayName: 'Codex', capabilities: { profiles: true, systemPromptInjection: true } },
   { id: 'gemini', displayName: 'Gemini', capabilities: { profiles: false, systemPromptInjection: false } },
   { id: 'pi', displayName: 'Pi', capabilities: { profiles: false, systemPromptInjection: false } },
 ];
@@ -117,7 +134,7 @@ vi.mock('../modal.js', async (importOriginal) => {
 // session-menu pulls appState/modal DOM handles at import time and every
 // vi.mock above must be hoisted first — a static import cannot order itself
 // after the mock + jsdom skeleton setup (repo's jsdom test pattern).
-const { promptNewSession } = await import('./session-menu.js');
+const { promptNewSession, quickNewSession } = await import('./session-menu.js');
 const { closeModal } = await import('../modal.js');
 const { setPendingPrompt } = await import('../terminal-pane.js');
 
@@ -176,6 +193,7 @@ beforeEach(async () => {
   profilesVal = [];
   prefsVal = {};
   activeProjectVal = makeProject();
+  projectsVal = [activeProjectVal];
   addSession.mockReturnValue({ id: 's-plain', name: 'plain' });
   startTeamChat.mockReturnValue({ id: 's-team', name: 'CMO - Session 1' });
 });
@@ -380,11 +398,130 @@ describe('New Session modal persona/prompt rows', () => {
 
     const persona = field('persona')!;
     persona.onSelectChange!('m1');
-    const providerWrapper = document.getElementById('modal-provider')!.closest('.modal-field')!;
+    const providerWrapper = document.getElementById('modal-provider')!.closest<HTMLElement>('.modal-field')!;
     expect(providerWrapper.title).toBe('CMO is pinned to Claude; the pinned backend wins at launch.');
 
     persona.onSelectChange!('');
     expect(providerWrapper.title).toBe('');
+  });
+
+  it('preselects the project default persona and offers only members matching the project tool', async () => {
+    teamCapableVal = new Set(['claude', 'codex']);
+    profilesVal = [{ id: 'prof-codex', name: 'Codex Work', providerId: 'codex' }];
+    teamMembersVal = [
+      makeMember(),
+      makeMember({ id: 'm2', name: 'CEO', role: 'Strategy' }),
+      makeMember({ id: 'm3', name: 'Pinned', role: 'Codex', profileId: 'prof-codex' }),
+    ];
+    projectsVal[0]['defaultPersonaId'] = 'm2';
+    await promptNewSession();
+
+    const persona = field('persona')!;
+    expect(persona.defaultValue).toBe('m2');
+    expect(persona.options).toEqual([
+      { value: '', label: 'None' },
+      { value: 'm1', label: 'CMO — Marketing' },
+      { value: 'm2', label: 'CEO — Strategy' },
+    ]);
+  });
+
+  it('no member matches the project tool: offers all members and a pinned pick launches without saving the default', async () => {
+    teamCapableVal = new Set(['claude', 'codex']);
+    profilesVal = [{ id: 'prof-codex', name: 'Codex Work', providerId: 'codex' }];
+    teamMembersVal = [
+      makeMember({ id: 'm1', name: 'Alpha', role: 'Codex A', profileId: 'prof-codex' }),
+      makeMember({ id: 'm2', name: 'Beta', role: 'Codex B', profileId: 'prof-codex' }),
+    ];
+    await promptNewSession();
+
+    const persona = field('persona')!;
+    // Zero matches falls back to the full member list (the pinned members run
+    // on codex, the project tool is claude).
+    expect(persona.options).toEqual([
+      { value: '', label: 'None' },
+      { value: 'm1', label: `Alpha \u2014 Codex A` },
+      { value: 'm2', label: `Beta \u2014 Codex B` },
+    ]);
+
+    await confirmWith({ persona: 'm1' });
+
+    expect(startTeamChat).toHaveBeenCalledWith('p1', teamMembersVal[0], 'claude', expect.anything());
+    // A non-matching (pinned) pick never becomes the project default persona.
+    expect(setProjectDefaultPersona).not.toHaveBeenCalled();
+  });
+
+  it('saving a matching persona makes it the project default persona', async () => {
+    teamMembersVal = [makeMember()];
+    await promptNewSession();
+
+    await confirmWith({ persona: 'm1' });
+
+    expect(setProjectDefaultPersona).toHaveBeenCalledWith('p1', 'm1');
+    expect(projectsVal[0]['defaultPersonaId']).toBe('m1');
+  });
+
+  it('selecting None leaves the stored project default unchanged', async () => {
+    teamMembersVal = [makeMember()];
+    projectsVal[0]['defaultPersonaId'] = 'm1';
+    await promptNewSession();
+
+    await confirmWith({ persona: '' });
+
+    expect(setProjectDefaultPersona).not.toHaveBeenCalled();
+    expect(projectsVal[0]['defaultPersonaId']).toBe('m1');
+    expect(addSession).toHaveBeenCalled();
+  });
+
+  it('a persona selected for a non-team-capable provider is ignored even when preselected', async () => {
+    teamMembersVal = [makeMember()];
+    projectsVal[0]['defaultPersonaId'] = 'm1';
+    await promptNewSession();
+
+    await confirmWith({ provider: 'pi', persona: 'm1' });
+
+    expect(startTeamChat).not.toHaveBeenCalled();
+    expect(setProjectDefaultPersona).not.toHaveBeenCalled();
+    expect(addSession).toHaveBeenCalledWith('p1', 'Session 1', undefined, 'pi', undefined, undefined, undefined);
+  });
+
+  it('persona + plan mode forwards the plan flag in the spawn args', async () => {
+    teamMembersVal = [makeMember()];
+    await promptNewSession();
+
+    await confirmWith({
+      persona: 'm1',
+      'session-args': '--model sonnet',
+      'plan-mode': 'true',
+    });
+
+    expect(startTeamChat).toHaveBeenCalledWith('p1', teamMembersVal[0], 'claude', {
+      name: undefined,
+      args: '--model sonnet --permission-mode plan',
+      envVars: undefined,
+    });
+  });
+});
+
+describe('quickNewSession project default persona', () => {
+  it('starts team chat for the project default persona', () => {
+    teamMembersVal = [makeMember()];
+    projectsVal[0]['defaultPersonaId'] = 'm1';
+
+    quickNewSession();
+
+    expect(startTeamChat).toHaveBeenCalledWith('p1', teamMembersVal[0]);
+    expect(addSession).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a plain session when team chat cannot start', () => {
+    teamMembersVal = [makeMember()];
+    projectsVal[0]['defaultPersonaId'] = 'm1';
+    startTeamChat.mockReturnValue(undefined as unknown as FakeSession);
+
+    quickNewSession();
+
+    expect(startTeamChat).toHaveBeenCalledWith('p1', teamMembersVal[0]);
+    expect(addSession).toHaveBeenCalledWith('p1', expect.any(String));
   });
 });
 
@@ -467,7 +604,7 @@ describe('"More" menu', () => {
     activeProjectVal = { id: 'p1', name: 'P', path: '/p', sessions: [], layout: { mode: 'grid' } };
     const { showMoreMenu } = await import('./session-menu.js');
     showMoreMenu(10, 20);
-    const menu = document.querySelector('.tab-context-menu')!;
+    const menu = document.querySelector<HTMLElement>('.tab-context-menu')!;
     expect(menu.style.left).toBe('10px');
     expect(menu.style.top).toBe('20px');
     const items = [...menu.querySelectorAll('.tab-context-menu-item')].map((i) => i.textContent);
@@ -497,7 +634,7 @@ describe('"More" menu', () => {
     showMoreMenu(0, 0);
     const items2 = document.querySelectorAll('.tab-context-menu-item');
     items2[2].dispatchEvent(new Event('click', { bubbles: true }));
-    const joinMock = (await import('../join-dialog.js')) as { showJoinDialog: ReturnType<typeof vi.fn> };
+    const joinMock = (await import('../join-dialog.js')) as unknown as { showJoinDialog: ReturnType<typeof vi.fn> };
     expect(joinMock.showJoinDialog).toHaveBeenCalled();
   });
 });

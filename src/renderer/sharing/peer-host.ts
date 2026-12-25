@@ -25,9 +25,16 @@ interface HostPeer {
   tornDown: boolean;
   disconnectedCbs: EventCallback[];
   disconnectFired: boolean;
-  // C3RP-03: payloads queued behind a saturated SCTP send buffer.
-  pending: string[];
+  // C3RP-03: payloads queued behind a saturated SCTP send buffer. Each
+  // piece carries its exact UTF-8 byte size (computed once by the chunker)
+  // so accounting never re-encodes a queued piece.
+  pending: PendingPiece[];
   pendingBytes: number;
+}
+
+interface PendingPiece {
+  text: string;
+  bytes: number;
 }
 
 const hostPeers = new Map<string, HostPeer>();
@@ -65,9 +72,12 @@ function utf8ByteLength(s: string): number {
 }
 
 // Split a payload into pieces whose UTF-8 byte size stays under `budget`,
-// never cutting a surrogate pair in half.
-function chunkByUtf8Bytes(payload: string, budget: number): string[] {
-  const chunks: string[] = [];
+// never cutting a surrogate pair in half. Each piece carries its exact
+// UTF-8 byte size (the per-code-unit accounting below matches TextEncoder:
+// 1/2/3 bytes, surrogate pairs 4), so downstream accounting can carry it
+// instead of re-encoding the piece (share-path redundant-encode cut).
+function chunkByUtf8Bytes(payload: string, budget: number): PendingPiece[] {
+  const chunks: PendingPiece[] = [];
   let start = 0;
   let bytes = 0;
   for (let i = 0; i < payload.length; i++) {
@@ -82,14 +92,14 @@ function chunkByUtf8Bytes(payload: string, budget: number): string[] {
     else if (code <= 0x7ff) size = 2;
     else size = 3;
     if (bytes + size > budget) {
-      chunks.push(payload.slice(start, i));
+      chunks.push({ text: payload.slice(start, i), bytes });
       start = i;
       bytes = 0;
     }
     if (isPair) i++;
     bytes += size;
   }
-  if (start < payload.length) chunks.push(payload.slice(start));
+  if (start < payload.length) chunks.push({ text: payload.slice(start), bytes });
   return chunks;
 }
 
@@ -110,11 +120,13 @@ export interface ShareHandle {
 function queueData(peer: HostPeer, payload: string): void {
   for (const piece of chunkByUtf8Bytes(payload, DATA_CHUNK_BUDGET)) {
     peer.pending.push(piece);
-    peer.pendingBytes += utf8ByteLength(piece);
+    peer.pendingBytes += piece.bytes;
   }
   if (peer.mode === 'readonly') {
     while (peer.pendingBytes > MAX_PENDING_BYTES && peer.pending.length > 1) {
-      peer.pendingBytes -= utf8ByteLength(peer.pending.shift()!);
+      // Pair the carried size with the very piece being shifted out: the
+      // shed subtracts the shifted piece's own size, nothing else.
+      peer.pendingBytes -= peer.pending.shift()!.bytes;
     }
   }
 }
@@ -131,12 +143,12 @@ function drainPending(peer: HostPeer): boolean {
     let take = 0;
     let bytes = 0;
     while (take < peer.pending.length) {
-      const size = utf8ByteLength(peer.pending[take]);
+      const size = peer.pending[take].bytes;
       if (take > 0 && bytes + size > DATA_CHUNK_BUDGET) break;
       bytes += size;
       take++;
     }
-    const payload = peer.pending.slice(0, take).join('');
+    const payload = peer.pending.slice(0, take).map((p) => p.text).join('');
     peer.pending.splice(0, take);
     peer.pendingBytes -= bytes;
     try {
@@ -192,7 +204,7 @@ export function startShare(sessionId: string, mode: ShareMode, passphrase: strin
   dc.onbufferedamountlow = () => drainPending(hostPeer);
 
   // Returns false when the data channel rejects the session frames: the
-  // caller must then not mark the peer connected (C3RP-04).
+  // peer is then never marked connected (C3RP-04).
   const sendInitAndStartKeepalive = (): boolean => {
     const scrollback = serializeAddon.serialize();
     const { cols, rows } = instance.terminal;
@@ -233,6 +245,9 @@ export function startShare(sessionId: string, mode: ShareMode, passphrase: strin
       sendMessage(dc, { type: 'ping' });
     }, KEEPALIVE_INTERVAL);
 
+    // Before the callbacks: the share dialog closes itself in one, and a
+    // dialog that closes on a share which is not connected ends that share.
+    hostPeer.connected = true;
     for (const cb of connectedCbs) cb();
     return true;
   };
@@ -280,11 +295,7 @@ export function startShare(sessionId: string, mode: ShareMode, passphrase: strin
           // C3RP-04: only mark connected once the session frames made it
           // out — a throwing dc.send must not leave a "connected" peer
           // with no keepalive whose every PTY chunk then throws.
-          if (sendInitAndStartKeepalive()) {
-            hostPeer.connected = true;
-          } else {
-            teardown(hostPeer);
-          }
+          if (!sendInitAndStartKeepalive()) teardown(hostPeer);
         } else {
           sendMessage(dc, { type: 'auth-result', ok: false, reason: 'Passphrase mismatch' });
           for (const cb of authFailedCbs) cb('Passphrase mismatch');
@@ -456,6 +467,16 @@ function teardown(peer: HostPeer): void {
       for (const cb of peer.disconnectedCbs) cb();
     }
   }
+}
+
+// Test-only view of one peer's pending queue (carried sizes included) so
+// tests can pin carried size === utf8ByteLength(piece) on every branch.
+export function _pendingForTesting(
+  sessionId: string
+): { pieces: PendingPiece[]; pendingBytes: number } | null {
+  const peer = hostPeers.get(sessionId);
+  if (!peer) return null;
+  return { pieces: peer.pending.map((p) => ({ ...p })), pendingBytes: peer.pendingBytes };
 }
 
 export function _resetForTesting(): void {

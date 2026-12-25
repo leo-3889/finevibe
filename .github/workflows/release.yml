@@ -88,8 +88,40 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Run tests
-        run: npm test
+      # Test gates shared by the release leg and the artifacts_only dev-build leg
+      # (docs/testing.md, docs/release.md): every gate below runs before any bump,
+      # tag, changelog or matrix build, and every gate still runs for both the
+      # release and dev-build legs; artifacts_only skips only the release-only
+      # steps - the bump/changelog/commit/tag/push steps and the publish jobs.
+      - name: Doc pointer and index check
+        run: npm run docs:check
+
+      - name: Build and verify icon masters
+        # Same gate as ci.yml: build compiles the app and `npm run icons`
+        # regenerates the tracked build/ masters; a stale committed master fails
+        # before the bump/tag and before dev-build artifacts.
+        run: npm run build && npm run icons && git diff --exit-code -- build/
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Rebuild better-sqlite3 for the Node ABI
+        # `npm ci` postinstall puts better-sqlite3 on the Electron ABI; vitest
+        # runs on plain Node and would self-skip the chrome-import suites unless
+        # the binding is rebuilt for the runner's Node ABI (same gate as ci.yml).
+        run: npm rebuild better-sqlite3
+
+      - name: Run tests and coverage floor
+        # test:coverage is the unit suite plus the v8 floor; one run instead of
+        # separate npm test + coverage on the gate leg.
+        run: npm run test:coverage
+
+      # Release/dev-build gate (docs/testing.md): the contained Docker E2E must
+      # pass before the version bump/tag and before any artifacts - both a
+      # release and the artifacts_only dev build run this gate. Runs on the
+      # ubuntu runner that has Docker available.
+      - name: Contained E2E
+        run: npm run test:e2e:docker
 
       - name: Bump version
         if: inputs.artifacts_only != true
@@ -412,7 +444,10 @@ jobs:
 
   build-linux:
     needs: [prepare]
-    runs-on: ubuntu-latest
+    # Pinned: node-pty is compiled here, and a newer image would link it against
+    # a glibc that Ubuntu 22.04 and Debian 12 do not have. electron-builder's
+    # AppImage tools also fail to run on Ubuntu 26.04 (now ubuntu-latest).
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -440,30 +475,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Rebuild better-sqlite3 for the Node ABI
-        # Row 61: `npm ci` postinstall runs `electron-builder install-app-deps`,
-        # which puts better-sqlite3 on the ELECTRON ABI (NODE_MODULE_VERSION
-        # 145 for Electron 41). vitest runs on plain Node (137), where the
-        # binding throws ERR_DLOPEN_FAILED and the chrome-import
-        # cookies/importer suites skip themselves, so this leg would ship its
-        # deb/AppImage without the cookie reader ever being exercised.
-        # prebuild-install fetches the prebuild for the running Node instead.
-        run: npm rebuild better-sqlite3
-
-      - name: Run tests
-        run: npm test
-
-      - name: Restore the Electron ABI build
-        # electron-builder's own packager rebuild (npmRebuild defaults on —
-        # app-builder-lib packager.js installAppDependencies) does NOT undo the
-        # step above: @electron/rebuild skips any module whose
-        # build/Release/.forge-meta already names the Electron ABI, so the
-        # Node-ABI binding would be packaged into the app and every user's
-        # `require('better-sqlite3')` would fail. Clearing the marker first
-        # makes install-app-deps re-fetch the Electron prebuild.
-        run: |
-          rm -f node_modules/better-sqlite3/build/Release/.forge-meta
-          npx electron-builder install-app-deps
+      # No unit suite here: `prepare` already ran it on the same OS image and
+      # commit content, and this job needs it. Without a Node-ABI rebuild,
+      # better-sqlite3 stays on the Electron ABI that postinstall gave it.
+      # postinstall only warns when that step fails, so run it again here,
+      # where a failure stops the job.
+      - name: Build native modules for the Electron ABI
+        run: npx electron-builder install-app-deps
 
       - name: Build
         # P1-8: `--publish never` — builds must not race the shared tag;
@@ -497,6 +515,16 @@ jobs:
             exit 1
           fi
           head -c 4 "$app_image" | grep -q "$(printf '\177ELF')"
+          # The start script inside must be ours: the one electron-builder
+          # generates cannot start the app on Ubuntu 24.04 and later.
+          chmod +x "$app_image"
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$app_image" --appimage-extract AppRun > /dev/null)
+          cmp "$RUNNER_TEMP/squashfs-root/AppRun" scripts/linux/AppRun
+          test -x "$RUNNER_TEMP/squashfs-root/AppRun"
+          depends=$(dpkg-deb -f out/*.deb Depends)
+          for lib in libnss3 libgbm1 libasound2; do
+            grep -q "$lib" <<<"$depends" || { echo "::error::deb Depends lacks $lib: $depends"; exit 1; }
+          done
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -509,6 +537,33 @@ jobs:
             # inline (app-builder-lib targets/appimage/appImageUtil.js) and
             # fpm (deb) emits none, so the glob matched nothing.
             out/*.yml
+
+  start-linux:
+    # A real Ubuntu host: this is where the sandbox, the AppArmor profile the
+    # deb installs and the AppImage mount are all in play.
+    needs: [prepare, build-linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: out
+
+      - name: Start both packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb ./out/*.deb
+          scripts/linux/start-check.sh finevibe
+          chmod +x out/*.AppImage
+          scripts/linux/start-check.sh "$PWD"/out/FineVibe-*-linux-x86_64.AppImage
 
   build-windows:
     needs: [prepare]
@@ -728,11 +783,11 @@ jobs:
   # this job aggregates them, ships SHA256SUMS.txt next to the
   # binaries (P1-9), and creates the release exactly once.
   publish:
-    needs: [prepare, build, build-linux, build-windows]
+    needs: [prepare, build, build-linux, start-linux, build-windows]
     # `!cancelled()` + an explicit result check is what lets this run when the mac
     # job was deliberately SKIPPED (inputs.apple false) while still refusing to
     # publish a half-built release when that job FAILED.
-    if: ${{ !cancelled() && inputs.artifacts_only != true && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.artifacts_only != true && needs.start-linux.result == 'success' && needs.build-windows.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -787,8 +842,8 @@ jobs:
             "${ASSETS[@]}"
 
   publish-npm:
-    needs: [prepare, build, build-linux, build-windows]
-    if: ${{ !cancelled() && inputs.artifacts_only != true && inputs.publish_npm && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    needs: [prepare, build, build-linux, start-linux, build-windows]
+    if: ${{ !cancelled() && inputs.artifacts_only != true && inputs.publish_npm && needs.start-linux.result == 'success' && needs.build-windows.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     # P2-6: npm provenance mints a signed attestation from the runner's
     # OIDC identity — the registry publishes who built the tarball, so

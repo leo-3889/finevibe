@@ -1,20 +1,48 @@
 # Hooks & Session State Map
 
-> **Read this when** installing, changing, or debugging Claude Code hook integrations, session status mapping, Stop resolution, or the inspector event timeline.
+> **Read this when** installing, changing, or debugging Claude Code hook integrations, session status mapping,
+> Stop resolution, or the inspector event timeline.
 >
 > **Key facts**
-> - Treat this file as the payload contract: field names come from the Claude hooks reference, and an invented field name renders a blank timeline row forever; recheck against CLI docs on every hook change.
-> - Hook installation is version-gated (`claude-hook-versions.ts`): events older than the installed binary are dropped, and an undetectable version installs nothing.
-> - `PostToolUse` fires only on success; failed tools fire `PostToolUseFailure`, and calls rejected before execution fire neither.
-> - A `Stop` is not always a completion: `stop_status_writer.py` holds `working` for in-flight `subagent`/`teammate`/`workflow` background tasks, and an empty `background_tasks` array is not proof of idle; the renderer's 10-min `STOP_FALLBACK_MS` backstop is the only guarantee of eventual completion.
-> - Smart transitions in `session-activity.ts`: completed is sticky, stale `working` hooks are ignored while the `interrupted` latch is set, and any non-`working` hook clears it.
-> - Generated hook commands carry the `# finevibe-hook` marker so reinstallation is idempotent and never touches user hooks; every Python hook reads stdin as UTF-8 (`-X utf8`, `sys.stdin.reconfigure` guard).
-> - Delivery timing constants live in `src/main/hook-status.ts`: 150 ms push debounce, 30 s safety-net sweep, 2 s dead-watcher poll, 15 s remote sidecar lane; the status path pins no tighter ceiling.
-> - Never install `WorktreeCreate` or `UserPromptExpansion` — they replace CLI behavior (path replacement / prompt rewriting) rather than observing it.
-> - `INSPECTOR_FIELDS` in `claude-cli.ts` is compile-error-checked against `InspectorEvent` so the copied field list can't drift; strings are truncated at 2000 chars.
-> - StatusLine consent binds to the exact foreign command, not the dir; `recordDirConsent` is the only write site for `statusLineConsentByDir`, and consent is main-owned state the renderer persist load must graft rather than erase.
+> - Treat this file as the payload contract: field names come from the Claude hooks reference, and an invented
+> field name renders a blank timeline row forever; recheck against CLI docs on every hook change.
+> - Hook installation is version-gated (`claude-hook-versions.ts`): events older than the installed binary are
+> dropped, and an undetectable version installs nothing.
+> - `PostToolUse` fires only on success; failed tools fire `PostToolUseFailure`, and calls rejected before
+> execution fire neither.
+> - A `Stop` is not always a completion: `stop_status_writer.py` holds `working` for in-flight
+> `subagent`/`teammate`/`workflow` background tasks, and an empty `background_tasks` array is not proof of
+> idle; the renderer's 10-min `STOP_FALLBACK_MS` backstop is the only guarantee of eventual completion.
+> - Smart transitions in `session-activity.ts`: completed is sticky, stale `working` hooks are ignored while
+> the `interrupted` latch is set, and any non-`working` hook clears it.
+> - Generated hook commands carry the `# finevibe-hook` marker so reinstallation is idempotent and never
+> touches user hooks; every Python hook reads stdin as UTF-8 (`-X utf8`, `sys.stdin.reconfigure` guard).
+> - Delivery timing constants live in `src/main/hook-status.ts`: 150 ms push debounce, 30 s safety-net sweep,
+> 2 s dead-watcher poll; the status path pins no tighter ceiling.
+> - Never install `WorktreeCreate` or `UserPromptExpansion` — they replace CLI behavior (path replacement /
+> prompt rewriting) rather than observing it.
+> - `INSPECTOR_FIELDS` in `claude-cli.ts` is compile-error-checked against `InspectorEvent` so the copied
+> field list can't drift; strings are truncated at 2000 chars.
+> - StatusLine consent is recorded per config dir and holds only for the exact foreign command it was given for; `recordDirConsent` is the only write
+> site for `statusLineConsentByDir`, and consent is main-owned state the renderer persist load must graft
+> rather than erase.
 
-The Claude payload and installation details below were verified against Claude Code **2.1.238**. Recheck them for newer CLI versions. The cross-provider lifecycle contract lives in [session lifecycle](docs/session-lifecycle.md). The per-event payload schemas below come
+**Sections**
+- [Scope](#scope)
+- [25 Hook Events (9 core + 16 inspector-only)](#25-hook-events-9-core--16-inspector-only)
+- [Session State Machine](#session-state-machine)
+- [Stop resolution](#stop-resolution)
+- [Smart Transition Rules (`session-activity.ts`)](#smart-transition-rules-session-activityts)
+- [How It Works End-to-End](#how-it-works-end-to-end)
+- [Files Written into STATUS_DIR](#files-written-into-statusdir)
+- [Inspector-Only Hook Events (16 additional)](#inspector-only-hook-events-16-additional)
+- [Inspector Payload Fields](#inspector-payload-fields)
+- [Validation (`settings-guard.ts`)](#validation-settings-guardts)
+- [StatusLine consent (`settings-guard.ts`)](#statusline-consent-settings-guardts)
+
+The Claude payload and installation details below were verified against Claude Code **2.1.238**. Recheck them
+for newer CLI versions. The cross-provider lifecycle contract lives in
+[session lifecycle](docs/session-lifecycle.md). The per-event payload schemas below come
 from the [hooks reference](https://code.claude.com/docs/en/hooks); every field name
 FineVibe reads is in that reference. An invented field name costs nothing at write
 time and renders a blank timeline row forever, so treat this file as the contract
@@ -32,7 +60,7 @@ state by different means:
 |---|---|
 | Claude Code | Hooks + statusLine (this document) |
 | Codex CLI, GitHub Copilot, Gemini CLI | Hooks (subset of the events above) |
-| Pi, Oh my Pi | Polled transcript sync — `src/main/session-transcript-sync.ts` |
+| Pi, Pi-Bolt, Oh my Pi | Polled transcript sync - `src/main/session-transcript-sync.ts` (Pi-Bolt via the shared pi-compatible watcher, `src/main/pi-bolt-session-watcher.ts`) |
 
 The polled path deliberately mirrors the status convention described here, so a
 finished turn looks the same in the UI regardless of which mechanism produced it.
@@ -41,19 +69,20 @@ finished turn looks the same in the UI regardless of which mechanism produced it
 
 Installation is **version-gated**: `claude-hook-versions.ts` maps each event to the
 CLI version that introduced it, and `getSupportedHookEvents()` drops anything the
-installed binary is too old for. An undetectable version installs nothing, so an
+installed binary is too old for. Installation first awaits `warmSupportedHookEvents()`, which probes the version
+without blocking the main process. An undetectable version installs nothing, so an
 unrecognized key can never land in a user's `settings.json`.
 
 ### Core Hook Events → Session Status
 
 | Hook Event | Session Status | Description |
 |---|---|---|
-| `SessionStart` | `waiting` | CLI session initialized, waiting for user input |
+| `SessionStart` | `ready` | CLI session initialized, nothing asked yet |
 | `UserPromptSubmit` | `working` | User submitted a prompt, CLI is processing |
 | `PostToolUse` | `working` | Tool finished **successfully**, CLI still processing |
 | `PostToolUseFailure` | `working` | Tool failed, CLI still processing (also captures failure details) |
 | `Stop` | `completed` *or* `working` | See [Stop resolution](#stop-resolution) — a Stop is not always a completion |
-| `StopFailure` | `waiting` | Response stopped with an API error, back to waiting |
+| `StopFailure` | `waiting` | The turn stopped early with an API error; it needs you to continue |
 | `PermissionRequest` | `input` | CLI is waiting for user input (permission, plan acceptance, etc.) |
 | `Elicitation` | `input` | An MCP server opened a form or URL prompt; the turn waits on the user |
 | `ElicitationResult` | `working` | The user answered the elicitation; the tool call resumes |
@@ -63,8 +92,8 @@ unrecognized key can never land in a user's `settings.json`.
 `PostToolUseFailure` instead. Tool calls rejected before execution — unknown tool,
 schema/tool-specific validation failure, permission denial — fire neither.
 
-`PostToolUseFailure`'s status writer is `statusCmd`, a plain `sh -c echo` that
-cannot read stdin, so it writes `working` even for an `is_interrupt` (user-abort)
+`PostToolUseFailure`'s status writer is `statusCmd` (a plain `sh -c echo` on POSIX,
+`status_writer.py` on Windows), which does not read stdin, so it writes `working` even for an `is_interrupt` (user-abort)
 failure. The renderer's `interrupted` latch (`session-activity.ts`) swallows that.
 
 ### Tools that always wait on the user
@@ -84,24 +113,29 @@ approved tool (a 5-minute Bash) stays `input` until its `PostToolUse`.
 ## Session State Machine
 
 ```
-idle (default/no activity)
+stopped (no session record: the tab was never opened in this run)
   │
-  ▼  SessionStart
-waiting ◄──── StopFailure
+  ▼  spawn (initSession) / SessionStart
+ready
   │
   ▼  UserPromptSubmit
 working ◄──── PostToolUse / PostToolUseFailure / ElicitationResult
   │  ▲
   │  └── input ◄── PermissionRequest / Elicitation / PreToolUse(AskUserQuestion|ExitPlanMode)
   │
-  ▼  Stop (with nothing in flight)
-completed
+  ├──► waiting    StopFailure, or an interrupt (Esc)
   │
-  ▼  (new prompt or PTY exit)
-waiting
+  └──► completed  Stop (with nothing in flight)
+
+waiting / completed ──► working  on the next UserPromptSubmit
 ```
 
-PTY exit removes the non-shell live session; it does not transition it back to `waiting`.
+`ready` never asks for attention: it raises no notification, sound or unread mark. That matters for the
+`SessionStart` Claude Code fires when it compacts in the middle of a turn.
+PTY exit removes the non-shell live session; it does not transition it to another status.
+
+Not every backend can produce every status. `input` comes only from Claude Code hooks today; a permission
+prompt in another CLI keeps showing `working`.
 
 ## Stop resolution
 
@@ -139,11 +173,14 @@ around the dot, with the list in its tooltip. The file is rewritten only when th
 list changes, only from a main-agent Stop that carries `background_tasks`, never
 created for an empty list, written atomically (temp file + `os.replace`), and
 reset by a `SessionStart` with `source` `clear` (a fresh process finds no file,
-since PTY exit deletes it; a resume or fork may keep the process's tasks). The renderer shows it only while the tab is
+since PTY exit deletes it; a resume or fork may keep the process's tasks). The renderer shows it only while
+the tab is
 `completed` (a new turn makes the list stale until its own Stop) and drops it when
-the PTY exits. Since that work dies with the PTY, closing such a tab (or quitting) asks for confirmation like a working one. It only refreshes on a `Stop`: it clears when the turn that a
+the PTY exits. Since that work dies with the PTY, closing such a tab (or quitting) asks for confirmation like
+a working one. It only refreshes on a `Stop`: it clears when the turn that a
 finished script wakes up ends, and a task that ends without waking a turn (killed
-from `/tasks`) leaves the ring up until the next Stop. `session_crons` is deliberately **never** consulted: a `/loop` session
+from `/tasks`) leaves the ring up until the next Stop. `session_crons` is deliberately **never** consulted: a
+`/loop` session
 always has a pending cron and would otherwise never report completed.
 
 **Only a non-empty array is authoritative.** An empty `background_tasks` is *not*
@@ -162,7 +199,19 @@ writer falls back to a per-session **registry of in-flight agent ids**,
 `SubagentStart` adds its `agent_id`, `SubagentStop` removes it (only if present),
 `PostToolUse` with a registered `agent_id` refreshes its time, and `SessionStart`
 clears it unless `source == "compact"` (`startup`/`resume`/`clear`/`fork` all
-reset). Each entry ages out on its own after `STOP_STALE_MS` (10 min).
+reset). Each entry ages out on its own after `STOP_STALE_MS` (60 min, hook-side;
+deliberately longer than the renderer's 10-min `STOP_FALLBACK_MS` backstop, because an
+entry refreshes only on the child's own `PostToolUse` and one long tool call must not
+age it out).
+After a lost `SubagentStop` the stale entry keeps every subsequent genuine Stop
+resolving to `working` until it ages out (up to 60 min); each of those releases is
+handled by the renderer's 10-min backstop, so the session shows a repeated ~10-min
+completion delay rather than a permanent wedge. The window rides in the script body
+(`stop_status_writer.py`, rewritten on every launch), never on the hook command line:
+that channel cannot diverge from the command shape and survives a skipped or failed
+`~/.claude/settings.json` rewrite (probe-failure early return before
+`installHookScripts`, EACCES). Boot-time `installHooksOnly` refreshes both the command
+and the script.
 
 It is a set, not a counter, because the two events stopped pairing up:
 
@@ -178,21 +227,30 @@ pre-registry `{n, t}` file is still honoured by the Stop writer so an upgrade
 mid-orchestration cannot fire a false completion. The read-modify-write is
 unlocked and can race, which is why it is a fallback.
 
-`force_working` keys on **`agent_id` only**, never `agent_type`: `agent_type` is
+`force_working` keys on **`agent_id`** (or a `SubagentStop` event), never `agent_type`: `agent_type` is
 also set on the *main thread* of a session started with `--agent` (reachable
 through a session's extra args), so keying on it would wedge such a session in
 `working` until the backstop fired.
 
 **Backstop — `STOP_FALLBACK_MS`** (`session-activity.ts`, 10 min). Whenever a Stop
-resolves to `working`, the renderer arms a timer that forces `completed` if the
-session then goes silent. Both hook branches can be wrong — a hung `subagent` entry
-that never leaves the registry has no timestamp to age it out — so this is the only
-guarantee of eventual completion. Any later hook event cancels it.
+resolves to `working`, the renderer arms a timer that forces `completed` only if the
+session then goes silent for a full 10 min on BOTH activity sources: hook events (any
+later hook event cancels the pending fallback outright) and PTY output
+(`noteSessionActivity`, wired from `pty.onData` in `renderer/index.ts` — a long single
+tool call emits no hook event for its whole run while the CLI keeps redrawing its
+spinner, so live PTY output defers the firing and the timer re-arms a FULL window,
+firing at the first 10-min checkpoint at least 10 min after the last chunk, and only
+while the session is still `working`). Both hook branches can be wrong — a hung
+`subagent` entry that never leaves the registry has no timestamp to age it out — so
+this remains the only guarantee of eventual completion. A session whose PTY never goes
+silent for 10 min is never backstopped by design (output = alive): a printing-but-hung
+CLI keeps `working` until its PTY goes quiet.
 
 ## Smart Transition Rules (`session-activity.ts`)
 
-1. **Completed is sticky** — `waiting` from Stop/StopFailure won't overwrite `completed`
-2. **Interrupt guard** — stale `working` hooks (PostToolUse after Escape) are ignored when the `interrupted` flag is set
+1. **Completed is sticky** — `waiting` (StopFailure) and `ready` (SessionStart) won't overwrite `completed`
+2. **Interrupt guard** — stale `working` hooks (PostToolUse after Escape) are ignored when the `interrupted`
+   flag is set
 3. **Interrupt clear** — any non-`working` hook clears the `interrupted` flag
 
 ## How It Works End-to-End
@@ -216,7 +274,9 @@ guarantee of eventual completion. Any later hook event cancels it.
    `sys.stdin.reconfigure(encoding="utf-8")` guard and every Windows
    invocation passes `-X utf8` — Python <3.15 decodes stdin with the ANSI
    code page, so a non-ASCII payload would otherwise raise
-   `UnicodeDecodeError` and silently drop the capture.
+   `UnicodeDecodeError` and silently drop the capture. An absolute interpreter
+   path is quoted on POSIX (`pythonCommand`, `src/shared/python.ts`), so a
+   Python under a folder with a space still runs.
 3. **IPC broadcast** — main sends `session:hookStatus`, `session:costData`,
    `session:sessionName`, `session:toolFailure`, `session:inspectorEvents`, …
 4. **State update** (`session-activity.ts`) — the renderer applies the rules above.
@@ -244,14 +304,13 @@ Numbers owned by `src/main/hook-status.ts` (exported constants) and pinned by
 | Push lane | `PUSH_DEBOUNCE_MS` = 150 ms | Normal case: fs-notification latency (ms) + one coalescing window per filename. One logical write is several raw events (the atomic `.status.tmp` + `mv`, the statusLine's truncate-then-write), and the window turns them into ONE delivery of the final content. |
 | Safety-net sweep | `SAFETY_NET_POLL_MS` = 30 s | Worst case ONLY on the paths a push lane structurally cannot see: dropped inotify handles (`EMFILE`), the up-to-5 s gap while a dead watcher is rebuilt, a `STATUS_DIR` on a network mount whose notifications stop reporting, and a write whose mtime shares the previous write's tick on a coarse-mtime filesystem (1 s tmpfs, HFS+) — the case the sweep's `mtimeMs !==` gate documents. |
 | Watcher dead | `WATCHER_DOWN_POLL_MS` = 2 s | With no push lane at all the sweep runs at the old fast cadence until the watch restarts (5 s after the error). |
-| Remote sidecar | `REMOTE_SIDECAR_POLL_MS` = 15 s | Remote-session status files are NOT in the local `STATUS_DIR` — their sftp sweep rides its own 15 s lane (audit T2 #2 per-host cooldown unchanged). The 30 s local safety net does not pace it (row 18 review: 30 s there was a silent 2x remote regression). |
 
 The arithmetic the rest of the status contract may rely on: a hook write
 reaches the renderer in ~150 ms normally and in **≤30 s** in the documented
 worst case. Nothing on the status path pins a tighter number; the only latency
 ceiling downstream is the renderer's 10 min `STOP_FALLBACK_MS` completion
-backstop, keyed on renderer silence, which 30 s clears by two orders of
-magnitude. The sweep is a no-op while no session is registered (PA-09), so an
+backstop, keyed on renderer silence (no hook events and no PTY output), twenty times
+the 30 s sweep. The sweep is a no-op while no session is registered (PA-09), so an
 idle app touches `STATUS_DIR` zero times.
 
 ### The token-capped `Read` case
@@ -273,6 +332,11 @@ lookup, with every test still green because both sides moved together.
 ## Inspector-Only Hook Events (16 additional)
 
 These write only to the `.events` log — they do NOT change session status.
+
+One entry is the exception: `PreToolUse` also carries a matcher-scoped `input` status writer for the
+user-interaction tools (`src/main/claude-cli.ts` core install, `inspectorOnlyEvents` map). So the file
+installs 26 entries over 25 distinct events: 9 status events, 16 inspector entries (one of them
+`PreToolUse`, which adds no new event name) and that extra `PreToolUse` matcher row.
 
 | Hook Event | Inspector Event Type | Description |
 |---|---|---|
@@ -325,7 +389,7 @@ over IPC and typed for nothing.
 which is safe because the consuming timeline branch is selected by `ev.type`.
 
 Deliberately not copied: `cwd` (a common field on every event, constant per
-session — `CwdChanged` uses `new_cwd`/`old_cwd` instead), `requested_schema` /
+session — for `CwdChanged` only `new_cwd` is copied), `requested_schema` /
 `properties`, `compact_summary` / `custom_instructions`, and `background_tasks` /
 `session_crons` (consumed by `stop_status_writer.py`).
 

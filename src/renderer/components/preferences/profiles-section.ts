@@ -20,8 +20,13 @@ let provisioningProfile = false;
 export function createProfilesSection(ctx: PreferencesContext): SectionController {
   let profileDefaultSelects: CustomSelectInstance[] = [];
   let cachedKeychainStatus: Awaited<ReturnType<typeof window.finevibe.profiles.keychainStatus>> | null = null;
+  // Bumped by every render and by destroy: a keychain probe that resolves for
+  // an older render must not overwrite the current one's answer.
+  let renderSeq = 0;
 
   function render(container: HTMLElement) {
+    const seq = ++renderSeq;
+    cachedKeychainStatus = null;
     for (const s of profileDefaultSelects) s.destroy();
     profileDefaultSelects = [];
 
@@ -50,6 +55,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
       const warnSlot = document.createElement('div');
       container.appendChild(warnSlot);
       void window.finevibe.profiles.keychainStatus().then((res) => {
+        if (seq !== renderSeq) return;
         cachedKeychainStatus = res;
         if (res.status === 'supported') return;
         const warn = document.createElement('div');
@@ -216,7 +222,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
       if (isMac && providerId === 'claude') {
         const { status, version } = cachedKeychainStatus ?? await window.finevibe.profiles.keychainStatus();
         if (status === 'unsupported') {
-          setModalError('profile-name', t('profiles.unsupportedMacError', { version: version ? ` ${version}` : '' }));
+          setModalError('profile-provider', t('profiles.unsupportedMacError', { version: version ? ` ${version}` : '' }));
           return;
         }
       }
@@ -250,6 +256,7 @@ export function createProfilesSection(ctx: PreferencesContext): SectionControlle
   return {
     render,
     destroy() {
+      renderSeq++;
       for (const s of profileDefaultSelects) s.destroy();
       profileDefaultSelects = [];
     },

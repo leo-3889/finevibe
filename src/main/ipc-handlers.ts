@@ -19,20 +19,21 @@ import { buildHandoffPrompt } from './providers/resume-handoff';
 import { searchSessions } from './session-deep-search';
 import { SPAWN_REJECTED_EXIT_REASON } from '../shared/constants';
 import type { ProviderId, Profile, Preferences, SettingsValidationResult, ArchivedSession } from '../shared/types';
-import { canonicalPath, invalidateCanonicalPathIfRootsChanged } from './fs-utils';
+import { canonicalPath, claimPrivateDir, invalidateCanonicalPathIfRootsChanged } from './fs-utils';
 import { isLinux, isMac, isWin } from './platform';
 import { listProfiles as listChromeProfiles, runImport as runChromeImport, clearImportedCookies, getCookieCount } from './chrome-import/importer';
 import { sweepImportTempDirs } from './chrome-import/copy';
-import { dirSizeBytes } from './launch-session-dir';
+import { AGENT_EXT } from './copilot-config';
+import { dirSizeBytes, type ScanBudget } from './launch-session-dir';
 import { getLegacyRetirementStatus } from './userdata-migration';
 import type { ChromeImportOptions, ChromeImportProgress, ClipboardSource, ClipboardPastePayload, DeepSearchScope } from '../shared/types';
-import { shouldWarnStatusLine, getDirConsent, recordDirConsent } from './settings-guard';
+import { shouldWarnStatusLine, isKeptStatusLine, getDirConsent, recordDirConsent } from './settings-guard';
 import { getMainWindow, showAndFocusWindow } from './main-window';
 import { registerLeafDomains } from './ipc/leaf-domains';
 import { registerAppDomains } from './ipc/app-domains';
 import { registerSupportDomains } from './ipc/support-domains';
 import { registerFsDomains, invalidateEnumerations } from './ipc/fs-domains';
-import { registerGitDomains, requireGitRoot } from './ipc/git-domains';
+import { registerGitDomains } from './ipc/git-domains';
 import { safeOn } from './ipc/safe-on';
 import { isWithinKnownProject } from './project-gates';
 
@@ -60,7 +61,7 @@ const PREFERENCE_KEYS = {
   // Upstream plan usage limits in the status rail: unlisted here means stripped
   // at this boundary, so the toggle would never persist.
   showUsageLimits: true,
-  keybindings: true, theme: true, readinessExcludedProviders: true,
+  keybindings: true, theme: true,
   sidebarViews: true, activeSessionStatuses: true, boardCardMetrics: true,
   tuiMouseMode: true,
   chromeImport: true,
@@ -132,8 +133,10 @@ interface RestoredSession {
 /** Slugs become file names; reject path syntax before any fs touch. */
 const AGENT_SLUG_RE = /^[A-Za-z0-9._-]+$/;
 
-/** Agent file naming across providers: `<slug>.md`, `<slug>.agent.md` (Copilot). */
-const AGENT_FILE_EXTS = ['.md', '.agent.md'];
+/** The one file name `p.removeAgent` unlinks: the marker must be read from that file, not a neighbour. */
+function agentFileExt(p: CliProvider): string {
+  return p.meta.id === 'copilot' ? AGENT_EXT : '.md';
+}
 
 function assertAgentSlug(slug: string): void {
   if (typeof slug !== 'string' || !AGENT_SLUG_RE.test(slug)) {
@@ -147,8 +150,8 @@ function agentMarkerLine(slug: string): string {
 
 /** Idempotently stamp the ownership marker into the file's frontmatter. */
 function stampAgentMarker(slug: string, content: string): string {
+  if (hasAgentMarker(content)) return content;
   const marker = agentMarkerLine(slug);
-  if (content.includes(marker)) return content;
   const fence = /^---[ \t]*\r?\n/.exec(content);
   if (fence) return `${fence[0]}${marker}\n${content.slice(fence[0].length)}`;
   return `---\n${marker}\n---\n${content}`;
@@ -207,29 +210,27 @@ type AgentRemoveResult = {
 async function removeAgentFromProvider(p: CliProvider, slug: string): Promise<AgentRemoveResult[]> {
   const results: AgentRemoveResult[] = [];
   for (const { dir, configDir } of agentRemovalDirs(p)) {
-    for (const ext of AGENT_FILE_EXTS) {
-      const filePath = path.join(dir, `${slug}${ext}`);
-      let content: string;
-      try {
-        content = await fs.promises.readFile(filePath, 'utf8');
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-          results.push({ providerId: p.meta.id, filePath, status: 'failed', error: String((err as Error)?.message ?? err) });
-        }
-        continue;
-      }
-      if (!hasAgentMarker(content)) {
-        // User-authored (or foreign-managed): FineVibe never wrote this
-        // file, so a slug collision never unlinks it.
-        results.push({ providerId: p.meta.id, filePath, status: 'skipped' });
-        continue;
-      }
-      try {
-        await p.removeAgent!(slug, configDir);
-        results.push({ providerId: p.meta.id, filePath, status: 'removed' });
-      } catch (err) {
+    const filePath = path.join(dir, `${slug}${agentFileExt(p)}`);
+    let content: string;
+    try {
+      content = await fs.promises.readFile(filePath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
         results.push({ providerId: p.meta.id, filePath, status: 'failed', error: String((err as Error)?.message ?? err) });
       }
+      continue;
+    }
+    if (!hasAgentMarker(content)) {
+      // User-authored (or foreign-managed): FineVibe never wrote this
+      // file, so a slug collision never unlinks it.
+      results.push({ providerId: p.meta.id, filePath, status: 'skipped' });
+      continue;
+    }
+    try {
+      await p.removeAgent!(slug, configDir);
+      results.push({ providerId: p.meta.id, filePath, status: 'removed' });
+    } catch (err) {
+      results.push({ providerId: p.meta.id, filePath, status: 'failed', error: String((err as Error)?.message ?? err) });
     }
   }
   return results;
@@ -243,7 +244,7 @@ async function removeAgentFromProvider(p: CliProvider, slug: string): Promise<Ag
  *  the call — the result carries `truncated: true` instead. */
 const STORAGE_SCAN_MAX_ENTRIES = 50_000;
 /** Children enumerated per directory before the scan marks itself truncated
- *  (the shared dirSizeBytes idiom then bounds the recursion depth at 4). */
+ *  (the shared dirSizeBytes walk then draws on the same entry budget). */
 const STORAGE_SCAN_MAX_CHILDREN = 1_000;
 
 interface StorageSubtreeUsage {
@@ -251,28 +252,22 @@ interface StorageSubtreeUsage {
   bytes: number;
 }
 
-/** One shared visit budget + truncated flag threaded through a scan. */
-interface ScanBudget {
-  entries: number;
-  truncated: boolean;
-}
-
 /**
  * Size one directory with the caps applied: the top level is enumerated
  * here (child count capped), every sub-directory is then sized with the
- * shared `dirSizeBytes` idiom from launch-session-dir.ts — depth-bounded,
- * symlink-ignoring, swallow-per-entry. Never throws; a missing dir is 0.
+ * shared `dirSizeBytes` walk from launch-session-dir.ts — bounded by the same
+ * entry budget, symlink-ignoring, swallow-per-entry. Never throws; a missing dir is 0.
  * `skip` names (top level only) let the "misc" bucket exclude subtrees the
  * scan already counted under their own names.
  */
-function subtreeBytesBounded(
+async function subtreeBytesBounded(
   dir: string,
   budget: ScanBudget,
   skip?: Set<string>,
-): number {
+): Promise<number> {
   let names: string[];
   try {
-    names = fs.readdirSync(dir);
+    names = await fs.promises.readdir(dir);
   } catch {
     return 0;
   }
@@ -290,9 +285,9 @@ function subtreeBytesBounded(
     budget.entries -= 1;
     const child = path.join(dir, name);
     try {
-      const st = fs.lstatSync(child);
+      const st = await fs.promises.lstat(child);
       if (st.isFile()) bytes += st.size;
-      else if (st.isDirectory()) bytes += dirSizeBytes(child, 1);
+      else if (st.isDirectory()) bytes += await dirSizeBytes(child, 1, budget);
     } catch {
       // Vanished between readdir and stat.
     }
@@ -307,22 +302,23 @@ const STORAGE_SUBTREES = ['pi-sessions', 'omp-sessions', 'pi-bolt-sessions', 'Pa
 
 /**
  * Size the userData subtrees the storage report shows, descending by bytes.
- * Synchronous and bounded: the caps above bound entries visited; depth is
- * bounded by dirSizeBytes; every fs error degrades that entry to 0.
+ * Asynchronous and bounded: the caps above bound entries visited, at every
+ * depth; every fs error degrades that entry to 0.
  * Exported for storage-section.test.ts (fixture-driven scan tests).
  */
-export function scanUserDataUsage(userDataDir: string): {
+export async function scanUserDataUsage(userDataDir: string): Promise<{
   entries: StorageSubtreeUsage[];
   truncated: boolean;
-} {
+}> {
   const budget: ScanBudget = { entries: STORAGE_SCAN_MAX_ENTRIES, truncated: false };
-  const entries: StorageSubtreeUsage[] = STORAGE_SUBTREES.map((name) => ({
-    name,
-    bytes: subtreeBytesBounded(path.join(userDataDir, name), budget),
-  }));
+  // In order, not in parallel: the subtrees draw on one shared budget.
+  const entries: StorageSubtreeUsage[] = [];
+  for (const name of STORAGE_SUBTREES) {
+    entries.push({ name, bytes: await subtreeBytesBounded(path.join(userDataDir, name), budget) });
+  }
   entries.push({
     name: 'misc',
-    bytes: subtreeBytesBounded(userDataDir, budget, new Set<string>(STORAGE_SUBTREES)),
+    bytes: await subtreeBytesBounded(userDataDir, budget, new Set<string>(STORAGE_SUBTREES)),
   });
   entries.sort((a, b) => b.bytes - a.bytes);
   return { entries, truncated: budget.truncated };
@@ -468,8 +464,16 @@ export function registerIpcHandlers(): void {
       isResume && cliSessionId && sourceSessionId
         ? resolveLaunchSessionDir(providerId, sourceSessionId)
         : undefined;
-    if (!isWithinKnownProject(path.resolve(cwd))) {
+    // A blank cwd would resolve to the app's own folder, and a blank configDir to
+    // a relative config root: both must meet the gates as what they are.
+    configDir = configDir || undefined;
+    if (typeof cwd !== 'string' || !cwd.trim() || !isWithinKnownProject(path.resolve(cwd))) {
       rejectLaunch(`Refused to launch: the working directory ${cwd} is not a known project.`);
+      return;
+    }
+    // The UI id names this tab's status files, in main and in the hook scripts.
+    if (typeof sessionId !== 'string' || !ISO_SESSION_ID_RE.test(sessionId)) {
+      rejectLaunch('Refused to launch: the tab id is malformed.');
       return;
     }
     // OPEN-58a: the id reaches the CLI argv (`-r <id>`, Pi `--session <id>`,
@@ -830,14 +834,13 @@ export function registerIpcHandlers(): void {
   // Row 26 slice 2: github/app/mcp domains in src/main/ipc/app-domains.ts. The
   // preload path keeps computing here (__dirname must stay the big file's).
   registerAppDomains({
-    requireGitRoot,
     isWithinKnownProject,
     getBrowserPreloadPath: () =>
       path.join(__dirname, '..', '..', 'preload', 'preload', 'browser-tab-preload.js'),
   });
 
-  // Row 26 slice 3: stats/readiness/profiles in src/main/ipc/support-domains.ts.
-  registerSupportDomains({ requireGitRoot });
+  // Row 26 slice 3: profiles in src/main/ipc/support-domains.ts.
+  registerSupportDomains();
 
   // Row 31: the renderer's console goes to devtools and dies with the window,
   // so renderer diagnostics never reached `finevibe.log` (main's console is
@@ -923,6 +926,7 @@ export function registerIpcHandlers(): void {
       // 0700: the dir is under a world-writable parent, and a pasted
       // screenshot is whatever the user just copied.
       await fs.promises.mkdir(PASTE_DIR, { recursive: true, mode: 0o700 });
+      if (!claimPrivateDir(PASTE_DIR)) throw new Error(`${PASTE_DIR} belongs to another user`);
       if (!pasteFilesPruned) {
         pasteFilesPruned = true;
         void pruneStaleImages(PASTE_DIR);
@@ -960,7 +964,7 @@ export function registerIpcHandlers(): void {
   const PNG_ENCODE_TIMEOUT_MS = 15_000;
   let pngWorker: PngWorkerChild | null = null;
   let pngWorkerSeq = 0;
-  const pngWorkerPending = new Map<number, { resolve: (b: Buffer) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  const pngWorkerPending = new Map<number, { proc: PngWorkerChild; resolve: (b: Buffer) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
   function getPngWorker(): PngWorkerChild | null {
     if (pngWorker) return pngWorker;
@@ -984,11 +988,14 @@ export function registerIpcHandlers(): void {
       });
       proc.on('exit', () => {
         if (pngWorker === proc) pngWorker = null;
-        for (const pending of pngWorkerPending.values()) {
+        // Only this worker's requests: a worker killed on timeout can exit after
+        // its replacement took the next one.
+        for (const [id, pending] of pngWorkerPending) {
+          if (pending.proc !== proc) continue;
+          pngWorkerPending.delete(id);
           clearTimeout(pending.timer);
           pending.reject(new Error('PNG encode worker exited'));
         }
-        pngWorkerPending.clear();
       });
       pngWorker = proc;
       return proc;
@@ -1008,7 +1015,7 @@ export function registerIpcHandlers(): void {
         if (pngWorker === proc) pngWorker = null;
         reject(new Error('PNG encode timed out'));
       }, PNG_ENCODE_TIMEOUT_MS);
-      pngWorkerPending.set(id, { resolve, reject, timer });
+      pngWorkerPending.set(id, { proc, resolve, reject, timer });
       // Node pool-allocates Buffers: copy into a dedicated ArrayBuffer so
       // the transfer leaves nothing aliased behind on the main thread.
       const ab = rgba.buffer.slice(rgba.byteOffset, rgba.byteOffset + rgba.byteLength) as ArrayBuffer;
@@ -1021,7 +1028,8 @@ export function registerIpcHandlers(): void {
       }
     });
   }
-  // P2 (todos/archives/plans/clipboard-paste-latency-plan.md): probe a file-list format
+  // P2 of the closed clipboard paste-latency plan (its archive is
+  // gitignored, local-only): probe a file-list format
   // only on the platform that defines it AND when `availableFormats()`
   // (already fetched by the caller for free) lists it on this clipboard.
   // A plain-text paste then costs two acquisitions — formats + text — down
@@ -1123,17 +1131,21 @@ export function registerIpcHandlers(): void {
       }
     }
     if (isLinux && paths.length === 0 && hasFormat(formats, 'text/uri-list')) {
-      const tRead = CLIPBOARD_TIMING ? performance.now() : 0;
-      for (const line of clipboard.read('text/uri-list').split(/\r?\n/)) {
-        const uri = line.trim();
-        if (!uri.startsWith('file://')) continue;
-        try {
-          paths.push(fileURLToPath(uri));
-        } catch {
-          // A malformed URI is not a file the CLI can read.
+      try {
+        const tRead = CLIPBOARD_TIMING ? performance.now() : 0;
+        for (const line of clipboard.read('text/uri-list').split(/\r?\n/)) {
+          const uri = line.trim();
+          if (!uri.startsWith('file://')) continue;
+          try {
+            paths.push(fileURLToPath(uri));
+          } catch {
+            // A malformed URI is not a file the CLI can read.
+          }
         }
+        if (sub) sub.uriList = performance.now() - tRead;
+      } catch (err) {
+        console.warn('Failed to read clipboard URI list', err);
       }
-      if (sub) sub.uriList = performance.now() - tRead;
     }
     return paths.filter((filePath) => path.isAbsolute(filePath));
   }
@@ -1263,6 +1275,7 @@ export function registerIpcHandlers(): void {
       // configDir must be a managed profile dir (P2-113) and the project
       // must be a known project. Legit callers pass the active project plus
       // a pinned profile dir.
+      configDir = configDir || undefined; // '' would be a relative config root
       if (configDir && !isManagedMcpConfigDir(configDir)) throw new Error('Not a managed profile config dir');
       if (!isWithinKnownProject(path.resolve(projectPath))) throw new Error('Path is not within a known project');
       const provider = getProvider(providerId);
@@ -1305,6 +1318,7 @@ export function registerIpcHandlers(): void {
   ) => {
     // P2-113 boundary gate: a renderer-supplied configDir reaches provider
     // scan roots here - allowlist it before any read, mirroring pty:create.
+    configDir = configDir || undefined; // '' would be a relative config root
     if (configDir && !isManagedMcpConfigDir(configDir)) throw new Error('Not a managed profile config dir');
     // C3A-03: same gate as provider:getConfig — a renderer-supplied
     // projectPath reaches provider.getTranscriptPath scan roots below.
@@ -1338,6 +1352,7 @@ export function registerIpcHandlers(): void {
     if (!cliSessionId) return true;
     // P2-113 boundary gate: an unallowlisted configDir must never reach a
     // provider scan root - report "no transcript" (deny, not fail-open).
+    configDir = configDir || undefined; // '' would be a relative config root
     if (configDir && !isManagedMcpConfigDir(configDir)) return false;
     // C3A-03: an out-of-project path must never reach a provider scan root -
     // deny like the configDir gate above, not fail-open.
@@ -1361,6 +1376,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('session:exportArchive', async (event, providerId: ProviderId, cliSessionId: string | null, projectPath: string, configDir: string | undefined, meta: ArchivedSession, format: 'zip' | 'file') => {
     const win = BrowserWindow.fromWebContents(event.sender) ?? getMainWindow();
     if (!win) throw new Error('no window');
+    configDir = configDir || undefined; // '' would be a relative config root
     if (configDir && !isManagedMcpConfigDir(configDir)) throw new Error('Not a managed profile config dir');
     // C3A-03: same gate as provider:getConfig; exportArchive reads the
     // transcript tree under this projectPath.
@@ -1470,12 +1486,16 @@ export function registerIpcHandlers(): void {
       // Only a KNOWN conversation id gets a title mirror. An unknown id stays
       // unresolved — we do not guess ownership from cwd + time.
       if (typeof s.cliSessionId !== 'string' || !s.cliSessionId) continue;
+      // The gates a launch takes: these fields choose which files are read.
+      const configDir = s.configDir || undefined;
+      if (!s.cwd.trim() || !isWithinKnownProject(path.resolve(s.cwd))) continue;
+      if (configDir && (typeof configDir !== 'string' || !isManagedMcpConfigDir(configDir))) continue;
       try {
         // Pi/OMP: the restored tab's launch dir is derivable from its UI
         // session id, so a post-`/clear` transcript written to it before
         // the restart is resolvable without any persisted mapping.
         const sessionDir = resolveLaunchSessionDir(s.providerId, s.sessionId);
-        if (registerTranscriptSync(s.sessionId, s.providerId, s.cliSessionId, s.cwd, s.configDir, { titleOnly: true, sessionDir })) {
+        if (registerTranscriptSync(s.sessionId, s.providerId, s.cliSessionId, s.cwd, configDir, { titleOnly: true, sessionDir })) {
           registerSession(s.sessionId);
         }
       } catch {
@@ -1571,6 +1591,7 @@ export function registerIpcHandlers(): void {
     // write-squat target. Same uid suffix + 0700 as the paste dir.
     const dir = uidScopedTempDir('finevibe-screenshots');
     await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+    if (!claimPrivateDir(dir)) throw new Error(`${dir} belongs to another user`);
     if (!screenshotsPruned) {
       screenshotsPruned = true;
       void pruneStaleImages(dir);
@@ -1641,18 +1662,13 @@ export function registerIpcHandlers(): void {
   });
 
   // Row 26 slice 6: the 13 git:* registrations live in ipc/git-domains.ts with
-  // the root/file gates only they use (`requireGitRoot`, exported back here for
-  // the github/readiness lanes that share the root rule). The one dep is the
-  // git:changed emitter — the emitter lives in git-watcher.ts and the
-  // onGitChanged(invalidateEnumerations) subscription (PA-07) stays above, in
-  // this file, where the fs cache import lives.
+  // the root/file gates only they use (`requireGitRoot`, exported for its own
+  // unit tests). The one dep is the git:changed emitter — the emitter lives in
+  // git-watcher.ts and the onGitChanged(invalidateEnumerations) subscription
+  // (PA-07) stays above, in this file, where the fs cache import lives.
   registerGitDomains({ notifyGitChanged });
 
   ipcMain.handle('pty:getCwd', (_event, sessionId: string) => getPtyCwd(sessionId));
-
-  // Both run git in the renderer-named cwd (`git ls-files` for the readiness
-  // scan, `git remote get-url` for the repo detect), so both take the same
-
 
   ipcMain.handle('settings:reinstall', (_event, providerId: ProviderId = 'claude', configDir?: string, projectPath?: string) => {
     // P2-127: configDir is the dir the warning banner was computed from —
@@ -1662,12 +1678,13 @@ export function registerIpcHandlers(): void {
     // P2-55: projectPath is the session cwd the banner was validated
     // against — Copilot's hooks are project-scoped, so the repair must
     // target THAT project, not the user-scope / last-installed one.
+    configDir = configDir || undefined; // '' would be a relative config root
     if (configDir && !isManagedMcpConfigDir(configDir)) {
       return { success: false, error: `Refused: ${configDir} is not a managed profile directory.` };
     }
     // SA-P2-5: projectPath is renderer-supplied and reaches a writer —
     // installCopilotHooks does mkdirSync+writeFileSync under it. Same
-    // known-project gate as mcp:removeServer / config:watchProject: a project
+    // known-project gate as config:watchProject: a project
     // the board never registered is refused before any provider runs.
     if (projectPath && !isWithinKnownProject(path.resolve(projectPath))) {
       console.warn(`settings:reinstall blocked: ${projectPath} is not within a known project`);
@@ -1691,6 +1708,7 @@ export function registerIpcHandlers(): void {
     // any renderer-supplied dir — the same trust surface reinstall/decline
     // gate. Refuse out-of-scope args with the all-clear shape the validators
     // themselves return for non-applicable providers: no banner, no echo.
+    configDir = configDir || undefined; // '' would be a relative config root
     if (configDir && !isManagedMcpConfigDir(configDir)) {
       console.warn(`settings:validate refused: ${configDir} is not a managed profile directory`);
       return { statusLine: 'finevibe', hooks: 'complete', hookDetails: {} };
@@ -1707,7 +1725,7 @@ export function registerIpcHandlers(): void {
     // current foreign command (mirrors the settings-guard gate).
     if (result.statusLine === 'foreign') {
       const { consent, command } = getDirConsent(loadState().preferences, configDir);
-      if (consent === 'declined' && (!command || command === result.foreignStatusLineCommand)) {
+      if (isKeptStatusLine(consent, command, result.foreignStatusLineCommand)) {
         return { ...result, userKeptStatusLine: true };
       }
     }

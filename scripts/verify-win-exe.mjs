@@ -280,9 +280,15 @@ const readVersionString = (key) => {
   return vb.toString('utf16le', vOff, vOff + chars * 2).replace(/\0[\s\S]*$/, '');
 };
 const strings = Object.fromEntries(
-  ['ProductName', 'FileVersion', 'OriginalFilename'].map((k) => [k, readVersionString(k)]),
+  ['ProductName', 'FileDescription', 'CompanyName', 'OriginalFilename', 'InternalName', 'LegalCopyright', 'FileVersion']
+    .map((k) => [k, readVersionString(k)]),
 );
-console.log(`version strings: ProductName=${JSON.stringify(strings.ProductName)} FileVersion=${JSON.stringify(strings.FileVersion)} OriginalFilename=${JSON.stringify(strings.OriginalFilename)}`);
+console.log(
+  `version strings: ProductName=${JSON.stringify(strings.ProductName)} ` +
+  `FileDescription=${JSON.stringify(strings.FileDescription)} CompanyName=${JSON.stringify(strings.CompanyName)} ` +
+  `InternalName=${JSON.stringify(strings.InternalName)} LegalCopyright=${JSON.stringify(strings.LegalCopyright)} ` +
+  `OriginalFilename=${JSON.stringify(strings.OriginalFilename)} FileVersion=${JSON.stringify(strings.FileVersion)}`,
+);
 if (strings.ProductName !== EXPECTED_PRODUCT_NAME) fail(`ProductName is ${JSON.stringify(strings.ProductName)}, expected ${JSON.stringify(EXPECTED_PRODUCT_NAME)} - an unedited build reports "Electron"; run npm run win:stamp`);
 // Two artifact shapes: the app exe carries rcedit's 4-part numeric stamp plus
 // OriginalFilename; the NSIS Setup stub carries the app version verbatim
@@ -314,6 +320,19 @@ if (isSetup) {
     fail(`app exe FileVersion ${JSON.stringify(strings.FileVersion)} is not 4-part numeric - run npm run win:stamp`);
   }
   if (strings.OriginalFilename !== 'FineVibe.exe') fail(`OriginalFilename is ${JSON.stringify(strings.OriginalFilename)}, expected "FineVibe.exe"`);
+  // The Electron identity the shell still reads: Properties -> Details shows
+  // InternalName, and a stale LegalCopyright names GitHub. Both regressed on a
+  // stamped-but-incomplete exe (measured 2026-12-13: InternalName=electron.exe,
+  // LegalCopyright="Copyright (C) 2015 GitHub, Inc."). Fail closed on them.
+  if (strings.InternalName !== 'FineVibe.exe') {
+    fail(`InternalName is ${JSON.stringify(strings.InternalName)}, expected "FineVibe.exe" - an unstamped exe reports "electron.exe"; run npm run win:stamp`);
+  }
+  if (strings.FileDescription !== EXPECTED_PRODUCT_NAME) {
+    fail(`FileDescription is ${JSON.stringify(strings.FileDescription)}, expected ${JSON.stringify(EXPECTED_PRODUCT_NAME)}`);
+  }
+  if (!strings.LegalCopyright || /GitHub|Electron/i.test(strings.LegalCopyright)) {
+    fail(`LegalCopyright is ${JSON.stringify(strings.LegalCopyright)} - still the Electron/GitHub copyright; run npm run win:stamp`);
+  }
 }
 
 console.log('OK: exe carries the FineVibe icon and FineVibe version resources');

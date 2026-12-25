@@ -17,7 +17,7 @@ vi.mock('./providers/registry', () => ({
 
 import * as fs from 'fs';
 import { readSearchIndex, writeSearchIndex, pruneSearchIndex } from './session-search-index';
-import { searchSessions, _resetForTesting } from './session-deep-search';
+import { searchSessions, _resetForTesting, DISCOVERY_TTL_MS, MAX_DISCOVERY_CACHE_ENTRIES, READ_DEADLINE_MS } from './session-deep-search';
 
 const mockStat = vi.mocked(fs.promises.stat);
 const mockRealpath = vi.mocked(fs.promises.realpath);
@@ -463,6 +463,23 @@ it('shares reads and keeps aggregate indexing concurrency at four across request
   expect(index).toHaveBeenCalledTimes(30);
 });
 
+it('reads that never settle give their slots back, and the search still answers', async () => {
+  vi.useFakeTimers();
+  try {
+    const stalled = Array.from({ length: 4 }, (_, i) => ({ cliSessionId: `s${i}`, transcriptPath: `/stalled${i}` }));
+    const provider = fakeProvider({ id: 'claude', descriptors: [...stalled, { cliSessionId: 'ok', transcriptPath: '/ok' }] });
+    provider.indexTranscript = async (p: string) =>
+      (p === '/ok' ? { text: 'find me here', cwd: '' } : new Promise<never>(() => {}));
+    providersForTest.push(provider);
+    mockStat.mockResolvedValue(makeStat(1));
+    const search = searchSessions('find me');
+    await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS);
+    expect((await search).map((r) => r.cliSessionId)).toEqual(['ok']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('stops scheduling transcript reads after cancellation', async () => {
   const controller = new AbortController();
   const provider = fakeProvider({ id: 'claude', descriptors: Array.from({length: 1000}, (_, i) => ({cliSessionId: `s${i}`, transcriptPath: `/p${i}`})) });
@@ -646,5 +663,92 @@ describe('searchSessions() with a project scope', () => {
     const results = await searchSessions('find me', { projectPath: '/dev/app' });
     expect(results.map(r => r.cliSessionId).sort()).toEqual(['in', 'sub']);
     expect(vi.mocked(provider.indexTranscript!).mock.calls.map(([p]) => p).sort()).toEqual(['/in', '/sub']);
+  });
+});
+
+describe('discovery memoisation (OPEN-26)', () => {
+  /** A provider whose discoverTranscripts is a test-owned spy. */
+  function countingProvider(id: ProviderId, discover: () => Promise<TranscriptDiscovery>): CliProvider {
+    const provider = fakeProvider({ id });
+    provider.discoverTranscripts = discover;
+    return provider;
+  }
+
+  it('reuses a settled successful discovery across searches (no re-walk per keystroke)', async () => {
+    const discover = vi.fn(async () => discovery([]));
+    providersForTest.push(countingProvider('claude', discover));
+    await searchSessions('q');
+    await searchSessions('q');
+    await searchSessions('q');
+    expect(discover).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-walks once the TTL expires', async () => {
+    let now = 1_000_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const discover = vi.fn(async () => discovery([]));
+      providersForTest.push(countingProvider('claude', discover));
+      await searchSessions('q');
+      now += DISCOVERY_TTL_MS - 1; // still inside: freshness is `now - at < TTL`
+      await searchSessions('q');
+      expect(discover).toHaveBeenCalledTimes(1);
+      now += 2; // past the TTL
+      await searchSessions('q');
+      expect(discover).toHaveBeenCalledTimes(2);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  it('does not cache an aborted walk', async () => {
+    let finish!: (d: TranscriptDiscovery) => void;
+    let calls = 0;
+    // Only the FIRST walk parks: the second (uncached) walk must simply
+    // resolve, or the test would hang on its own discovery.
+    const discover = vi.fn(() => (++calls === 1
+      ? new Promise<TranscriptDiscovery>((res) => { finish = res; })
+      : Promise.resolve(discovery([]))));
+    providersForTest.push(countingProvider('claude', discover));
+    const ac = new AbortController();
+    const p = searchSessions('q', undefined, ac.signal);
+    ac.abort();
+    finish(discovery([])); // the walk settles AFTER the caller aborted
+    await p;
+    await searchSessions('q');
+    expect(discover).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not cache a failed walk (it re-walks next search)', async () => {
+    const discover = vi.fn(async (): Promise<TranscriptDiscovery> => { throw new Error('boom'); });
+    providersForTest.push(countingProvider('claude', discover));
+    await searchSessions('q');
+    await searchSessions('q');
+    expect(discover).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not cache an incomplete walk (a partial corpus must not persist)', async () => {
+    const discover = vi.fn(async () => discovery([], ['/gone/root']));
+    providersForTest.push(countingProvider('claude', discover));
+    await searchSessions('q');
+    await searchSessions('q');
+    expect(discover).toHaveBeenCalledTimes(2);
+  });
+
+  it(`caps the cache at ${MAX_DISCOVERY_CACHE_ENTRIES} providers, evicting the oldest`, async () => {
+    const discovers: Array<() => Promise<TranscriptDiscovery>> = [];
+    for (let i = 0; i < MAX_DISCOVERY_CACHE_ENTRIES + 1; i++) {
+      const d = vi.fn(async () => discovery([]));
+      discovers.push(d);
+      providersForTest.push(countingProvider(`p${i}` as ProviderId, d));
+    }
+    await searchSessions('q');
+    for (const d of discovers) expect(d).toHaveBeenCalledTimes(1);
+    await searchSessions('q');
+    // The oldest entry (p0) was evicted by the cap: it re-walks. Everyone
+    // else still hits the cache.
+    expect(discovers[0]).toHaveBeenCalledTimes(2);
+    expect(discovers[1]).toHaveBeenCalledTimes(1);
+    expect(discovers[MAX_DISCOVERY_CACHE_ENTRIES]).toHaveBeenCalledTimes(1);
   });
 });

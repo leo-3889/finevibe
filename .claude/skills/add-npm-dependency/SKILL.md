@@ -5,7 +5,9 @@ description: This skill MUST be used whenever the task involves adding, installi
 
 # Adding an npm Library
 
-This is an Electron app with **three separate build targets** (main, preload, renderer) and a few non-obvious bundling rules. Adding a dependency the wrong way silently breaks CSS, native modules, or the renderer bundle. Follow this guide every time.
+This is an Electron app with **three separate build targets** (main, preload, renderer) and a few non-obvious
+bundling rules. Adding a dependency the wrong way silently breaks CSS, native modules, or the renderer bundle.
+Follow this guide every time.
 
 ## Golden Rule: install the latest, caret-pinned
 
@@ -16,8 +18,10 @@ npm install <pkg>@latest          # runtime dependency
 npm install -D <pkg>@latest       # dev / build-only tool (types, bundlers, test libs)
 ```
 
-- This records a caret range `^x.y.z` — the repo convention (every dep in `package.json` uses `^`). Leave it as a caret range.
-- `package-lock.json` is committed and gets updated by the install. **Both `package.json` and `package-lock.json` are part of your change** — stage both.
+- This records a caret range `^x.y.z` — the repo convention (every dep in `package.json` uses `^`). Leave it
+  as a caret range.
+- `package-lock.json` is committed and gets updated by the install. **Both `package.json` and
+  `package-lock.json` are part of your change** — stage both.
 - Use **npm only** (the lockfile is `package-lock.json` — not yarn, not pnpm).
 - Node **v24** is pinned in `.nvmrc`; `engines.node` is `>=18`. Run `nvm use` first if needed.
 
@@ -31,35 +35,48 @@ This determines every gotcha that follows.
 | **Main** | `src/main/**`, `src/shared/**` | `tsc` → CommonJS (`dist/main/`) | Any Node dep, including native modules. Resolved via `require` at runtime against `node_modules` — **not bundled**. |
 | **Preload** | `src/preload/**`, `src/shared/**` | `tsc` → CommonJS (`dist/preload/`) | Runs in Node/Electron context; same rules as main. |
 
-- A pure JS/TS library used in the UI (like `marked`, `dompurify`, `gridstack`, `@xterm/*`) just gets `import`ed in renderer code and esbuild bundles it. Nothing else to do (except CSS — see Step 2).
-- A library that touches the filesystem, spawns processes, or has a `.node` binary belongs in **main/preload only**.
+- A pure JS/TS library used in the UI (like `marked`, `dompurify`, `@xterm/*`) just gets
+  `import`ed in renderer code and esbuild bundles it. Nothing else to do (except CSS — see Step 2).
+- A library that touches the filesystem, spawns processes, or has a `.node` binary belongs in **main/preload
+  only**.
 
-## Step 2 — CSS / static assets gotcha (esbuild has NO CSS loader)
+## Step 2 — CSS / static assets gotcha (package CSS is not picked up by itself)
 
-esbuild only has the `.ts` loader configured. **It will not bundle any CSS the package ships.** If the library needs a stylesheet to work (the way `gridstack` and `@xterm/xterm` do):
+Importing a package from TypeScript does not load its stylesheet. If the library needs one to work (the way
+`@xterm/xterm` does), add `@import url('<pkg>/path/file.css');` to `src/renderer/styles.css`, as the last line there
+does for xterm. `scripts/build-renderer.mjs` bundles that manifest into the single `dist/renderer/styles.css`; no copy
+step and no `<link>` is needed. Fonts with a `.woff2` extension are copied to `assets/fonts/`; any other asset type
+needs a loader in that script.
 
-1. Add a copy step in `scripts/copy-assets.js` — `copyFile(node_modules/<pkg>/.../file.css, dist/renderer/<target>)`, where `dist` in that script is `dist/renderer`. Mirror the two existing precedents (`scripts/copy-assets.js:39-46`): **gridstack** → `dist/renderer/vendor/gridstack.min.css`, **xterm** → `dist/renderer/xterm.css`. `vendor/` is gridstack's choice, not a rule — pick the layout the component expects.
-2. Add a `<link rel="stylesheet" href="…">` to `src/renderer/index.html` to match the copy target (see the existing `styles.css` / `xterm.css` / `vendor/gridstack.min.css` links at `:28-30`).
-
-If you skip step 2, the JS bundles fine but the component renders unstyled. (This is a property of the renderer build, not of `CLAUDE.md`: `npm run build:renderer` runs `scripts/build-renderer.mjs`, which configures esbuild with the `.ts` loader only — no CSS loader — prints the per-owner size breakdown, and fails the build over either of its two budgets: `ENTRY_BUDGET_KIB` (entry chunk) and `TOTAL_BUDGET_KIB` (all shipped JS), `scripts/build-renderer.mjs:31-32`. Read that script, not `package.json`, for the esbuild options.)
+If you skip this, the JS bundles fine but the component renders unstyled. (This is a property of the
+renderer build, not of `CLAUDE.md`: `npm run build:renderer` runs `scripts/build-renderer.mjs`, which
+bundles the scripts and, in a second pass, `styles.css`, prints the per-owner size breakdown, and fails
+the build over either of its two budgets: `ENTRY_BUDGET_KIB` (entry chunk) and `TOTAL_BUDGET_KIB` (all shipped
+JS), `scripts/build-renderer.mjs:31-32`. Read that script, not `package.json`, for the esbuild options.)
 
 ## Step 3 — Native module gotcha (`.node` binaries)
 
 Examples already in the repo: `better-sqlite3`, `node-pty`.
 
 - Must be a regular `dependency` (never imported from the renderer — main/preload only).
-- `npm install` triggers the `postinstall` hook → `electron-builder install-app-deps`, which rebuilds the `.node` binary against the **pinned Electron ABI**. If the module fails to load at runtime ("NODE_MODULE_VERSION mismatch"), re-run `npm install` and check the postinstall output.
-- If the binary can't load from inside the asar archive, add the package to electron-builder's `asarUnpack` in `package.json` (precedent: `**/node_modules/better-sqlite3/**`).
-- Native modules must compile on **macOS, Linux, and Windows** — CI builds all three. Flag the cross-platform risk to the user; see `src/main/platform.ts` for the platform-detection helpers.
+- `npm install` triggers the `postinstall` hook → `electron-builder install-app-deps`, which rebuilds the
+  `.node` binary against the **pinned Electron ABI**. If the module fails to load at runtime
+  ("NODE_MODULE_VERSION mismatch"), re-run `npm install` and check the postinstall output.
+- If the binary can't load from inside the asar archive, add the package to electron-builder's `asarUnpack` in
+  `package.json` (precedent: `**/node_modules/better-sqlite3/**`).
+- Native modules must compile on **macOS, Linux, and Windows** — CI builds all three. Flag the cross-platform
+  risk to the user; see `src/main/platform.ts` for the platform-detection helpers.
 
 ## Step 4 — Types
 
 - If the package ships its own type declarations, you're done.
-- Otherwise add the community types as a devDependency: `npm install -D @types/<pkg>@latest` (precedent: `@types/better-sqlite3`, `@types/dompurify`, `@types/picomatch`).
+- Otherwise add the community types as a devDependency: `npm install -D @types/<pkg>@latest` (precedent:
+  `@types/better-sqlite3`, `@types/picomatch`).
 
 ## Step 5 — Verify (required, not optional)
 
-There is **no hot reload** — every change needs a rebuild. Run the full documented gate (`CLAUDE.md`), not just the build:
+There is **no hot reload** — every change needs a rebuild. Run the full documented gate (`CLAUDE.md`), not
+just the build:
 
 ```bash
 npm run build     # tsc main + tsc preload + esbuild renderer + copy-assets
@@ -68,7 +85,10 @@ npm run typecheck # tsc -p tsconfig.renderer.json --noEmit && tsconfig.main-test
 git diff --check  # whitespace/conflict-marker gate
 ```
 
-`npm run build` does **not** typecheck the renderer (`esbuild` strips types) and does not typecheck the test sources — a dependency with renderer-hostile types (Node built-ins in its type graph, `moduleResolution` assumptions) passes build+test and breaks `typecheck`. Never declare a dependency added before all four legs pass.
+`npm run build` does **not** typecheck the renderer (`esbuild` strips types) and does not typecheck the test
+sources — a dependency with renderer-hostile types (Node built-ins in its type graph, `moduleResolution`
+assumptions) passes build+test and breaks `typecheck`. Never declare a dependency added before all four legs
+pass.
 
 Then confirm the dependency actually works end to end:
 - **Renderer / UI / CSS dep:** `npm start`, and visually confirm the feature renders and styles load.
@@ -79,7 +99,9 @@ Then confirm the dependency actually works end to end:
 electron-builder packages only `dist/main/**`, `dist/preload/**`, `dist/renderer/**` — plus the one
 exception `build/icon.png` (the exact `build.files` entry that carries the packaged window icon):
 - Renderer deps are safe — they're bundled into `dist/renderer/index.js`.
-- Main/preload deps resolve from the packaged production `node_modules` at runtime, so they must be in `dependencies` (not `devDependencies`). Keep build-only tooling (bundlers, types, test libs) in `devDependencies`.
+- Main/preload deps resolve from the packaged production `node_modules` at runtime, so they must be in
+  `dependencies` (not `devDependencies`). Keep build-only tooling (bundlers, types, test libs) in
+  `devDependencies`.
 
 ## Do / Don't
 
@@ -92,6 +114,6 @@ exception `build/icon.png` (the exact `build.files` entry that carries the packa
 **Don't:**
 - Pin an exact version or hand-edit a version in `package.json`.
 - Import Node built-ins or native modules from the renderer.
-- Forget the `scripts/copy-assets.js` step + `<link>` for CSS (esbuild won't bundle it).
+- Forget the `@import` in `src/renderer/styles.css` for a package's CSS.
 - Stop at `npm run build` + `npm test` and skip `npm run typecheck`.
 - Put a native module in `devDependencies` or assume it works without the postinstall rebuild.

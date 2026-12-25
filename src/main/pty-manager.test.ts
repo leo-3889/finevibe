@@ -116,7 +116,7 @@ vi.mock('./settings-guard', () => ({
 }));
 
 import * as fs from 'fs';
-import { spawnPty, writePty, resizePty, killPty, getPtyCwd, getRegistryPath, getFullPath, resetPathCache, resolveWindowsShell, withUtf8Locale, resolveLaunchSpec, setPtyFlow, LaunchSpecError } from './pty-manager';
+import { spawnPty, writePty, resizePty, killPty, killAllPtys, getPtyCwd, getRegistryPath, getFullPath, resetPathCache, resolveWindowsShell, withUtf8Locale, resolveLaunchSpec, setPtyFlow, LaunchSpecError } from './pty-manager';
 import { SPAWN_REJECTED_EXIT_REASON } from '../shared/constants';
 import { getProvider, initProviders } from './providers/registry';
 
@@ -232,9 +232,11 @@ describe('spawnPty', () => {
     await spawnPty('s1', '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
 
     if (isWin) {
+      // OPEN-61: the cmd.exe fallback is a STRING command line (node-pty appends
+      // string args raw); every token quoted inside one double outer wrap.
       expect(mockSpawn).toHaveBeenCalledWith(
         'cmd.exe',
-        ['/c', 'claude'],
+        '/d /s /c ""claude""',
         expect.objectContaining({
           cwd: '/project',
           name: 'xterm-256color',
@@ -265,7 +267,7 @@ describe('spawnPty', () => {
     if (isWin) {
       expect(mockSpawn).toHaveBeenCalledWith(
         'cmd.exe',
-        ['/c', 'claude', '-r', 'claude-123'],
+        '/d /s /c ""claude" "-r" "claude-123""',
         expect.any(Object),
       );
     } else {
@@ -286,7 +288,7 @@ describe('spawnPty', () => {
     if (isWin) {
       expect(mockSpawn).toHaveBeenCalledWith(
         'cmd.exe',
-        ['/c', 'claude', '--session-id', 'claude-123'],
+        '/d /s /c ""claude" "--session-id" "claude-123""',
         expect.any(Object),
       );
     } else {
@@ -308,7 +310,7 @@ describe('spawnPty', () => {
     if (isWin) {
       expect(mockSpawn).toHaveBeenCalledWith(
         'cmd.exe',
-        ['/c', 'claude', '--verbose', '--debug'],
+        '/d /s /c ""claude" "--verbose" "--debug""',
         expect.any(Object),
       );
     } else {
@@ -369,10 +371,10 @@ describe('spawnPty', () => {
     await freshSpawnPty('s1', '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
 
     if (isWin) {
-      // On Windows, .cmd files are wrapped with cmd.exe /c
+      // On Windows, .cmd files are wrapped into a string cmd.exe command line (OPEN-61)
       expect(mockSpawn).toHaveBeenCalledWith(
         'cmd.exe',
-        ['/c', expectedPath],
+        `/d /s /c ""${expectedPath}""`,
         expect.any(Object),
       );
     } else {
@@ -529,7 +531,7 @@ describe('spawnPty', () => {
     if (isWin) {
       expect(mockSpawn).toHaveBeenCalledWith(
         'cmd.exe',
-        ['/c', 'omp', '-e', '/mock/ext/finevibe-session-report.ts', '--append-system-prompt', 'Use concise replies'],
+        '/d /s /c ""omp" "-e" "/mock/ext/finevibe-session-report.ts" "--append-system-prompt" "Use concise replies""',
         expect.any(Object),
       );
     } else {
@@ -736,6 +738,25 @@ describe('writePty error handling (issue #70)', () => {
     expect(mockWrite).toHaveBeenCalledWith('again');
   });
 
+  // OPEN-99: a non-Error throw from node-pty must be stringified in the warn
+  // line, not read as `.message` (which logs the literal "undefined" and
+  // hides the failure). Same convention as the killPty suite.
+  it('stringifies a non-Error write throw in the warn line (OPEN-99)', async () => {
+    const proc = createMockPtyProcess();
+    proc.write = (() => {
+      throw 'write-failed-raw';
+    }) as unknown as typeof proc.write;
+    mockSpawn.mockReturnValue(proc);
+    await spawnPty('write-raw-throw', '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    writePty('write-raw-throw', 'hello');
+    const logged = String(warnSpy.mock.calls[0]?.[0] ?? '');
+    expect(logged).toContain('write-failed-raw');
+    expect(logged).not.toContain('undefined');
+    warnSpy.mockRestore();
+  });
+
   // Security-review follow-up: sessionId arrives from the renderer over IPC
   // and must be sanitised in log output so that crafted values (newlines,
   // ANSI escape sequences) cannot confuse log consumers.
@@ -784,6 +805,46 @@ describe('killPty error handling (issue #70)', () => {
     expect(mockResize).not.toHaveBeenCalled();
     warnSpy.mockRestore();
   });
+
+  // OPEN-96: only an "already exited" error proves the process is gone.
+  // A transient kill failure (ESRCH race, resource error) must keep the
+  // handle so a retry can still reach the process — dropping it would
+  // orphan the CLI with no exit path and no way to kill it later.
+  it('keeps the handle on a transient (non-exit) kill error and reports failure (OPEN-96)', async () => {
+    const proc = createMockPtyProcess();
+    const killSpy = vi.fn(() => {
+      throw new Error('ESRCH: unknown process error');
+    });
+    proc.kill = killSpy;
+    mockSpawn.mockReturnValue(proc);
+    await spawnPty('kill-transient', '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(killPty('kill-transient')).toBe(false);
+    // Handle survived: a second kill attempt still reaches the process.
+    expect(killPty('kill-transient')).toBe(false);
+    expect(killSpy).toHaveBeenCalledTimes(2);
+    warnSpy.mockRestore();
+  });
+
+  // OPEN-99: a non-Error throw (node-pty can surface raw values on some
+  // platforms) must be stringified in the log line, not read as `.message`
+  // (which would log the literal "undefined" and hide the failure).
+  it('stringifies a non-Error kill throw in the warn line (OPEN-99)', async () => {
+    const proc = createMockPtyProcess();
+    proc.kill = (() => {
+      throw 'kill-failed-raw';
+    }) as unknown as typeof proc.kill;
+    mockSpawn.mockReturnValue(proc);
+    await spawnPty('kill-raw-throw', '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(killPty('kill-raw-throw')).toBe(false);
+    const logged = String(warnSpy.mock.calls[0]?.[0] ?? '');
+    expect(logged).toContain('kill-failed-raw');
+    expect(logged).not.toContain('undefined');
+    warnSpy.mockRestore();
+  });
 });
 
 describe('killPty', () => {
@@ -799,6 +860,123 @@ describe('killPty', () => {
     mockWrite.mockClear();
     writePty('s1', 'input');
     expect(mockWrite).not.toHaveBeenCalled();
+  });
+});
+
+// The quit path (main.ts `before-quit` -> killAllPtys): every live PTY must be
+// killed and deregistered, not just the first (OPEN-71; previously only a
+// mocked dep in renderer-crash.test.ts exercised the name).
+describe('killAllPtys (quit path)', () => {
+  it('kills every live PTY and deregisters each one', async () => {
+    const procs = [createMockPtyProcess(), createMockPtyProcess(), createMockPtyProcess()];
+    // Per-instance kill spies: the shared module mockKill would also count
+    // any PTY an earlier test left in the registry, which this test does not
+    // own. killPty reads `process.kill` at call time, so the override lands.
+    const killSpies = procs.map((proc) => {
+      const spy = vi.fn();
+      proc.kill = spy;
+      return spy;
+    });
+    for (const [i, proc] of procs.entries()) {
+      mockSpawn.mockReturnValueOnce(proc);
+      await spawnPty(`s${i}`, '/project', null, false, '', 'claude', undefined, undefined, '', vi.fn(), vi.fn());
+    }
+
+    killAllPtys();
+
+    for (const spy of killSpies) expect(spy).toHaveBeenCalledTimes(1);
+    // Deregistration is the observable proof each session is really gone:
+    // a write to any killed id must be a no-op.
+    mockWrite.mockClear();
+    for (let i = 0; i < procs.length; i++) writePty(`s${i}`, 'input');
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('is a no-op on an empty registry', () => {
+    expect(() => killAllPtys()).not.toThrow();
+    expect(mockKill).not.toHaveBeenCalled();
+  });
+
+  // OPEN-98: a spawn still awaiting (slow PATH probe / hook install) has no
+  // entry in `ptys` yet, so iterating the registry alone misses it — the
+  // shutdown would leave an orphaned CLI. killAllPtys must also record a
+  // pending kill for every in-flight id; the spawn tears itself down on
+  // registration.
+  it('disarms a spawn still in flight, so it cannot orphan a CLI (OPEN-98)', async () => {
+    const proc = createMockPtyProcess();
+    const killSpy = vi.fn();
+    proc.kill = killSpy;
+    mockSpawn.mockReturnValue(proc);
+
+    const copilot = getProvider('copilot');
+    vi.spyOn(copilot, 'installHooks').mockImplementation(async () => {
+      // App shutdown lands while the spawn is still awaiting: the id is in
+      // spawningInFlight but not yet in `ptys`.
+      killAllPtys();
+    });
+
+    await spawnPty('shutdown-inflight', '/project', null, false, '', 'copilot', undefined, undefined, '', vi.fn(), vi.fn());
+
+    // The PTY was spawned once and killed the moment it registered.
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    expect(killSpy).toHaveBeenCalledTimes(1);
+    // Gone from the registry: no live handle an orphaned CLI could write to.
+    mockWrite.mockClear();
+    writePty('shutdown-inflight', 'input');
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+});
+
+// OPEN-97: spawnShellPty registers the session BEFORE pty.spawn. A spawn
+// throw used to escape with the session still inside the known-session gate
+// (hook-status), so status files for a dead id kept being ingested and
+// pushed. The catch must unregister and rethrow.
+describe('spawnShellPty spawn failure (OPEN-97)', () => {
+  afterEach(() => {
+    vi.doUnmock('./hook-status');
+    vi.resetModules();
+  });
+
+  it('unregisters the session and rethrows when pty.spawn throws', async () => {
+    const unregisterSession = vi.fn();
+    vi.resetModules();
+    vi.doMock('./hook-status', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('./hook-status')>()),
+      unregisterSession,
+    }));
+    const pm = await import('./pty-manager');
+    mockSpawn.mockImplementationOnce(() => {
+      throw new Error('shell spawn exploded');
+    });
+
+    await expect(pm.spawnShellPty('shell-spawn-fail', '/project', vi.fn(), vi.fn()))
+      .rejects.toThrow('shell spawn exploded');
+    expect(unregisterSession).toHaveBeenCalledWith('shell-spawn-fail');
+  });
+});
+
+describe('closing a tab during a Retry', () => {
+  it('stops the old PTY and the one still being started', async () => {
+    const old = createMockPtyProcess();
+    old.kill = vi.fn();
+    mockSpawn.mockReturnValueOnce(old);
+    await spawnPty('retry', '/project', null, false, '', 'copilot', undefined, undefined, '', vi.fn(), vi.fn());
+
+    const replacement = createMockPtyProcess();
+    replacement.kill = vi.fn();
+    mockSpawn.mockReturnValueOnce(replacement);
+    vi.spyOn(getProvider('copilot'), 'installHooks').mockImplementationOnce(async () => { killPty('retry'); });
+    await spawnPty('retry', '/project', null, false, '', 'copilot', undefined, undefined, '', vi.fn(), vi.fn());
+    expect(old.kill).toHaveBeenCalledTimes(1);
+    expect(replacement.kill).toHaveBeenCalledTimes(1);
+
+    // The kill is spent: a later launch under the same id lives.
+    const next = createMockPtyProcess();
+    next.kill = vi.fn();
+    mockSpawn.mockReturnValueOnce(next);
+    await spawnPty('retry', '/project', null, false, '', 'copilot', undefined, undefined, '', vi.fn(), vi.fn());
+    expect(next.kill).not.toHaveBeenCalled();
+    killPty('retry');
   });
 });
 
@@ -1287,6 +1465,14 @@ describe('getFullPath (macOS)', () => {
       expect(pm.getFullPath()).toBe('/opt/homebrew/bin:/usr/local/bin');
     });
 
+    it('asks fish in fish syntax: it rejects ${PATH}', async () => {
+      vi.stubEnv('SHELL', '/usr/bin/fish');
+      const { pm, execSync } = await importDarwinPtyManager();
+      execSync.mockReturnValue('__VY_PATH_BEGIN__/home/u/.cargo/bin:/usr/bin__VY_PATH_END__\n');
+      expect(pm.getFullPath()).toBe('/home/u/.cargo/bin:/usr/bin');
+      expect(execSync.mock.calls[0][0]).toBe("/usr/bin/fish -ilc 'echo __VY_PATH_BEGIN__(string join : $PATH)__VY_PATH_END__'");
+    });
+
     it('invokes $SHELL with -ilc and the marker echo (regression guard: do not drop -i)', async () => {
       const { pm, execSync } = await importDarwinPtyManager();
       execSync.mockReturnValue('__VY_PATH_BEGIN__/usr/bin__VY_PATH_END__\n');
@@ -1554,7 +1740,7 @@ describe('resolveWindowsShell', () => {
       const result = resolveWindowsShell('C:\\Users\\test\\npm\\claude.cmd', ['--help']);
       expect(result).toEqual({
         shell: 'cmd.exe',
-        args: ['/c', 'C:\\Users\\test\\npm\\claude.cmd', '--help'],
+        args: '/d /s /c ""C:\\Users\\test\\npm\\claude.cmd" "--help""',
       });
     });
 
@@ -1562,7 +1748,7 @@ describe('resolveWindowsShell', () => {
       const result = resolveWindowsShell('C:\\tools\\run.bat', ['-v']);
       expect(result).toEqual({
         shell: 'cmd.exe',
-        args: ['/c', 'C:\\tools\\run.bat', '-v'],
+        args: '/d /s /c ""C:\\tools\\run.bat" "-v""',
       });
     });
 
@@ -1586,7 +1772,7 @@ describe('resolveWindowsShell', () => {
       const result = resolveWindowsShell('claude', ['--help']);
       expect(result).toEqual({
         shell: 'cmd.exe',
-        args: ['/c', 'claude', '--help'],
+        args: '/d /s /c ""claude" "--help""',
       });
     });
 
@@ -1594,27 +1780,44 @@ describe('resolveWindowsShell', () => {
       const result = resolveWindowsShell('C:\\tools\\claude', ['--help']);
       expect(result).toEqual({
         shell: 'cmd.exe',
-        args: ['/c', 'C:\\tools\\claude', '--help'],
+        args: '/d /s /c ""C:\\tools\\claude" "--help""',
+      });
+    });
+
+    // OPEN-61 regression (reproduced on real cmd.exe, 2026-12-16): a spaced
+    // shim path plus a spaced argument must arrive at the target as two intact
+    // tokens. The verified form is a STRING command line (node-pty appends it
+    // raw; its array path escapes every quote) with EVERY token quoted inside
+    // one double outer wrap, stripped by /s.
+    it('keeps a spaced shim path and spaced args intact as one quoted token each', async () => {
+      const result = resolveWindowsShell('C:\\Program Files\\npm\\my cli.cmd', ['hello world', '--flag']);
+      expect(result).toEqual({
+        shell: 'cmd.exe',
+        args: '/d /s /c ""C:\\Program Files\\npm\\my cli.cmd" "hello world" "--flag""',
       });
     });
 
   // Regression guard for the cmd.exe argv-injection finding.
   //
-  // node-pty (windowsPtyAgent.argsToCommandLine) wraps an argument in double
-  // quotes only when it contains a space or a tab. Before the fix, a
-  // whitespace-free token carrying `&` / `|` / `<` / `>` / `^` — or a `"` that
-  // closes cmd's quoted section early — reached cmd.exe raw and was interpreted,
-  // so an attacker-controlled argument could run a second command.
+  // A whitespace-free token carrying `&` / `|` / `<` / `>` / `^` must never
+  // reach cmd.exe outside a quoted region, or an attacker-controlled argument
+  // runs a second command. OPEN-61 changed the mechanism: the cmd.exe fallback
+  // now builds the WHOLE command line itself (string args, node-pty appends
+  // raw) with every token quoted inside one double outer wrap that /s strips.
 
-  /** Faithful model of node-pty's per-argument quoting. */
-  const nodePtyCommandLine = (shell: string, args: string[]): string =>
-    [shell, ...args]
-      .map((a) => {
-        const needsQuotes = /[\s\t]/.test(a);
-        const enclosed = a.startsWith('"') && a.endsWith('"');
-        return needsQuotes && !enclosed ? `"${a.replace(/"/g, '\\"')}"` : a;
-      })
-      .join(' ');
+  /**
+   * The command cmd.exe parses after /s strips the outer quote pair: drop the
+   * `/d /s /c "` prefix and the single trailing `"` wrap (the tokens inside are
+   * already individually quoted by quoteArgForCmdExe).
+   */
+  const cmdPayload = (args: string[] | string): string => {
+    if (typeof args !== 'string') throw new Error('cmd.exe branch must return a string command line');
+    const prefix = '/d /s /c "';
+    if (!args.startsWith(prefix) || !args.endsWith('"')) {
+      throw new Error(`unexpected cmd.exe command line shape: ${args}`);
+    }
+    return args.slice(prefix.length, -1);
+  };
 
   /**
    * Everything cmd.exe would see outside a quoted region. cmd toggles its quoted
@@ -1634,32 +1837,36 @@ describe('resolveWindowsShell', () => {
 
   it('pre-quotes a whitespace-free arg carrying cmd metacharacters', async () => {
     const r = resolveWindowsShell('C:\\tools\\claude.cmd', ['--append-system-prompt=a&calc.exe']);
-    expect(r.args[2]).toBe('"--append-system-prompt=a&calc.exe"');
+    expect(cmdPayload(r.args)).toBe('"C:\\tools\\claude.cmd" "--append-system-prompt=a&calc.exe"');
   });
 
   it('leaves no cmd metacharacter outside quotes in the final command line', async () => {
     for (const payload of ['a&calc.exe', 'a&&b', 'a|calc.exe', 'a||b', 'a>b.txt', 'a^&b']) {
       const r = resolveWindowsShell('C:\\tools\\claude.cmd', [payload]);
-      const bare = unquotedContent(nodePtyCommandLine(r.shell, r.args));
+      const bare = unquotedContent(cmdPayload(r.args));
       expect(bare).not.toMatch(/[&|<>^]/);
     }
   });
 
   // cmd.exe has no representation for a literal double quote, so the argument is
   // refused rather than escaped into an injectable command line.
+  it('rejects an argument with several lines: cmd.exe would run the rest', () => {
+    expect(() => resolveWindowsShell('C:\\tools\\claude.cmd', ['first\ncalc.exe'])).toThrow(/several lines/);
+  });
+
   it('rejects an argument containing a double quote', async () => {
     expect(() => resolveWindowsShell('C:\\tools\\claude.cmd', ['x"y&calc.exe'])).toThrow(/double quote/);
   });
 
   it('quotes the binary path itself when it carries a metacharacter', async () => {
     const r = resolveWindowsShell('C:\\tools\\a&b.cmd', ['--help']);
-    const line = nodePtyCommandLine(r.shell, r.args);
+    const line = cmdPayload(r.args);
     expect(unquotedContent(line)).not.toContain('&');
   });
 
-  it('does not over-quote metachar-free args', async () => {
+  it('quotes EVERY token (the /s + double-wrap form requires each token quoted)', async () => {
     const r = resolveWindowsShell('C:\\tools\\claude.cmd', ['--help', 'plain.txt']);
-    expect(r.args).toEqual(['/c', 'C:\\tools\\claude.cmd', '--help', 'plain.txt']);
+    expect(r.args).toBe('/d /s /c ""C:\\tools\\claude.cmd" "--help" "plain.txt""');
   });
 
   // npm-shim direct spawn: cmd.exe truncates multi-line args at the first

@@ -42,9 +42,14 @@ function show(target: HTMLElement, content: string): void {
   card.style.top = `${Math.max(margin, top)}px`;
   card.style.left = `${left}px`;
 
-  if (!detachTimer) {
-    detachTimer = setInterval(() => { if (!target.isConnected) hide(); }, DETACH_POLL_MS);
+  // OPEN-174: always re-arm for the CURRENT target. Keeping a poller that
+  // watches a previous (now detached) target lets it fire within DETACH_POLL_MS
+  // and hide() the card that was just shown for the new target.
+  if (detachTimer) {
+    clearInterval(detachTimer);
+    detachTimer = null;
   }
+  detachTimer = setInterval(() => { if (!target.isConnected) hide(); }, DETACH_POLL_MS);
 
   if (!escHandler) {
     escHandler = (e: KeyboardEvent) => {

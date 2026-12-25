@@ -3,7 +3,10 @@ import { pushModal } from './modal-manager.js';
 import { t } from '../i18n.js';
 
 let cleanupFn: (() => void) | null = null;
-let pendingResolve: ((choice: 'replace' | 'keep') => void) | null = null;
+/** 'dismissed' = superseded by a newer prompt: the user decided nothing. */
+export type StatusLineConflictChoice = 'replace' | 'keep' | 'dismissed';
+
+let pendingResolve: ((choice: StatusLineConflictChoice) => void) | null = null;
 
 function getOverlay(): HTMLElement {
   let overlay = document.getElementById('statusline-conflict-overlay');
@@ -18,10 +21,10 @@ function getOverlay(): HTMLElement {
   return overlay;
 }
 
-export function showStatusLineConflictModal(foreignCommand: string): Promise<'replace' | 'keep'> {
+export function showStatusLineConflictModal(foreignCommand: string): Promise<StatusLineConflictChoice> {
   // Resolve any previous pending invocation before re-showing
   if (pendingResolve) {
-    pendingResolve('keep');
+    pendingResolve('dismissed');
     pendingResolve = null;
   }
   cleanupFn?.();

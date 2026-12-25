@@ -17,7 +17,7 @@ destroyed newer state — see Rule 0):
 |---|---|---|
 | Boot-time file migration | `src/main/userdata-migration.ts`, called from `src/main/main.ts` ahead of anything that reads userData | `migrateLegacyUserData()` copies `~/.vibeyard` → `~/.finevibe` and `%APPDATA%/Vibeyard|vibeyard` → userData, **per file, destination wins** (`copyMissingTree`): a file that already exists at the destination is never overwritten. Purges (never copies) stale `vibeyard-browser-iso-*` / `vibeyard-browser-*` partitions. Per-file failures (a running legacy instance holds a Chromium lock) are recorded and retried at the next launch. |
 | In-app project import | `src/main/legacy-import.ts` → IPC `vibeyard:listImportableProjects` (`src/main/ipc/leaf-domains.ts:45`) → preload `vibeyard.listImportableProjects()` → `src/renderer/components/vibeyard-import.ts`, header button `#btn-import-vibeyard`, strings under `legacyImport.*` | Reads the legacy `~/.vibeyard/state.json` **read-only**, lists projects the live state does not already have (capped `MAX_IMPORTABLE = 500`), and adds the user's picks through `appState` → `persist()` — the only safe way to merge projects into a live `state.json`. |
-| Ledger-driven retirement | `retireLegacyUserData()` in the same module | Deletes the legacy **userData** tree only, and only after a 30-day grace (`RETIRE_GRACE_MS`), a destination file-count check against the copy ledger (`.finevibe-migrations.json`), and with no `retire-legacy-user-data.off` opt-out file in userData. Outcome log: `legacy-retirement.json` (50 entries). `~/.vibeyard` is **never** retired. |
+| Ledger-driven retirement | `retireLegacyUserData()` in the same module | Deletes the legacy **userData** tree only, and only after a 30-day grace (`RETIRE_GRACE_MS`), a destination file-count check against the copy ledger (`.finevibe-migrations.json`), no source file newer than the copy, no unreadable source folder, and with no `retire-legacy-user-data.off` opt-out file in userData. Outcome log: `legacy-retirement.json` (50 entries). `~/.vibeyard` is **never** retired. |
 
 Start every job by confirming the machinery is still there:
 
@@ -93,7 +93,10 @@ removes `.hidden` when the list arrives), so:
 - **Button missing** → the probe found nothing importable. Probe it yourself before
   claiming the data is gone:
   ```bash
-  node -e "const fs=require('fs'),os=require('os');const j=JSON.parse(fs.readFileSync(os.homedir()+'/.vibeyard/state.json','utf8'));const p=j.projects||[];console.log(p.length);for(const x of p.slice(0,8))console.log(x.name+' :: '+x.path+' :: '+(x.sessions||[]).length+' sessions')"
+node -e "const fs=require('fs'),os=require('os');const
+j=JSON.parse(fs.readFileSync(os.homedir()+'/.vibeyard/state.json','utf8'));const
+p=j.projects||[];console.log(p.length);for(const x of p.slice(0,8))console.log(x.name+' :: '+x.path+' ::
+'+(x.sessions||[]).length+' sessions')"
   ```
   Common reasons for an empty list with a populated legacy file: every project path is
   already in the live state (correct behavior — the import is *additive*), the legacy
@@ -148,10 +151,9 @@ still says `.vibeyard`:
   `guardedInstall()` / per-profile spawn (`src/main/settings-guard.ts`), so FineVibe's
   entries self-heal; legacy-era entries for other tools do not.
 - `plugins/installed_plugins.json` (`installPath`) and `plugins/known_marketplaces.json`.
-  Note the app's plugin/agents/skills reader is **user-scoped**: `readPluginAgents()` and
-  `readPluginSkills()` (`src/main/claude-cli.ts`) hardcode
-  `~/.claude/plugins/installed_plugins.json`, so a *profile* copy's manifest is not what
-  FineVibe lists — the Claude Code CLI running with that profile as its config dir is.
+  The app's plugin agent/skill reader follows the profile, like the CLI: `readPluginAgents()` and
+  `readPluginSkills()` (`src/main/claude-cli.ts`) read `<config dir>/plugins/installed_plugins.json`
+  and that dir's `enabledPlugins`; `~/.claude` only without a profile.
 
 Deleting `~/.vibeyard` while those paths are live breaks plugins and hooks. It is also the
 only backup of pre-rename state: **never delete it as part of an import.** Retirement is

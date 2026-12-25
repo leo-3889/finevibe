@@ -31,21 +31,27 @@ vi.mock('./provider-availability.js', () => ({
   getProviderCapabilities: vi.fn(() => null),
   getProviderAvailabilitySnapshot: vi.fn(() => null),
   getTeamChatProviderMetas: vi.fn(() => []),
+  getTeamCapableProviderIds: vi.fn(() => new Set(['claude', 'codex'])),
 }));
 
 import { appState, _resetForTesting, MAX_PROJECT_NAME_LENGTH, MAX_SESSION_NAME_LENGTH } from './state';
-import type { ArchivedSession, ProjectRecord } from '../shared/types.js';
+import { topLevelBlocks } from './project-order';
+import { normalizeProjectFolders } from './state/persistence';
+import type { ArchivedSession, PersistedState, ProjectRecord } from '../shared/types.js';
 import { getCost, restoreCost } from './session-cost.js';
 import { restoreContext } from './session-context.js';
+import { getProviderCapabilities } from './provider-availability.js';
 
 const mockGetCost = vi.mocked(getCost);
 const mockRestoreCost = vi.mocked(restoreCost);
 const mockRestoreContext = vi.mocked(restoreContext);
+const mockGetProviderCapabilities = vi.mocked(getProviderCapabilities);
 
 beforeEach(() => {
   vi.clearAllMocks();
   uuidCounter = 0;
   mockGetCost.mockReturnValue(null);
+  mockGetProviderCapabilities.mockReturnValue(null);
   _resetForTesting();
 });
 
@@ -84,6 +90,18 @@ describe('load()', () => {
     expect(appState.projects).toHaveLength(1);
     expect(appState.activeProjectId).toBe('p1');
     expect(appState.preferences.soundOnSessionWaiting).toBe(true);
+  });
+
+  it('a load that fails writes nothing over the saved state', async () => {
+    mockLoad.mockRejectedValue(new Error('unreadable'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await appState.load();
+    expect(appState.loadFailed).toBe(true);
+    addProject();
+    appState.flushPersist();
+    appState.flushPersistSync();
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(mockSaveSync).not.toHaveBeenCalled();
   });
 
   it('handles null return from store (keeps defaults)', async () => {
@@ -409,6 +427,15 @@ describe('renameProject()', () => {
   });
 });
 
+describe('addTeamMember()', () => {
+  it('saves a member that is not installed as an agent', () => {
+    const persist = vi.spyOn(appState as unknown as { persist(): void }, 'persist');
+    appState.addTeamMember({ name: 'CTO', role: 'Tech', systemPrompt: 'x', source: 'custom' });
+    expect(persist).toHaveBeenCalled();
+    persist.mockRestore();
+  });
+});
+
 describe('setProjectLead() (team-lead-persona-plan M1)', () => {
   it('writes the lead, persists it, and announces the change', () => {
     const p = addProject();
@@ -437,6 +464,68 @@ describe('setProjectLead() (team-lead-persona-plan M1)', () => {
     appState.setProjectLead('nope', { name: 'X', charter: '', enabled: true });
     expect(appState.projects[0].lead).toBeUndefined();
     expect(changedCb).not.toHaveBeenCalled();
+  });
+});
+
+describe('setProjectDefaultPersona() / getProjectDefaultPersonaMember()', () => {
+  function addMember(over: Partial<{ id: string; name: string; role: string; systemPrompt: string; source: 'custom'; profileId: string }> = {}) {
+    return appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'You are the CMO.', source: 'custom', ...over })!;
+  }
+
+  it('writes, persists, announces the change, and clears the key', () => {
+    const p = addProject();
+    const member = addMember();
+    const changedCb = vi.fn();
+    appState.on('project-changed', changedCb);
+    mockSave.mockClear();
+    appState.setProjectDefaultPersona(p.id, member.id);
+    expect(appState.projects[0].defaultPersonaId).toBe(member.id);
+    expect(changedCb).toHaveBeenCalled();
+    appState.flushPersist();
+    expect(mockSave.mock.calls[0][0].projects[0].defaultPersonaId).toBe(member.id);
+
+    appState.setProjectDefaultPersona(p.id, undefined);
+    expect('defaultPersonaId' in appState.projects[0]).toBe(false);
+    appState.flushPersist();
+    expect(mockSave.mock.calls.at(-1)![0].projects[0]).not.toHaveProperty('defaultPersonaId');
+  });
+
+  it('is a no-op for an unknown project id', () => {
+    addProject();
+    const changedCb = vi.fn();
+    appState.on('project-changed', changedCb);
+    appState.setProjectDefaultPersona('nope', 'm-1');
+    expect(changedCb).not.toHaveBeenCalled();
+  });
+
+  it('resolves only a live member matching the project coding tool', () => {
+    const p = addProject();
+    p.defaultProvider = 'claude';
+    const member = addMember();
+    appState.setProjectDefaultPersona(p.id, member.id);
+    expect(appState.getProjectDefaultPersonaMember(p.id)?.id).toBe(member.id);
+
+    appState.setProjectDefaultPersona(p.id, 'ghost-member');
+    expect(appState.getProjectDefaultPersonaMember(p.id)).toBeUndefined();
+
+    appState.profiles.push({ id: 'prof-codex', name: 'Codex Work', providerId: 'codex', configDir: '/y', managed: true, createdAt: 0 });
+    const pinned = addMember({ profileId: 'prof-codex' });
+    appState.setProjectDefaultPersona(p.id, pinned.id);
+    expect(appState.getProjectDefaultPersonaMember(p.id)).toBeUndefined();
+    p.defaultProvider = 'codex';
+    expect(appState.getProjectDefaultPersonaMember(p.id)?.id).toBe(pinned.id);
+  });
+
+  it('removeTeamMember clears the default-persona pin on every project that stored it', () => {
+    const p1 = addProject('A');
+    const p2 = addProject('B');
+    const member = addMember();
+    appState.setProjectDefaultPersona(p1.id, member.id);
+    appState.setProjectDefaultPersona(p2.id, member.id);
+    appState.removeTeamMember(member.id);
+    expect('defaultPersonaId' in p1).toBe(false);
+    expect('defaultPersonaId' in p2).toBe(false);
+    expect(appState.getProjectDefaultPersonaMember(p1.id)).toBeUndefined();
   });
 });
 
@@ -547,6 +636,78 @@ describe('addPlanSession()', () => {
     expect(project.sessions.map((s) => s.id)).toContain(background.id);
     appState.navigateBack();
     expect(appState.activeSession!.id).toBe(active.id);
+  });
+
+  it('runs the plan session as team chat for the project default persona with plan args', () => {
+    const project = addProject();
+    project.defaultProvider = 'claude';
+    project.defaultArgs = '--model sonnet';
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'You are the CMO.', source: 'custom' })!;
+    appState.setProjectDefaultPersona(project.id, member.id);
+    mockGetProviderCapabilities.mockReturnValue({ planModeArg: '--permission-mode plan' } as never);
+
+    const session = appState.addPlanSession(project.id, 'Plan')!;
+
+    expect(session.teamMemberId).toBe(member.id);
+    expect(session.pendingSystemPrompt).toBe('You are the CMO.');
+    expect(session.args).toBe('--model sonnet --permission-mode plan');
+  });
+
+  it('falls back to a plain plan session when the default persona backend cannot plan', () => {
+    const project = addProject();
+    project.defaultProvider = 'claude';
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'You are the CMO.', source: 'custom' })!;
+    appState.setProjectDefaultPersona(project.id, member.id);
+
+    const session = appState.addPlanSession(project.id, 'Plan')!;
+
+    expect(session.teamMemberId).toBeUndefined();
+  });
+
+  it('default-persona chat with activate:false stays background and out of the nav ring', () => {
+    const project = addProject();
+    project.defaultProvider = 'claude';
+    const first = appState.addPlanSession(project.id, 'A')!;
+    const second = appState.addPlanSession(project.id, 'B')!;
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'You are the CMO.', source: 'custom' })!;
+    appState.setProjectDefaultPersona(project.id, member.id);
+    mockGetProviderCapabilities.mockReturnValue({ planModeArg: '--permission-mode plan' } as never);
+
+    const background = appState.addPlanSession(project.id, 'C', true, undefined, undefined, { activate: false })!;
+
+    expect(background.teamMemberId).toBe(member.id);
+    expect(project.sessions.map((s) => s.id)).toContain(background.id);
+    expect(appState.activeSession!.id).toBe(second.id);
+    // Nav ring walks B -> A, never through the background persona tab.
+    appState.navigateBack();
+    expect(appState.activeSession!.id).toBe(first.id);
+  });
+
+  it('honors an explicit profileId matching the backend provider on a persona plan session', () => {
+    const project = addProject();
+    project.defaultProvider = 'claude';
+    appState.profiles.push({ id: 'prof-claude', name: 'Work', providerId: 'claude', configDir: '/x', managed: true, createdAt: 0 });
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'You are the CMO.', source: 'custom' })!;
+    appState.setProjectDefaultPersona(project.id, member.id);
+    mockGetProviderCapabilities.mockReturnValue({ planModeArg: '--permission-mode plan' } as never);
+
+    const session = appState.addPlanSession(project.id, 'Plan', true, undefined, 'prof-claude')!;
+
+    expect(session.teamMemberId).toBe(member.id);
+    expect(session.profileId).toBe('prof-claude');
+  });
+
+  it('planMode=false applies the default persona even when the backend lacks planModeArg', () => {
+    const project = addProject();
+    project.defaultProvider = 'claude';
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'You are the CMO.', source: 'custom' })!;
+    appState.setProjectDefaultPersona(project.id, member.id);
+    // capabilities stay null: no planModeArg anywhere.
+
+    const session = appState.addPlanSession(project.id, 'Run', false)!;
+
+    expect(session.teamMemberId).toBe(member.id);
+    expect(session.pendingSystemPrompt).toBe('You are the CMO.');
   });
 });
 
@@ -680,6 +841,474 @@ describe('reorderProject()', () => {
     expect(cb).toHaveBeenCalledTimes(1);
     appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
+  });
+});
+
+describe('project folders', () => {
+  const folderFor = (projectId: string) =>
+    appState.projectFolders.find((f) => f.projectIds.includes(projectId));
+
+  it('groupProjects creates a folder holding the target then the dragged project', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const foldersCb = vi.fn();
+    const changedCb = vi.fn();
+    appState.on('folders-changed', foldersCb);
+    appState.on('project-changed', changedCb);
+
+    const id = appState.groupProjects(b.id, a.id, 'New folder');
+
+    expect(id).toBeTypeOf('string');
+    expect(appState.projectFolders).toHaveLength(1);
+    expect(appState.projectFolders[0]).toMatchObject({ id, name: 'New folder', projectIds: [a.id, b.id] });
+    expect(foldersCb).toHaveBeenCalledTimes(1);
+    expect(changedCb).not.toHaveBeenCalled();
+  });
+
+  it('groupProjects is a no-op for equal or unknown ids', () => {
+    const a = appState.addProject('A', '/a');
+    expect(appState.groupProjects(a.id, a.id, 'New folder')).toBeNull();
+    expect(appState.groupProjects(a.id, 'missing', 'New folder')).toBeNull();
+    expect(appState.groupProjects('missing', a.id, 'New folder')).toBeNull();
+    expect(appState.projectFolders).toEqual([]);
+  });
+
+  it('groupProjects onto a co-member of the same folder is a no-op and returns null', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const f = appState.groupProjects(b.id, a.id, 'F')!;
+    const cb = vi.fn();
+    appState.on('folders-changed', cb);
+
+    expect(appState.groupProjects(a.id, b.id, 'Other')).toBeNull();
+
+    expect(cb).not.toHaveBeenCalled();
+    expect(appState.projectFolders.map((x) => x.id)).toEqual([f]);
+    expect(appState.projectFolders[0].projectIds).toEqual([a.id, b.id]);
+  });
+
+  it('groupProjects onto a project already in a folder joins that folder instead of creating one', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const existing = appState.groupProjects(b.id, a.id, 'F')!;
+
+    const id = appState.groupProjects(c.id, a.id, 'Other');
+
+    expect(id).toBe(existing);
+    expect(appState.projectFolders).toHaveLength(1);
+    expect(appState.projectFolders[0].projectIds).toEqual([a.id, b.id, c.id]);
+  });
+
+  it('groupProjects takes a dragged project out of its old folder, keeping the folder while it still has a member', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const first = appState.groupProjects(b.id, a.id, 'F')!; // folder [a, b]
+
+    const id = appState.groupProjects(a.id, c.id, 'G');
+
+    expect(id).toBeTypeOf('string');
+    expect(id).not.toBe(first);
+    expect(appState.projectFolders.map((f) => f.id)).toEqual([first, id]);
+    expect(appState.projectFolders[0].projectIds).toEqual([b.id]);
+    expect(appState.projectFolders[1]).toMatchObject({ name: 'G', projectIds: [c.id, a.id] });
+    expect(folderFor(a.id)?.id).toBe(id);
+  });
+
+  it('groupProjects creating a new folder prunes the dragged project\'s emptied old folder', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const d = appState.addProject('D', '/d');
+    const e = appState.addProject('E', '/e');
+    const old = appState.groupProjects(b.id, a.id, 'Old')!; // folder [a, b]
+    const other = appState.groupProjects(c.id, d.id, 'Other')!; // folder [d, c]
+    appState.moveProjectToFolder(b.id, other); // old now holds only [a]
+
+    const id = appState.groupProjects(a.id, e.id, 'New');
+
+    expect(id).toBeTypeOf('string');
+    expect(id).not.toBe(old);
+    // old lost its last member -> deleted; only other and the new folder remain
+    expect(appState.projectFolders.map((x) => x.id)).toEqual([other, id]);
+    expect(appState.projectFolders[1]).toMatchObject({ name: 'New', projectIds: [e.id, a.id] });
+  });
+
+  it('moveProjectToFolder files a project under a folder and prunes the emptied source', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const d = appState.addProject('D', '/d');
+    const one = appState.groupProjects(b.id, a.id, 'One')!; // folder [a, b]
+    const two = appState.groupProjects(c.id, d.id, 'Two')!; // folder [d, c]
+    expect(appState.projectFolders.map((f) => f.id)).toEqual([one, two]);
+
+    appState.moveProjectToFolder(a.id, two);
+    expect(appState.projectFolders.map((f) => f.id)).toEqual([one, two]);
+    expect(appState.projectFolders[0].projectIds).toEqual([b.id]);
+    expect(appState.projectFolders[1].projectIds).toEqual([d.id, c.id, a.id]);
+
+    // Moving the last member out deletes the source folder.
+    appState.moveProjectToFolder(b.id, two);
+    expect(appState.projectFolders.map((f) => f.id)).toEqual([two]);
+    expect(appState.projectFolders[0].projectIds).toEqual([d.id, c.id, a.id, b.id]);
+  });
+
+  it('moveProjectToFolder is a no-op for unknown folder, unknown project or an existing member', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const f = appState.groupProjects(b.id, a.id, 'F')!;
+    const cb = vi.fn();
+    appState.on('folders-changed', cb);
+    appState.moveProjectToFolder(a.id, 'missing');
+    appState.moveProjectToFolder('missing', f);
+    appState.moveProjectToFolder(a.id, f);
+    expect(cb).not.toHaveBeenCalled();
+    expect(appState.projectFolders[0].projectIds).toEqual([a.id, b.id]);
+  });
+
+  it('moveProjectToTopLevel removes a member from its folder and inserts it before/after a target', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const f = appState.groupProjects(c.id, b.id, 'F')!; // folder [b, c]
+    // flat projects order is [a, b, c]
+    const foldersCb = vi.fn();
+    const changedCb = vi.fn();
+    appState.on('folders-changed', foldersCb);
+    appState.on('project-changed', changedCb);
+
+    appState.moveProjectToTopLevel(c.id, a.id, false);
+
+    expect(folderFor(c.id)).toBeUndefined();
+    expect(appState.projectFolders.find((x) => x.id === f)?.projectIds).toEqual([b.id]);
+    expect(appState.projects.map((p) => p.id)).toEqual([c.id, a.id, b.id]);
+    // A detached move changes folder membership AND top-level order.
+    expect(foldersCb).toHaveBeenCalledTimes(1);
+    expect(changedCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('moveProjectToTopLevel is a no-op when the project already sits at that spot', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const foldersCb = vi.fn();
+    const changedCb = vi.fn();
+    appState.on('folders-changed', foldersCb);
+    appState.on('project-changed', changedCb);
+
+    appState.moveProjectToTopLevel(b.id, a.id, true);
+
+    expect(appState.projects.map((p) => p.id)).toEqual([a.id, b.id]);
+    expect(foldersCb).not.toHaveBeenCalled();
+    expect(changedCb).not.toHaveBeenCalled();
+  });
+
+  it('moveProjectToTopLevel ignores an unknown target instead of moving the project to the end', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    appState.groupProjects(c.id, a.id, 'F'); // folder [a, c]
+    const foldersCb = vi.fn();
+    const changedCb = vi.fn();
+    appState.on('folders-changed', foldersCb);
+    appState.on('project-changed', changedCb);
+
+    appState.moveProjectToTopLevel(c.id, 'ghost', false);
+
+    expect(appState.projects.map((p) => p.id)).toEqual([a.id, b.id, c.id]);
+    expect(folderFor(c.id)).toBeDefined();
+    expect(foldersCb).not.toHaveBeenCalled();
+    expect(changedCb).not.toHaveBeenCalled();
+  });
+
+  it('moveProjectToTopLevel after a target and with a null target lands in the right spot', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    appState.groupProjects(c.id, a.id, 'F'); // folder [a, c]; b top-level
+
+    appState.moveProjectToTopLevel(c.id, b.id, true);
+    expect(appState.projects.map((p) => p.id)).toEqual([a.id, b.id, c.id]);
+
+    appState.moveProjectToTopLevel(c.id, null);
+    expect(appState.projects.map((p) => p.id)).toEqual([a.id, b.id, c.id]);
+  });
+
+  it('moveProjectToTopLevel deleting the last member removes the folder', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    appState.groupProjects(c.id, a.id, 'F'); // folder [a, c]
+
+    appState.moveProjectToTopLevel(a.id, b.id, false);
+    appState.moveProjectToTopLevel(c.id, b.id, false);
+
+    expect(appState.projectFolders).toEqual([]);
+  });
+
+  it('addProject with a folderId files the new project under that folder', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const f = appState.groupProjects(b.id, a.id, 'F')!;
+
+    const c = appState.addProject('C', '/c', undefined, f);
+    expect(appState.projectFolders[0].projectIds).toEqual([a.id, b.id, c.id]);
+
+    const d = appState.addProject('D', '/d', undefined, 'missing');
+    expect(folderFor(d.id)).toBeUndefined();
+    expect(appState.projectFolders).toHaveLength(1);
+  });
+
+  it('renameFolder trims, caps at MAX_PROJECT_NAME_LENGTH and ignores blank/unchanged/unknown', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const f = appState.groupProjects(b.id, a.id, 'Old')!;
+    const cb = vi.fn();
+    appState.on('folders-changed', cb);
+
+    appState.renameFolder(f, '  New  ');
+    expect(appState.projectFolders[0].name).toBe('New');
+    expect(cb).toHaveBeenCalledTimes(1);
+
+    appState.renameFolder(f, '   ');
+    appState.renameFolder(f, 'New');
+    appState.renameFolder('missing', 'X');
+    expect(cb).toHaveBeenCalledTimes(1);
+
+    appState.renameFolder(f, 'x'.repeat(MAX_PROJECT_NAME_LENGTH + 10));
+    expect(appState.projectFolders[0].name).toHaveLength(MAX_PROJECT_NAME_LENGTH);
+  });
+
+  it('reorderProjectInFolder moves a member id and ignores out-of-range indices', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const f = appState.groupProjects(b.id, a.id, 'F')!;
+    appState.moveProjectToFolder(c.id, f);
+    expect(appState.projectFolders[0].projectIds).toEqual([a.id, b.id, c.id]);
+
+    appState.reorderProjectInFolder(f, 2, 0);
+    expect(appState.projectFolders[0].projectIds).toEqual([c.id, a.id, b.id]);
+
+    const cb = vi.fn();
+    appState.on('folders-changed', cb);
+    appState.reorderProjectInFolder(f, 0, 0);
+    appState.reorderProjectInFolder(f, -1, 1);
+    appState.reorderProjectInFolder(f, 0, 9);
+    appState.reorderProjectInFolder('missing', 0, 1);
+    expect(cb).not.toHaveBeenCalled();
+  });
+
+  it('setFolderCollapsed toggles the flag, persists it, clears it on expand and ignores no-ops', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const f = appState.groupProjects(b.id, a.id, 'F')!;
+    const cb = vi.fn();
+    appState.on('folders-changed', cb);
+
+    appState.setFolderCollapsed(f, true);
+    expect(appState.projectFolders[0].collapsed).toBe(true);
+    expect(cb).toHaveBeenCalledTimes(1);
+    appState.flushPersist();
+    const saved = mockSave.mock.calls[mockSave.mock.calls.length - 1][0] as {
+      projectFolders?: Array<{ collapsed?: boolean }>;
+    };
+    expect(saved.projectFolders?.[0].collapsed).toBe(true);
+
+    appState.setFolderCollapsed(f, true); // already collapsed -> no-op
+    appState.setFolderCollapsed('missing', true);
+    expect(cb).toHaveBeenCalledTimes(1);
+
+    appState.setFolderCollapsed(f, false);
+    expect('collapsed' in appState.projectFolders[0]).toBe(false);
+    expect(cb).toHaveBeenCalledTimes(2);
+  });
+
+  describe('moveFolder', () => {
+    // Shows the list as the sidebar does: folders by name, loose projects by name.
+    const shown = () => topLevelBlocks(appState.projects, appState.projectFolders)
+      .map((b) => (b.kind === 'folder' ? `[${b.folder.name}]` : b.project.name)).join(' ');
+    const setup = () => {
+      const [a, b, x, y, z] = ['A', 'B', 'X', 'Y', 'Z'].map((n) => appState.addProject(n, `/${n}`));
+      const f = appState.groupProjects(a.id, b.id, 'F')!;
+      return { a, b, x, y, z, f };
+    };
+
+    it('moves a folder past loose projects in both directions and ignores no-ops', () => {
+      const { x, y, f } = setup();
+      expect(shown()).toBe('[F] X Y Z');
+      appState.moveFolder(f, x.id, true);
+      expect(shown()).toBe('X [F] Y Z');
+      appState.moveFolder(f, y.id, true);
+      expect(shown()).toBe('X Y [F] Z');
+      const cb = vi.fn();
+      appState.on('folders-changed', cb);
+      appState.moveFolder(f, y.id, true); // already there
+      appState.moveFolder(f, f, true);
+      appState.moveFolder(f, 'missing', true);
+      appState.moveFolder('missing', y.id, true);
+      expect(cb).not.toHaveBeenCalled();
+      appState.moveFolder(f, x.id, false);
+      expect(shown()).toBe('[F] X Y Z');
+      expect('afterProjectId' in appState.projectFolders[0]).toBe(false);
+    });
+
+    it('orders folders among themselves, also when they share a place', () => {
+      const { x, y, z, f } = setup();
+      const g = appState.groupProjects(y.id, z.id, 'G')!;
+      expect(shown()).toBe('[F] [G] X');
+      appState.moveFolder(g, f, false);
+      expect(shown()).toBe('[G] [F] X');
+      appState.moveFolder(g, x.id, true);
+      appState.moveFolder(f, x.id, true);
+      expect(shown()).toBe('X [F] [G]');
+    });
+
+    it('stays put when the project above it is filed, starred, moved or removed', () => {
+      const { x, y, f } = setup();
+      appState.moveFolder(f, y.id, true);
+      expect(shown()).toBe('X Y [F] Z');
+      appState.toggleProjectFavorite(y.id);
+      expect(shown()).toBe('X [F] Z');
+      appState.toggleProjectFavorite(y.id);
+      appState.moveProjectToFolder(x.id, f);
+      expect(shown()).toBe('[F] Y Z');
+      appState.moveFolder(f, y.id, true);
+      appState.removeProject(y.id);
+      expect(shown()).toBe('[F] Z');
+    });
+
+    it('a project dropped on either side of a folder lands on that side', () => {
+      const { x, y, z, f } = setup();
+      appState.moveFolder(f, x.id, true);
+      expect(shown()).toBe('X [F] Y Z');
+      appState.moveProjectToTopLevel(y.id, x.id, true); // stored order X Y is unchanged
+      expect(shown()).toBe('X Y [F] Z');
+      appState.moveProjectToTopLevel(y.id, z.id, false);
+      expect(shown()).toBe('X [F] Y Z');
+      appState.moveProjectToTopLevel(x.id, z.id, true);
+      expect(shown()).toBe('[F] Y Z X');
+    });
+
+    it('is saved and survives a reload', () => {
+      const { x, f } = setup();
+      appState.moveFolder(f, x.id, true);
+      appState.flushPersist();
+      const saved = mockSave.mock.calls[mockSave.mock.calls.length - 1][0] as PersistedState;
+      const live = saved.projects.map((p) => p.id);
+      expect(normalizeProjectFolders(saved.projectFolders, live)[0].afterProjectId).toBe(x.id);
+      expect(normalizeProjectFolders(saved.projectFolders, live.filter((id) => id !== x.id))[0]).not.toHaveProperty('afterProjectId');
+    });
+  });
+
+  it('ungroupFolder dissolves a folder, keeps members top-level and deletes an emptied key', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const f = appState.groupProjects(b.id, a.id, 'F')!; // folder [a, b]
+    const cb = vi.fn();
+    appState.on('folders-changed', cb);
+
+    appState.ungroupFolder(f);
+
+    expect(appState.projectFolders).toEqual([]);
+    expect('projectFolders' in (appState as unknown as { state: Record<string, unknown> }).state).toBe(false);
+    expect(appState.projects.map((p) => p.id)).toEqual([a.id, b.id, c.id]);
+    expect(cb).toHaveBeenCalledTimes(1);
+
+    appState.ungroupFolder('missing');
+    expect(cb).toHaveBeenCalledTimes(1);
+  });
+
+  it('ungroupFolder removes only the named folder and keeps the others', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const c = appState.addProject('C', '/c');
+    const d = appState.addProject('D', '/d');
+    const one = appState.groupProjects(a.id, b.id, 'One')!;
+    const two = appState.groupProjects(c.id, d.id, 'Two')!;
+
+    appState.ungroupFolder(one);
+
+    expect(appState.projectFolders.map((x) => x.id)).toEqual([two]);
+    expect(appState.projectFolders[0].projectIds).toEqual([d.id, c.id]);
+  });
+
+  it('removeProject deletes the folder it emptied', () => {
+    const a = appState.addProject('A', '/a');
+    const c = appState.addProject('C', '/c');
+    appState.groupProjects(c.id, a.id, 'F'); // folder [a, c]
+
+    appState.removeProject(c.id);
+    expect(appState.projectFolders[0].projectIds).toEqual([a.id]);
+
+    appState.removeProject(a.id);
+    expect(appState.projectFolders).toEqual([]);
+  });
+
+  it('load prunes dangling ids, duplicate membership, empty and malformed folders', async () => {
+    const project = (id: string) => ({
+      id,
+      name: id,
+      path: `/${id}`,
+      sessions: [],
+      activeSessionId: null,
+      layout: { mode: 'tabs' as const, splitPanes: [], splitDirection: 'horizontal' as const },
+    });
+    mockLoad.mockResolvedValue({
+      version: 1,
+      projects: [project('p1'), project('p2'), project('p3')],
+      activeProjectId: 'p1',
+      projectFolders: [
+        { id: 'f1', name: 'One', projectIds: ['p1', 'ghost', 'p1', 'p2'], collapsed: true },
+        { id: 'f1', name: 'Dup', projectIds: ['p1'] },
+        { id: 'f2', name: 'Empty', projectIds: ['ghost'] },
+        { name: 'NoId', projectIds: ['p2'] },
+        { id: 'f3', name: 'NoIds' },
+        { id: 'f4', name: 'Bad', projectIds: ['p3'], collapsed: 'yes' },
+        null,
+      ],
+    });
+    await appState.load();
+    // `collapsed` survives only as literal true; the expanded default omits it.
+    expect(appState.projectFolders).toEqual([
+      { id: 'f1', name: 'One', projectIds: ['p1', 'p2'], collapsed: true },
+      { id: 'f4', name: 'Bad', projectIds: ['p3'] },
+    ]);
+  });
+
+  it('load deletes the key when no folder survives, so an empty list is never saved', async () => {
+    const project = {
+      id: 'p1',
+      name: 'P',
+      path: '/p',
+      sessions: [],
+      activeSessionId: null,
+      layout: { mode: 'tabs' as const, splitPanes: [], splitDirection: 'horizontal' as const },
+    };
+    mockLoad.mockResolvedValue({
+      version: 1,
+      projects: [project],
+      activeProjectId: 'p1',
+      projectFolders: [{ id: 'f1', name: 'Empty', projectIds: [] }],
+    });
+    await appState.load();
+    expect(appState.projectFolders).toEqual([]);
+    appState.flushPersist();
+    const saved = mockSave.mock.calls[mockSave.mock.calls.length - 1][0] as Record<string, unknown>;
+    expect('projectFolders' in saved).toBe(false);
+  });
+
+  it('persists the folder list through the save payload', () => {
+    const a = appState.addProject('A', '/a');
+    const b = appState.addProject('B', '/b');
+    const f = appState.groupProjects(b.id, a.id, 'F')!;
+    appState.flushPersist();
+    const saved = mockSave.mock.calls[mockSave.mock.calls.length - 1][0] as {
+      projectFolders?: Array<{ id: string; name: string; projectIds: string[] }>;
+    };
+    expect(saved.projectFolders).toEqual([{ id: f, name: 'F', projectIds: [a.id, b.id] }]);
   });
 });
 
@@ -902,7 +1531,7 @@ describe('persist throttle', () => {
   it('clones an isolated mutation once, on the frame after the action', () => {
     vi.useFakeTimers();
     try {
-      appState.setPreference('theme', 'solo');
+      appState.setPreference('theme', 'solo' as never);
       expect(mockSave).not.toHaveBeenCalled();
       vi.advanceTimersByTime(FRAME_MS);
       expect(mockSave).toHaveBeenCalledTimes(1);
@@ -917,7 +1546,7 @@ describe('persist throttle', () => {
     (globalThis as { document?: unknown }).document = { hidden: true };
     vi.useFakeTimers();
     try {
-      appState.setPreference('theme', 'hidden-run');
+      appState.setPreference('theme', 'hidden-run' as never);
       expect(mockSave).not.toHaveBeenCalled();
       vi.advanceTimersByTime(200);
       expect(mockSave).toHaveBeenCalledTimes(1);
@@ -932,13 +1561,13 @@ describe('persist throttle', () => {
   it('coalesces frames inside the throttle window into one trailing save', () => {
     vi.useFakeTimers();
     try {
-      appState.setPreference('theme', 'a');
+      appState.setPreference('theme', 'a' as never);
       vi.advanceTimersByTime(FRAME_MS); // leading write
       expect(mockSave).toHaveBeenCalledTimes(1);
       // A burst that outlives its frame: every later frame returns early
       // because the trailing save is armed — one IPC for the whole window.
       for (let i = 0; i < 5; i++) {
-        appState.setPreference('theme', `v${i}`);
+        appState.setPreference('theme', `v${i}` as never);
         vi.advanceTimersByTime(FRAME_MS);
       }
       expect(mockSave).toHaveBeenCalledTimes(1);
@@ -1133,14 +1762,6 @@ describe('renameSession()', () => {
     expect(kanban.name).toBe('My Project - Kanban');
     expect(kanban.userRenamed).toBeUndefined();
   });
-
-  it('refuses to rename a project-tab session', () => {
-    const project = addProject('My Project');
-    const overview = appState.openProjectTab(project.id)!;
-    appState.renameSession(project.id, overview.id, 'Custom', true);
-    expect(overview.name).toBe('My Project - Overview');
-    expect(overview.userRenamed).toBeUndefined();
-  });
 });
 
 // --- Cross-slice payloads (PA-25 renderer half + the session-changed contract) ---
@@ -1221,7 +1842,7 @@ describe('archive gate transcript flags (PA-25)', () => {
     expect(rowFor(project.id, 'cli-1')?.transcriptAvailable).toBe(true);
   });
 
-  it('marks the row unavailable when the probe found no transcript', async () => {
+  it('removes the row when the probe found no transcript', async () => {
     probe.mockImplementation(async () => false);
     const { project, sessions } = addProjectWithSessions(1);
     appState.updateSessionCliId(project.id, sessions[0].id, 'cli-1');
@@ -1230,7 +1851,7 @@ describe('archive gate transcript flags (PA-25)', () => {
     appState.removeSession(project.id, sessions[0].id);
 
     expect(probeSync).not.toHaveBeenCalled();
-    expect(rowFor(project.id, 'cli-1')?.transcriptAvailable).toBe(false);
+    expect(rowFor(project.id, 'cli-1')).toBeUndefined();
   });
 
   it('probes the restored tabs after load, one at a time', async () => {
@@ -1257,11 +1878,9 @@ describe('archive gate transcript flags (PA-25)', () => {
   });
 });
 
-describe('resumeFromHistorySafe: missing transcript keeps the row honest', () => {
-  // The probe used to SILENTLY DELETE non-crash rows whose transcript was
-  // gone, taking the row's name and bookmark with it and leaving no
-  // explanation of why Resume stopped working. The row now survives, marked
-  // `transcriptAvailable: false`, and the UI is told why via the event.
+describe('resumeFromHistorySafe: missing transcript prunes the row', () => {
+  // A row whose transcript is gone cannot be resumed, so the probe removes it
+  // and emits transcript-missing with its name for the toast.
   let probe: ReturnType<typeof vi.fn>;
   beforeEach(() => {
     probe = vi.fn(async () => false);
@@ -1281,7 +1900,7 @@ describe('resumeFromHistorySafe: missing transcript keeps the row honest', () =>
     }];
   }
 
-  it('marks the row unavailable, persists, and emits transcript-missing instead of deleting', async () => {
+  it('removes the row, persists, and emits transcript-missing with its name', async () => {
     const project = addProject();
     addClosedRow(project);
     const cb = vi.fn();
@@ -1291,15 +1910,13 @@ describe('resumeFromHistorySafe: missing transcript keeps the row honest', () =>
     const result = await appState.resumeFromHistorySafe(project.id, 'h1');
 
     expect(result).toBeUndefined();
-    const row = project.sessionHistory!.find((a) => a.id === 'h1');
-    expect(row).toBeDefined();
-    expect(row!.transcriptAvailable).toBe(false);
+    expect(project.sessionHistory!.find((a) => a.id === 'h1')).toBeUndefined();
     appState.flushPersist();
     expect(mockSave).toHaveBeenCalled();
-    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1', name: 'Old session' });
   });
 
-  it('leaves crash rows exactly as they were: no mark, no event, no delete', async () => {
+  it('removes a crash row when its transcript is missing too', async () => {
     const project = addProject();
     addClosedRow(project, { exitReason: 'unhandled_rejection', exitCode: 1 });
     const cb = vi.fn();
@@ -1308,10 +1925,8 @@ describe('resumeFromHistorySafe: missing transcript keeps the row honest', () =>
     const result = await appState.resumeFromHistorySafe(project.id, 'h1');
 
     expect(result).toBeUndefined();
-    const row = project.sessionHistory!.find((a) => a.id === 'h1');
-    expect(row).toBeDefined();
-    expect(row!.transcriptAvailable).toBeUndefined();
-    expect(cb).not.toHaveBeenCalled();
+    expect(project.sessionHistory!.find((a) => a.id === 'h1')).toBeUndefined();
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1', name: 'Old session' });
   });
 
   it('resumes and carries the liveSessionId of the source row as resumeSourceSessionId', async () => {
@@ -1378,7 +1993,7 @@ describe('resumeFromHistorySafe: chained resume source dirs', () => {
     expect(probedDirs()).toEqual(['ui-src', 'ui-gen2']);
   });
 
-  it('marks and emits when both dirs miss', async () => {
+  it('removes the row and emits when both dirs miss', async () => {
     const project = addProject();
     addPiRow(project, { resumeSourceSessionId: 'ui-src' });
     const cb = vi.fn();
@@ -1388,11 +2003,11 @@ describe('resumeFromHistorySafe: chained resume source dirs', () => {
 
     expect(session).toBeUndefined();
     expect(probedDirs()).toEqual(['ui-src', 'ui-gen2']);
-    expect(project.sessionHistory![0].transcriptAvailable).toBe(false);
-    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
+    expect(project.sessionHistory).toHaveLength(0);
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1', name: 'Gen 2' });
   });
 
-  it('leaves a crash row untouched even when both dirs miss', async () => {
+  it('removes a crash row when both dirs miss too', async () => {
     const project = addProject();
     addPiRow(project, { resumeSourceSessionId: 'ui-src', exitReason: 'unhandled_rejection', exitCode: 1 });
     const cb = vi.fn();
@@ -1401,8 +2016,8 @@ describe('resumeFromHistorySafe: chained resume source dirs', () => {
     const session = await appState.resumeFromHistorySafe(project.id, 'h1');
 
     expect(session).toBeUndefined();
-    expect(project.sessionHistory![0].transcriptAvailable).toBeUndefined();
-    expect(cb).not.toHaveBeenCalled();
+    expect(project.sessionHistory).toHaveLength(0);
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1', name: 'Gen 2' });
   });
 
   it('probes once for a non-Pi provider (main ignores the dir there)', async () => {
@@ -1415,41 +2030,8 @@ describe('resumeFromHistorySafe: chained resume source dirs', () => {
 
     expect(session).toBeUndefined();
     expect(probedDirs()).toEqual(['ui-src']);
-    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1' });
-  });
-});
-
-describe('githubLastSeen cap (UI2-3)', () => {
-  it('keeps only the newest 200 entries when a single item is stamped past the cap', () => {
-    const project = addProject();
-    const seen: Record<string, string> = {};
-    for (let i = 0; i < 200; i++) seen[`old-${i}`] = `2026-01-01T00:00:${String(i % 60).padStart(2, '0')}Z`;
-    project.githubLastSeen = seen;
-
-    appState.setGithubItemSeen(project.id, 'new-1', '2026-06-01T00:00:00Z');
-
-    const ids = Object.keys(project.githubLastSeen!);
-    expect(ids).toHaveLength(200);
-    expect(project.githubLastSeen!['new-1']).toBe('2026-06-01T00:00:00Z');
-    // The 199 newest olds survive; exactly the oldest (2026-01-01T00:00:00Z) is evicted.
-    expect(ids.filter((id) => id.startsWith('old-'))).toHaveLength(199);
-    expect(project.githubLastSeen!['old-0']).toBeUndefined();
-  });
-
-  it('caps bulk stamps and skips persist when nothing changed', () => {
-    const project = addProject();
-    const entries: Record<string, string> = {};
-    for (let i = 0; i < 250; i++) entries[`bulk-${i}`] = `2026-02-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`;
-
-    appState.setGithubItemsSeenBulk(project.id, entries);
-    expect(Object.keys(project.githubLastSeen!)).toHaveLength(200);
-    // Newest bulk entries (13:00+) survive; the 50 oldest are gone.
-    expect(project.githubLastSeen!['bulk-249']).toBeDefined();
-    expect(project.githubLastSeen!['bulk-0']).toBeUndefined();
-
-    mockSave.mockClear();
-    appState.setGithubItemsSeenBulk(project.id, { 'bulk-249': '2026-02-01T00:00:09Z' });
-    expect(mockSave).not.toHaveBeenCalled();
+    expect(project.sessionHistory).toHaveLength(0);
+    expect(cb).toHaveBeenCalledWith({ projectId: project.id, archivedId: 'h1', name: 'Gen 2' });
   });
 });
 
@@ -1464,7 +2046,7 @@ describe('flushPersist synchronous flush (S1-03)', () => {
 
     expect(mockSaveSync).toHaveBeenCalledTimes(1);
     expect(mockSave).not.toHaveBeenCalled();
-    const written = mockSaveSync.mock.calls[0][0] as { projects: { name: string }[] };
+    const written = (mockSaveSync.mock.calls[0] as unknown[])[0] as { projects: { name: string }[] };
     expect(written.projects[0].name).toBe('Test');
   });
 
@@ -1478,7 +2060,7 @@ describe('flushPersist synchronous flush (S1-03)', () => {
     appState.flushPersistSync();
 
     expect(mockSaveSync).toHaveBeenCalledTimes(1);
-    expect((mockSaveSync.mock.calls[0][0] as { projects: { name: string }[] }).projects[0].name).toBe('Renamed');
+    expect(((mockSaveSync.mock.calls[0] as unknown[])[0] as { projects: { name: string }[] }).projects[0].name).toBe('Renamed');
   });
 });
 

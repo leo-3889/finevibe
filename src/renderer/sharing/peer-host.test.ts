@@ -55,15 +55,18 @@ import {
   isConnected,
   getShareMode,
   _resetForTesting,
+  _pendingForTesting,
 } from './peer-host.js';
 
 interface FakeDC {
   send: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
   readyState: 'open' | 'closed';
+  bufferedAmount: number;
   onopen: (() => void) | null;
   onmessage: ((ev: { data: string }) => void) | null;
   onclose: (() => void) | null;
+  onbufferedamountlow: (() => void) | null;
 }
 
 interface FakePC {
@@ -98,9 +101,11 @@ beforeEach(() => {
         send: vi.fn(),
         close: vi.fn(),
         readyState: 'open',
+        bufferedAmount: 0,
         onopen: null,
         onmessage: null,
         onclose: null,
+        onbufferedamountlow: null,
       };
       lastDc = dc;
       return dc;
@@ -553,5 +558,103 @@ describe('native resource teardown', () => {
     stopShare('s1');
     expect(onDisc).toHaveBeenCalledTimes(1);
     expect(isSharing('s1')).toBe(false);
+  });
+});
+
+// Share-path redundant-encode cut: pending pieces carry their exact UTF-8
+// byte size (computed once by the chunker) instead of every accounting site
+// re-encoding the piece through TextEncoder. These tests pin
+// carried size === utf8ByteLength(piece) on all three branches: enqueue,
+// readonly shed, drain.
+describe('carried piece sizes (share-path redundant-encode cut)', () => {
+  const KEY = '0123456789abcdef0123456789abcdef';
+  const CHUNK_BUDGET = 200 * 1024 - 64; // DATA_CHUNK_BUDGET
+  const MAX_PENDING = 4 * 1024 * 1024; // MAX_PENDING_BYTES
+  const encoder = new TextEncoder();
+
+  // Cycle through 1/2/3/4-byte UTF-8 code points (ASCII, U+00E9, U+20AC,
+  // U+1F600) with an ASCII marker prefix per chunk.
+  function mixedChunk(seed: number, units: number): string {
+    const chars = ['a', '\u00e9', '\u20ac', '\u{1F600}'];
+    let s = `b${seed}-`;
+    for (let i = 0; i < units; i++) s += chars[(i + seed) % 4];
+    return s;
+  }
+
+  async function authed(mode: 'readonly' | 'readwrite'): Promise<FakeDC> {
+    startShare('s1', mode, KEY);
+    lastDc!.onopen?.();
+    deliver({ type: 'auth-response', response: 'expected-response' });
+    await new Promise((r) => setTimeout(r, 0));
+    sentMessages.length = 0;
+    return lastDc!;
+  }
+
+  function dataPayloads(): string[] {
+    return sentMessages
+      .filter((s) => (s.msg as { type: string }).type === 'data')
+      .map((s) => (s.msg as { payload: string }).payload);
+  }
+
+  it('enqueue: every carried size equals utf8ByteLength of its piece', async () => {
+    const dc = await authed('readonly');
+    // Park the drain (C3RP-03 backpressure) so the queue stays observable.
+    dc.bufferedAmount = 2 * 1024 * 1024;
+    const payload = mixedChunk(0, 100_000); // ~250 KB -> multiple pieces
+    broadcastData('s1', payload);
+    expect(dataPayloads()).toHaveLength(0);
+    const snap = _pendingForTesting('s1')!;
+    expect(snap.pieces.length).toBeGreaterThan(1);
+    let sum = 0;
+    for (const p of snap.pieces) {
+      expect(p.bytes).toBe(encoder.encode(p.text).length);
+      expect(p.bytes).toBeLessThanOrEqual(CHUNK_BUDGET);
+      sum += p.bytes;
+    }
+    expect(snap.pendingBytes).toBe(sum);
+    expect(snap.pieces.map((p) => p.text).join('')).toBe(payload);
+  });
+
+  it('readonly shed: the carried size pairs with the shifted piece', async () => {
+    const dc = await authed('readonly');
+    dc.bufferedAmount = 2 * 1024 * 1024; // drain parked; backlog grows past the cap
+    const TOTAL = 60;
+    for (let i = 0; i < TOTAL; i++) broadcastData('s1', mixedChunk(i, 40_000)); // ~100 KB each
+    const snap = _pendingForTesting('s1')!;
+    // Shedding holds the backlog at or below the cap ...
+    expect(snap.pendingBytes).toBeLessThanOrEqual(MAX_PENDING);
+    // ... and the accounting still matches exactly the pieces that remain.
+    let sum = 0;
+    for (const p of snap.pieces) {
+      expect(p.bytes).toBe(encoder.encode(p.text).length);
+      sum += p.bytes;
+    }
+    expect(snap.pendingBytes).toBe(sum);
+    const retained = snap.pieces.map((p) => p.text).join('');
+    expect(retained.endsWith(mixedChunk(TOTAL - 1, 40_000))).toBe(true); // newest kept
+    expect(retained.startsWith('b0-')).toBe(false); // oldest shed
+  });
+
+  it('drain: coalesces by carried sizes with full payload integrity, then empties', async () => {
+    const dc = await authed('readwrite');
+    dc.bufferedAmount = 2 * 1024 * 1024;
+    const payload = mixedChunk(3, 100_000);
+    broadcastData('s1', payload);
+    const before = _pendingForTesting('s1')!;
+    for (const p of before.pieces) {
+      expect(p.bytes).toBe(encoder.encode(p.text).length);
+    }
+    // Unblock: 'bufferedamountlow' resumes the drain (C3RP-03).
+    dc.bufferedAmount = 0;
+    dc.onbufferedamountlow?.();
+    const payloads = dataPayloads();
+    expect(payloads.join('')).toBe(payload);
+    for (const p of payloads) {
+      // Coalescing by carried sizes never exceeds the true UTF-8 budget.
+      expect(encoder.encode(p).length).toBeLessThanOrEqual(CHUNK_BUDGET);
+    }
+    const after = _pendingForTesting('s1')!;
+    expect(after.pieces).toHaveLength(0);
+    expect(after.pendingBytes).toBe(0);
   });
 });

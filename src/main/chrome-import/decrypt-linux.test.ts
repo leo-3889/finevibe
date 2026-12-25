@@ -18,12 +18,12 @@ beforeEach(() => {
   _resetCache();
 });
 
-function encryptValue(plaintext: string, passphrase: string): Buffer {
+function encryptValue(plaintext: string, passphrase: string, prefix = 'v11'): Buffer {
   const key = crypto.pbkdf2Sync(passphrase, 'saltysalt', 1, 16, 'sha1');
   const iv = Buffer.alloc(16, ' ');
   const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf-8'), cipher.final()]);
-  return Buffer.concat([Buffer.from('v10'), encrypted]);
+  return Buffer.concat([Buffer.from(prefix), encrypted]);
 }
 
 describe('decrypt-linux', () => {
@@ -55,6 +55,13 @@ describe('decrypt-linux', () => {
     expect(getKeyError()).toMatch(/keyring/i);
   });
 
+  it('decrypts v10 with the fixed password and never asks the keyring', () => {
+    mockExec.mockReturnValue('keyring-passphrase\n');
+    expect(decryptValue(encryptValue('abc', FALLBACK_PASS, 'v10')).toString('utf-8')).toBe('abc');
+    expect(mockExec).not.toHaveBeenCalled();
+    expect(getKeyError()).toBeNull();
+  });
+
   it('maps a secret-tool timeout to the keyring-unavailable reason', () => {
     mockExec.mockImplementation(() => {
       throw Object.assign(new Error('spawnSync secret-tool ETIMEDOUT'), { code: 'ETIMEDOUT' });
@@ -79,6 +86,6 @@ describe('decryptChromeValue (Linux pipeline, keyring fallback)', () => {
     const res = decryptChromeValue(encryptValue('abcd', 'keyring-passphrase'), false);
     expect(res.text).toBeNull();
     expect(res.keyError).toMatch(/keyring password not found/i);
-    expect(res.keyError).toMatch(/bad decrypt/i);
+    expect(res.keyError).toMatch(/bad.decrypt/i);
   });
 });

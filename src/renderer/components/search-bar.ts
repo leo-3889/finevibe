@@ -2,6 +2,7 @@ import { SearchAddon } from '@xterm/addon-search';
 import { Terminal } from '@xterm/xterm';
 import { getSearchAddon, getTerminalInstance } from './terminal-pane.js';
 import { getShellTerminalInstance } from './project-terminal.js';
+import { t } from '../i18n.js';
 
 export interface SearchResultState {
   currentIndex: number;
@@ -142,7 +143,7 @@ export function showSearchBar(sessionId: string, backend: SearchBackend): void {
 
   const input = document.createElement('input');
   input.type = 'text';
-  input.placeholder = 'Search...';
+  input.placeholder = t('searchBar.placeholder');
   input.spellcheck = false;
 
   const resultCount = document.createElement('span');
@@ -151,27 +152,27 @@ export function showSearchBar(sessionId: string, backend: SearchBackend): void {
   const matchCaseBtn = document.createElement('button');
   matchCaseBtn.className = 'search-toggle-btn';
   matchCaseBtn.textContent = 'Aa';
-  matchCaseBtn.title = 'Match Case';
+  matchCaseBtn.title = t('searchBar.matchCase');
 
   const regexBtn = document.createElement('button');
   regexBtn.className = 'search-toggle-btn';
   regexBtn.textContent = '.*';
-  regexBtn.title = 'Use Regular Expression';
+  regexBtn.title = t('searchBar.regex');
 
   const prevBtn = document.createElement('button');
   prevBtn.className = 'search-nav-btn';
   prevBtn.textContent = '\u2191';
-  prevBtn.title = 'Previous Match (Shift+Enter)';
+  prevBtn.title = t('searchBar.previousMatch');
 
   const nextBtn = document.createElement('button');
   nextBtn.className = 'search-nav-btn';
   nextBtn.textContent = '\u2193';
-  nextBtn.title = 'Next Match (Enter)';
+  nextBtn.title = t('searchBar.nextMatch');
 
   const closeBtn = document.createElement('button');
   closeBtn.className = 'search-nav-btn search-close-btn';
   closeBtn.textContent = '\u2715';
-  closeBtn.title = 'Close (Escape)';
+  closeBtn.title = t('searchBar.close');
 
   bar.appendChild(input);
   bar.appendChild(resultCount);
@@ -279,6 +280,6 @@ export function destroySearchBar(sessionId: string): void {
 
 function formatSearchResultText(query: string, state: SearchResultState): string {
   if (!query) return '';
-  if (state.totalCount === 0) return 'No results';
-  return `${Math.max(state.currentIndex + 1, 1)} of ${state.totalCount}`;
+  if (state.totalCount === 0) return t('searchBar.noResults');
+  return t('searchBar.resultPosition', { current: Math.max(state.currentIndex + 1, 1), total: state.totalCount });
 }

@@ -6,11 +6,11 @@ import type { BrowserWindow } from 'electron';
 import type { CliProvider, TranscriptDescriptor, TranscriptDiscovery } from './provider';
 import type { CliProviderMeta, ProviderConfig, SettingsValidationResult } from '../../shared/types';
 import { removeEnvKey } from '../../shared/env-vars';
-import { tokenizeArgs } from '../../shared/launch-args';
+import { promptArg, tokenizeArgs } from '../../shared/launch-args';
 import { getFullPath } from '../pty-manager';
 import { installStatusLineScript, cleanupAll as cleanupHookStatus } from '../hook-status';
 import { startConfigWatcher as startConfigWatch, stopConfigWatcher as stopConfigWatch } from '../config-watcher';
-import { getClaudeConfig, isManagedMcpConfigDir } from '../claude-cli';
+import { getClaudeConfig, isManagedMcpConfigDir, warmSupportedHookEvents } from '../claude-cli';
 import { guardedInstall, validateSettings, reinstallSettings } from '../settings-guard';
 import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
 import { MAX_INDEX_BYTES, MAX_INDEX_FILE_BYTES, IndexTextBudget, UUID_RE, claudeProjectSlug, collectProfileRoots, TranscriptDiscoveryScan, readdirForDiscovery } from './transcript-utils';
@@ -62,7 +62,9 @@ export class ClaudeProvider implements CliProvider {
       costTracking: true,
       contextWindow: true,
       hookStatus: true,
-      configReading: true,
+      // The only provider whose MCP config files pass addMcpServer's
+      // writable-path allowlist.
+      mcpWritable: true,
       shiftEnterNewline: true,
       pendingPromptTrigger: 'startup-arg',
       planModeArg: '--permission-mode plan',
@@ -118,7 +120,7 @@ export class ClaudeProvider implements CliProvider {
       args.push('--append-system-prompt', opts.systemPrompt);
     }
     if (opts.initialPrompt) {
-      args.push(opts.initialPrompt);
+      args.push(promptArg(opts.initialPrompt));
     }
     if (opts.extraArgs) {
       args.push(...tokenizeArgs(opts.extraArgs));
@@ -127,6 +129,7 @@ export class ClaudeProvider implements CliProvider {
   }
 
   async installHooks(win?: BrowserWindow | null, _projectPath?: string): Promise<void> {
+    await warmSupportedHookEvents();
     await guardedInstall(win ?? null);
   }
 

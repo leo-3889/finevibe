@@ -1,6 +1,68 @@
 # FineVibe contributor guide
 
-FineVibe is an Electron desktop IDE for seven CLI backends: Claude Code, Codex CLI, GitHub Copilot, Gemini CLI, Pi, Pi-Bolt, and Oh my Pi. Source builds use Node 24 (`.nvmrc`). The published npm launcher accepts Node 18+ and downloads a packaged app.
+FineVibe is an Electron desktop IDE for seven CLI backends: Claude Code, Codex CLI, GitHub Copilot, Gemini
+CLI, Pi, Pi-Bolt, and Oh my Pi. Source builds use Node 24 (`.nvmrc`). The published npm launcher accepts Node
+18+ and downloads a packaged app.
+
+## Architecture
+
+FineVibe is a terminal multiplexer: the main process owns every CLI process and all durable state; the
+renderer only draws and asks. Nothing in the renderer touches a pipe, a file or a child process directly.
+
+### Process trees
+
+| Tree | Runtime | Owns |
+|---|---|---|
+| `src/main` | Node (Electron main) | PTY spawning, provider registry, IPC handlers, state file, watchers, hook/status ingestion, menu, updater |
+| `src/preload` | sandboxed preload | the single boundary: `window.finevibe` (`pty`, `session`, `fs`, `git`, `github`, `shell`, ...). No local `require` - only electron/events/timers/url |
+| `src/renderer` | browser world, no framework | DOM UI, xterm.js panes, state modules (`state.ts`, `state/`), `components/` |
+| `src/shared` | both | `types.ts` (incl. `ProviderId`), pure helpers: `platform.ts`, `constants.ts`, `launch-args.ts`, `env-vars.ts` |
+
+Entry points: `src/main/main.ts` (single-instance gate, boot phases, window, quit cleanup), `src/preload/preload.ts`
+(the `FineVibeApi` surface), `src/renderer/index.ts` (wires components to channels and `appState`).
+
+### Key components
+
+- **Providers** - `src/main/providers/registry.ts` registers seven implementations
+  (`claude-`, `codex-`, `copilot-`, `gemini-`, `pi-`, `pi-bolt-`, `omp-provider.ts`) behind one
+  `CliProvider` interface (`provider.ts`): `resolveBinaryPath`, `buildEnv`, `buildArgs`, config read,
+  hooks, cleanup. Optional capability declaration, never assumed
+  (`CliProviderCapabilities` in `shared/types.ts`).
+- **PTY layer** - `src/main/pty-manager.ts`: one PTY per session, data streamed out, flow control
+  (`setFlowControl`) for backpressure, exit tears the session record down.
+- **IPC** - `src/main/ipc-handlers.ts` plus domain modules (`ipc/app-`, `ipc/fs-`, `ipc/git-`,
+  `ipc/leaf-`, `ipc/support-domains.ts`). `ipc/safe-on.ts` wraps every `ipcMain.on` body so one throw
+  cannot kill main (and with it every PTY); `ipc-channel-parity.test.ts` statically proves preload and
+  main agree on every channel.
+- **State** - `src/main/store.ts` -> `~/.finevibe/state.json` (throttled writes, `.good` last-known-good
+  fallback), mirrored in the renderer by `state.ts` + `state/persist-engine.ts`.
+- **Status / cost / titles** - CLI hooks write `.status`/`.cost`/`.name` files into a uid-scoped temp
+  dir (`getStatusDir()` in `hook-status.ts`); `BoundedEventReader` over chokidar pushes them to the
+  renderer (`session-activity.ts`, `session-cost.ts`, `session-title.ts`).
+- **Watchers** - `file-watcher.ts`, `git-watcher.ts`, `config-watcher.ts`, and the provider
+  `*-session-watcher.ts` family; all disposed in quit cleanup.
+
+### Data flow (one launch)
+
+`renderer` keypress -> `window.finevibe.pty.create()` -> preload `ipcRenderer.invoke('pty:create')` ->
+`ipcMain.handle` -> provider `buildEnv`/`buildArgs` -> `pty-manager` spawn -> PTY bytes ->
+`pty:data` push -> `terminal-pane` xterm -> hook writes status files -> status push -> status rail,
+unread badge, notifications.
+
+### Design decisions
+
+- **Renderer is unprivileged.** Sandbox and `nodeIntegration` off, `app://` scheme (which is also what
+  makes the ESM renderer bundle loadable), webview guests pinned (`webview-guest-pin.ts`).
+- **One typed boundary.** Cross-process payloads are primitives + shapes from `shared/types.ts`; nothing
+  shared is mutable.
+- **Failures stay local.** Per-channel wrappers, `.good` state fallback, console throttle, bounded
+  watcher readers.
+- **Bounded collections.** Every module-level `Map`/`Set` in `src/main` is capped or teardown-bound
+  (see Current contracts).
+
+Deeper detail lives in the routed docs, not here: [provider-contracts.md](docs/provider-contracts.md),
+[session-lifecycle.md](docs/session-lifecycle.md), [security-boundaries.md](docs/security-boundaries.md),
+[ui-conventions.md](docs/ui-conventions.md).
 
 ## Build and checks
 
@@ -9,52 +71,104 @@ npm install
 npm run build
 npm test
 npm run test:coverage   # suite + coverage floor (raises as coverage grows)
+npm run test:gates      # docs:check + typecheck + coverage; pack/dist scripts run it first
+npm run test:e2e:docker # contained E2E: one reused container, isolated HOME/state
 npx tsc -p tsconfig.renderer.json --noEmit
 git diff --check
 ```
 
-`npm start` builds before launching. There is no hot reload.
+`npm start` builds before launching. There is no hot reload. The E2E suite
+(`src/e2e/**`, [testing.md](docs/testing.md)) launches the real app and is
+container-only: it refuses to run on the host, and the runner proves the host
+was untouched before/after.
 
 ## Todos layout (local-only, gitignored)
 
 `todos/` is never committed. Its shape is fixed:
 
-- `todos/AUDIT_STATUS.md` - the ONLY audit result file: open bugs + open improvements, always consolidated. Never create a second live audit, agenda, or owner file - merge into it.
+- `todos/AUDIT_STATUS.md` - the ONLY audit result file: open bugs + open improvements, always consolidated.
+  Never create a second live audit, agenda, or owner file - merge into it.
 - `todos/features/` - ALL feature plans (plus their runbooks/checklists).
-- `todos/archives/` - everything closed. The moment any part of an audit (a row, a phase, a whole audit doc) is done, it moves here in the same session, as a dated copy; the live file keeps only open items. A closed feature plan moves here too.
+- `todos/archives/` - everything closed. The moment any part of an audit (a row, a phase, a whole audit doc)
+  is done, it moves here in the same session, as a dated copy; the live file keeps only open items. A closed
+  feature plan moves here too.
 
-When work is complete, propose an audit of the work done to the user (what changed, evidence, risks) and run it on their go-ahead. The audit's findings then follow this layout: open items stay in `AUDIT_STATUS.md`, closed phases move to `archives/`.
+When work is complete, propose an audit of the work done to the user (what changed, evidence, risks) and run
+it on their go-ahead. The audit's findings then follow this layout: open items stay in `AUDIT_STATUS.md`,
+closed phases move to `archives/`.
+
+## Scratch and lane hygiene
+
+What a session creates is the session's to remove - the global rule in `~/.pi/agent/AGENTS.md`
+("Disk hygiene (agent artifacts)") applies here with these project specifics:
+
+- `.audit-tmp/` (lane briefs, reports, receipts) exists only while a wave runs. When the audit or wave
+  closes, its findings move to `todos/archives/` as one dated file and the folder is deleted - never kept
+  "for evidence".
+- Lane worktrees and per-lane build dirs are removed at lane end; one build dir per project (no
+  `target-main` beside `target`, no project clone beside itself). A lane cut off by its timeout is resumed
+  and its dirs cleaned before the wave closes.
+- Before declaring a task complete, `du -sh` the dirs the work touched and report the measured number in the
+  final reply. A cleanup claim without a size is not a cleanup claim.
 
 ## Current contracts
 
-Start at [docs/README.md](docs/README.md): it routes each kind of change to the one or two docs to read, and every contract doc opens with **Read this when** / **Key facts**. Do not load all docs; they total ~450 KB.
+Start at [docs/README.md](docs/README.md): its route-by-task table names the one or two docs a change needs,
+and
+every contract doc opens with **Read this when** / **Key facts** plus a linked **Sections** list. Do not load
+all
+docs; they total about 475 KB. The per-file size, `read_when`, section list and cited code targets live in
+[docs/index.json](docs/index.json), generated by `dev/audit/docs-manifest.js` and checked by `npm run
+docs:check`
+- that is the routing index for an agent, not this file. The [feature reference](docs/FEATURES.md) routes a
+user-facing feature to its topic file under `docs/features/`; a new feature gets the next `§N` there plus a
+section-map row.
 
-- [Provider contracts](docs/provider-contracts.md) - registry, profiles, spawn arguments, transcripts and status sources.
-- [Session lifecycle](docs/session-lifecycle.md) - PTY exit, title adoption, Kanban sync, persistence and watchers.
-- [Security boundaries](docs/security-boundaries.md) - renderer/main boundary, paths, sharing and browser data.
-- [Performance and resource limits](docs/performance.md) - search cancellation/cache storage, preview paging, event retention and remaining measurements.
-- [UI conventions](docs/ui-conventions.md) - components, widgets, i18n and project layout.
-- [Claude hook compatibility](HOOKS.md) - version-specific event payloads and status mapping.
-- [Packaging and releases](docs/packaging.md) - artifact matrix, deb build requirements and verification.
-- [Feature reference](docs/FEATURES.md) - router to the ten topic files under `docs/features/` (every feature with behavior, owning module, test mapping); numeric limits and coverage gaps are in `docs/features/limits.md`. A new feature gets the next `§N` in its topic file plus a section-map row.
-- [Git history and remotes](docs/git-history.md) - the standing fork-rebuild constraint: rebase recipe, the never-force-push branch, which remote pushes.
-- Module-level `Map`/`Set` in `src/main` MUST be capped (exported cap constant + LRU/FIFO eviction per the `fs-utils.ts` idiom), teardown-bound, or transient - enforced by `src/main/module-map-governance.test.ts`; a new collection requires an allowlist entry naming its bound class.
+Module-level `Map`/`Set` in `src/main` MUST be capped (exported cap constant + LRU/FIFO eviction per the
+`fs-utils.ts` idiom), teardown-bound, or transient - enforced by `src/main/module-map-governance.test.ts`; a
+new
+collection requires an allowlist entry naming its bound class.
 
-Use `src/main/platform.ts` for OS checks and platform path helpers. Build path expectations with `path.join` or `path.resolve` in tests, including on Windows.
+Use `src/main/platform.ts` for OS checks and platform path helpers. Build path expectations with `path.join`
+or `path.resolve` in tests, including on Windows.
 
-After implementation, review changed code for correctness and unnecessary complexity, run the relevant tests, and update the linked contracts. A change that invalidates a claim in `.claude/skills/*/SKILL.md` updates that skill in the same commit - the skills are executable instructions for future sessions, and a stale one is worse than none (e.g. `add-npm-dependency`'s build gate, `ui-dev`'s component/CSS inventory, `import-legacy-settings`' migration premise). When you add a renderer component, CSS file, provider capability, or packaging step, check whether a skill documents it. `/code-review` and `/simplify` have no definitions in this repository; perform those checks directly when the commands are unavailable. Do not commit, push or create a PR unless requested. `CHANGELOG.md` is generated by the release workflow - edit `.claude/commands/release-notes.md` output only when preparing a local release, and never hand-edit `CHANGELOG.md` by hand on a feature branch.
+After implementation, review changed code for correctness and unnecessary complexity, run the relevant tests,
+and update the linked contracts. A change that invalidates a claim in `.claude/skills/*/SKILL.md` updates that
+skill in the same commit - the skills are executable instructions for future sessions, and a stale one is
+worse than none (e.g. `add-npm-dependency`'s build gate, `ui-dev`'s component/CSS inventory,
+`import-legacy-settings`' migration premise). When you add a renderer component, CSS file, provider
+capability, or packaging step, check whether a skill documents it. `/code-review` and `/simplify` have no
+definitions in this repository; perform those checks directly when the commands are unavailable. Do not
+commit, push or create a PR unless requested. `CHANGELOG.md` is generated by the release workflow - edit
+`.claude/commands/release-notes.md` output only when preparing a local release, and never hand-edit
+`CHANGELOG.md` by hand on a feature branch.
 
 ## Git history constraint (standing)
 
-The fork `leo-3889/finevibe` MUST stay able to rebuild/rebase onto `origin` (`elirantutia/vibeyard` main). NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` (it backs open upstream PR #167 - its published history is not ours to change) and never rewrite pre-rename commits. Keep `origin` fetchable: do not prune the remote, its refs, or fetched objects the fork descends from. Rebuild recipe: temp branch off `main` -> `git fetch origin && git rebase origin/main` on it -> full gate at the rebased tip -> fast-forward `main` (no merge commit, no force) -> push. If the recipe ever needs a force-push, merge commit, or rewrite to finish, the constraint is already broken - fix the history first, never the recipe. (Full text: [docs/git-history.md](docs/git-history.md).)
+The fork `leo-3889/finevibe` MUST stay able to rebuild/rebase onto `origin` (`elirantutia/vibeyard` main).
+NEVER force-push or history-rewrite `feat/multi-provider-status-and-profile-scoping` (it backs open upstream
+PR #167 - its published history is not ours to change) and never rewrite pre-rename commits. Keep `origin`
+fetchable: do not prune the remote, its refs, or fetched objects the fork descends from. Rebuild recipe: temp
+branch off `main` -> `git fetch origin && git rebase origin/main` on it -> full gate at the rebased tip ->
+fast-forward `main` (no merge commit, no force) -> push. If the recipe ever needs a force-push, merge commit,
+or rewrite to finish, the constraint is already broken - fix the history first, never the recipe. (Full text:
+[docs/git-history.md](docs/git-history.md).)
 
 ## Skills
 
-`.claude/skills/` is the single source of repo-maintenance knowledge: `add-npm-dependency`, `import-legacy-settings`, `commit`, `plan-status-audit`, `ui-dev`, `windows-packaging` (plus the `/release-notes`, `/release` commands in `.claude/commands/`).
+`.claude/skills/` is the single source of repo-maintenance knowledge: `add-npm-dependency`,
+`import-legacy-settings`, `commit`, `plan-status-audit`, `ui-dev`, `windows-packaging` (plus the
+`/release-notes`, `/release` commands in `.claude/commands/`).
 
-Claude Code discovers `.claude/skills/` automatically. Pi and Pi-Bolt do not: `.pi/settings.json` maps the same directory via `"skills": ["../.claude/skills"]`, and project settings load **only after project trust** is granted - an untrusted project loads nothing (`pi-bolt doctor` prints `not trusted (not loaded)`). Verified 2026-10-24: without trust the project skills are absent; with `pi-bolt -a` (trust for one run) all six load. One-off loading, no trust needed: `pi-bolt --skill .claude/skills/<name>`. Do not copy skills into `.pi/skills/` - duplicates drift.
+Claude Code discovers `.claude/skills/` automatically. Pi and Pi-Bolt do not: `.pi/settings.json` maps the
+same directory via `"skills": ["../.claude/skills"]`, and project settings load **only after project trust**
+is granted - an untrusted project loads nothing (`pi-bolt doctor` prints `not trusted (not loaded)`). Verified
+2026-10-24: without trust the project skills are absent; with `pi-bolt -a` (trust for one run) all six load.
+One-off loading, no trust needed: `pi-bolt --skill .claude/skills/<name>`. Do not copy skills into
+`.pi/skills/` - duplicates drift.
 
-`todos/` (the work queue that `plan-status-audit` reads) is gitignored: on a fresh clone the skill's subject matter does not exist.
+`todos/` (the work queue that `plan-status-audit` reads) is gitignored: on a fresh clone the skill's subject
+matter does not exist.
 
 ## Agent team (standing)
 
@@ -97,7 +211,8 @@ whenever the work splits; a lane is worth it when it can finish on its own.
   on timing, which then looks like a defect.
 - Personas live in `.pi/agents/`: `code-scout` (bounded probe, ~10 min), `code-auditor`
   (one named area, ~20 min, read-only), and the writer personas (`renderer-eng`,
-  `main-eng`, `qa-eng`, `code-reviewer`, ~30 min). A read-only lane uses a read-only
+  `main-eng`, `qa-eng`, `code-reviewer`, `product-owner` - todos/ queue hygiene and
+  plan adjudication -, `release-eng` - build/packaging/release -, ~30 min). A read-only lane uses a read-only
   persona - `acceptanceRole: read-only` and no `edit`/`write` tools - never a writer plus
   a promise in the prompt.
 - Children never touch the index; the lead stages and commits (see each persona's

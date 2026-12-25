@@ -2,13 +2,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { homedir } from 'os';
 import { STATUS_DIR, getStatusLineScriptPath } from './hook-status';
-import { canonicalPath, readJsonSafe, readDirSafe } from './fs-utils';
+import { canonicalPath, readFileSafe, readJsonSafe, readDirSafe } from './fs-utils';
 import { getKnownProjectPaths, loadState } from './store';
 import { statusCmd as mkStatusCmd, stopStatusCmd as mkStopStatusCmd, captureSessionIdCmd as mkCaptureSessionIdCmd, captureToolFailureCmd as mkCaptureToolFailureCmd, installEventScript, wrapPythonHookCmd, installHookScripts, shQuote, STOP_STALE_MS } from './hook-commands';
-import { parseFrontmatter } from './frontmatter';
+import { parseFrontmatter, parseFrontmatterContent } from './frontmatter';
 import { getSupportedHookEvents as computeSupportedHookEvents } from './claude-hook-versions';
-import { getClaudeVersion } from './providers/claude-version';
-import { resolveBinary } from './providers/resolve-binary';
+import { getClaudeVersion, getClaudeVersionAsync } from './providers/claude-version';
+import { resolveBinary, resolveBinaryAsync, type BinaryCache } from './providers/resolve-binary';
 import { TOKEN_TRUNCATION_KEY, TOKEN_TRUNCATION_SENTINEL } from '../shared/constants';
 import { pyLiteral, STDIN_UTF8_GUARD } from '../shared/python';
 import { isWin } from './platform';
@@ -25,6 +25,10 @@ function readMcpServers(settingsPath: string, mcpJsonPath: string, scope: 'user'
   if (settings && typeof settings.mcpServers === 'object' && settings.mcpServers !== null) {
     const mcpServers = settings.mcpServers as Record<string, unknown>;
     for (const [name, config] of Object.entries(mcpServers)) {
+      // OPEN-111: a null/non-object entry (hand-edited or tool-truncated
+      // config) threw at `cfg.url` and took the whole listing down with it;
+      // skip just that entry. Same guard as readManagedMcpServers (OPEN-54).
+      if (!config || typeof config !== 'object') continue;
       const cfg = config as Record<string, unknown>;
       const url = (cfg.url as string) || (cfg.command as string) || '';
       servers.push({ name, url, status: 'configured', scope, filePath: settingsPath });
@@ -38,6 +42,7 @@ function readMcpServers(settingsPath: string, mcpJsonPath: string, scope: 'user'
     const existingNames = new Set(servers.map(s => s.name));
     for (const [name, config] of Object.entries(mcpServers)) {
       if (existingNames.has(name)) continue;
+      if (!config || typeof config !== 'object') continue; // OPEN-111
       const cfg = config as Record<string, unknown>;
       const url = (cfg.url as string) || (cfg.command as string) || '';
       servers.push({ name, url, status: 'configured', scope, filePath: mcpJsonPath });
@@ -61,14 +66,14 @@ function readAgentsFromDir(dirPath: string, scope: 'user' | 'project', category:
 }
 
 /** Read agents from installed plugins */
-function readPluginAgents(): Agent[] {
-  const installedPath = path.join(homedir(), '.claude', 'plugins', 'installed_plugins.json');
+function readPluginAgents(claudeDir: string): Agent[] {
+  const installedPath = path.join(claudeDir, 'plugins', 'installed_plugins.json');
   const installed = readJsonSafe(installedPath);
   if (!installed || typeof installed.plugins !== 'object' || installed.plugins === null) return [];
 
   const agents: Agent[] = [];
   const plugins = installed.plugins as Record<string, Array<{ installPath: string; scope?: string }>>;
-  const enabledPlugins = getEnabledPlugins();
+  const enabledPlugins = getEnabledPlugins(claudeDir);
 
   for (const [pluginId, versions] of Object.entries(plugins)) {
     if (!enabledPlugins.has(pluginId)) continue;
@@ -82,32 +87,20 @@ function readPluginAgents(): Agent[] {
 }
 
 /** Read skills from installed plugins */
-function readPluginSkills(): Skill[] {
-  const installedPath = path.join(homedir(), '.claude', 'plugins', 'installed_plugins.json');
+function readPluginSkills(claudeDir: string): Skill[] {
+  const installedPath = path.join(claudeDir, 'plugins', 'installed_plugins.json');
   const installed = readJsonSafe(installedPath);
   if (!installed || typeof installed.plugins !== 'object' || installed.plugins === null) return [];
 
   const skills: Skill[] = [];
   const plugins = installed.plugins as Record<string, Array<{ installPath: string; scope?: string }>>;
-  const enabledPlugins = getEnabledPlugins();
+  const enabledPlugins = getEnabledPlugins(claudeDir);
 
   for (const [pluginId, versions] of Object.entries(plugins)) {
     if (!enabledPlugins.has(pluginId)) continue;
     for (const version of versions) {
-      const skillsDir = path.join(version.installPath, 'skills');
       const scope = (version.scope as 'user' | 'project') || 'user';
-      for (const skillName of readDirSafe(skillsDir)) {
-        const skillMd = path.join(skillsDir, skillName, 'SKILL.md');
-        const fm = parseFrontmatter(skillMd);
-        if (fm.name || skillName) {
-          skills.push({
-            name: fm.name || skillName,
-            description: fm.description || '',
-            scope,
-            filePath: skillMd,
-          });
-        }
-      }
+      skills.push(...readSkillsFromDir(path.join(version.installPath, 'skills'), scope));
     }
   }
   return skills;
@@ -130,17 +123,18 @@ function readSkillsFromDir(dirPath: string, scope: 'user' | 'project'): Skill[] 
   const skills: Skill[] = [];
   for (const skillName of readDirSafe(dirPath)) {
     const skillMd = path.join(dirPath, skillName, 'SKILL.md');
-    const fm = parseFrontmatter(skillMd);
-    if (fm.name || skillName) {
-      skills.push({ name: fm.name || skillName, description: fm.description || '', scope, filePath: skillMd });
-    }
+    // No SKILL.md, no skill: a stray README or .DS_Store sits here too.
+    const content = readFileSafe(skillMd);
+    if (content === null) continue;
+    const fm = parseFrontmatterContent(content);
+    skills.push({ name: fm.name || skillName, description: fm.description || '', scope, filePath: skillMd });
   }
   return skills;
 }
 
 /** Get set of enabled plugin IDs from user settings */
-function getEnabledPlugins(): Set<string> {
-  const settings = readJsonSafe(path.join(homedir(), '.claude', 'settings.json'));
+function getEnabledPlugins(claudeDir: string): Set<string> {
+  const settings = readJsonSafe(path.join(claudeDir, 'settings.json'));
   if (!settings || typeof settings.enabledPlugins !== 'object' || settings.enabledPlugins === null) {
     return new Set();
   }
@@ -219,13 +213,27 @@ export function defaultClaudeDir(): string {
   return path.join(homedir(), '.claude');
 }
 
+/** Memo for the hook gate's binary lookup (a synchronous `where`/`which` when
+ * cold). resolveBinary revalidates it against the live PATH and the file. */
+const hookBinaryCache: BinaryCache = { path: null };
+
+/**
+ * Fill the caches getSupportedHookEvents reads, off the main thread. Boot calls
+ * this before the (synchronous) hook install, which would otherwise block the
+ * event loop on `where claude` and `claude --version`. A failed probe caches
+ * nothing (P2-53), so the install then probes for itself as before.
+ */
+export async function warmSupportedHookEvents(): Promise<void> {
+  await getClaudeVersionAsync(await resolveBinaryAsync('claude', hookBinaryCache));
+}
+
 /**
  * Return the set of Claude Code hook events supported by the currently
  * installed `claude` CLI binary. If the version cannot be detected, returns
  * the safe (empty) baseline so no unsupported hooks are written.
  */
 export function getSupportedHookEvents(): Set<string> {
-  const binary = resolveBinary('claude', { path: null });
+  const binary = resolveBinary('claude', hookBinaryCache);
   const version = getClaudeVersion(binary);
   return computeSupportedHookEvents(version);
 }
@@ -250,7 +258,7 @@ interface HookMatcherEntry {
 type HooksConfig = Record<string, HookMatcherEntry[]>;
 
 function isIdeHook(h: HookHandler): boolean {
-  return h.command?.includes(HOOK_MARKER) ?? false;
+  return typeof h?.command === 'string' && h.command.includes(HOOK_MARKER);
 }
 
 /**
@@ -305,6 +313,9 @@ function prepareSettings(configDir: string = defaultClaudeDir()): { settings: Re
   // Remove any previously-installed finevibe hooks from all event types
   const cleaned: HooksConfig = {};
   for (const [event, matchers] of Object.entries(existingHooks)) {
+    if (!Array.isArray(matchers) || matchers.some((m) => m === null || typeof m !== 'object' || (m.hooks !== undefined && !Array.isArray(m.hooks)))) {
+      throw new Error(`${settingsPath} has a malformed "${event}" hook entry; refusing to overwrite it`);
+    }
     const filteredMatchers = matchers
       .map((m) => ({
         ...m,
@@ -405,8 +416,8 @@ export function installHooksOnly(configDir: string = defaultClaudeDir()): void {
 
   // Subagent-aware Stop status command: only writes 'completed' when no
   // subagents are in flight (the main agent fires spurious top-level Stop hooks
-  // while waiting on parallel Task subagents). Reads the counter maintained by
-  // captureEventCmd below.
+  // while waiting on parallel Task subagents). Reads the in-flight agent-id
+  // registry (.subagents) maintained by captureEventCmd below.
   const stopStatusCmd = () => mkStopStatusCmd('CLAUDE_IDE_SESSION_ID', HOOK_MARKER);
 
   // Hook to capture Claude's session ID from the hook input JSON (stdin)
@@ -541,7 +552,17 @@ tn=d.get("tool_name","")
 if tn:
  e["tool_name"]=tn
 ti=d.get("tool_input")
-if ti:
+# OPEN-113: tool_input used to be copied verbatim - a Write/Edit payload
+# carries whole file contents, unbounded, into the .events log, over IPC and
+# into renderer memory. The only consumer is the inspector's tool-detail
+# expansion, which truncates its rendered JSON to 2000 chars anyway
+# (createToolInputEl); nothing reads tool_input from search. Cap one level of
+# string values with the same budget as every other copied field.
+# ponytail: nested objects stay uncapped - no known consumer holds deep
+# payloads; make this recursive only if one ever does.
+if isinstance(ti,dict):
+ e["tool_input"]={k:(v[:${INSPECTOR_FIELD_MAX_CHARS}]+"..." if isinstance(v,str) and len(v)>${INSPECTOR_FIELD_MAX_CHARS} else v) for k,v in ti.items()}
+elif ti:
  e["tool_input"]=ti
 er=d.get("error","")
 if er:
@@ -570,12 +591,12 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
 `;
     const scriptName = `claude_event_${hookEvent}.py`;
     installEventScript(scriptName, pyCode);
-    return wrapPythonHookCmd(scriptName, pyCode, HOOK_MARKER);
+    return wrapPythonHookCmd(scriptName, HOOK_MARKER);
   };
 
   // Add our hooks for each event type
   const ideEvents: Record<string, string> = {
-    SessionStart: 'waiting',
+    SessionStart: 'ready',
     UserPromptSubmit: 'working',
     PostToolUse: 'working',
     // A failed tool still means the turn is running. This writer is statusCmd,
@@ -608,8 +629,9 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
     if (!supportedEvents.has(event)) continue;
     const existing = cleaned[event] ?? [];
     // Stop fires spuriously each time the main agent pauses on parallel
-    // subagents; use the subagent-aware writer when the counter is available
-    // (SubagentStart supported). Older CLIs keep the naive Stop->completed path.
+    // subagents; use the subagent-aware writer when the in-flight agent-id
+    // registry is maintained (SubagentStart supported). Older CLIs keep the
+    // naive Stop->completed path.
     const useStopWriter = event === 'Stop' && supportedEvents.has('SubagentStart');
     const statusCommand = useStopWriter ? stopStatusCmd() : statusCmd(event, status);
     const hooks: HookHandler[] = [{ type: 'command', command: statusCommand }];
@@ -718,6 +740,20 @@ export function installHooks(): void {
   installStatusLine();
 }
 
+/**
+ * The `projects` key of ~/.claude.json for a path. On Windows Claude Code writes
+ * `C:/work/app`, while FineVibe's own project paths have backslashes: looked up as
+ * they are, they miss the project's servers and file a new one where Claude Code
+ * never reads. An existing key with other letter case is the same folder.
+ */
+function claudeProjectKey(projects: Record<string, unknown>, projectPath: string): string {
+  if (!isWin) return projectPath;
+  const key = projectPath.replace(/\\/g, '/');
+  if (Object.hasOwn(projects, key)) return key;
+  const lower = key.toLowerCase();
+  return Object.keys(projects).find((k) => k.toLowerCase() === lower) ?? key;
+}
+
 /** Read MCP servers from ~/.claude.json (where `claude mcp add` stores them) */
 function readMcpFromClaudeJson(filePath: string, projectPath?: string): McpServer[] {
   const json = readJsonSafe(filePath);
@@ -727,6 +763,7 @@ function readMcpFromClaudeJson(filePath: string, projectPath?: string): McpServe
   // Top-level mcpServers → user scope
   if (typeof json.mcpServers === 'object' && json.mcpServers !== null) {
     for (const [name, config] of Object.entries(json.mcpServers as Record<string, unknown>)) {
+      if (!config || typeof config !== 'object') continue; // OPEN-111
       const cfg = config as Record<string, unknown>;
       const url = (cfg.url as string) || (cfg.command as string) || '';
       servers.push({ name, url, status: 'configured', scope: 'user', filePath });
@@ -736,9 +773,10 @@ function readMcpFromClaudeJson(filePath: string, projectPath?: string): McpServe
   // Project-specific (local scope) servers stored under projects key
   if (projectPath && typeof json.projects === 'object' && json.projects !== null) {
     const projects = json.projects as Record<string, Record<string, unknown>>;
-    const projectEntry = projects[projectPath];
+    const projectEntry = projects[claudeProjectKey(projects, projectPath)];
     if (projectEntry && typeof projectEntry.mcpServers === 'object' && projectEntry.mcpServers !== null) {
       for (const [name, config] of Object.entries(projectEntry.mcpServers as Record<string, unknown>)) {
+        if (!config || typeof config !== 'object') continue; // OPEN-111
         const cfg = config as Record<string, unknown>;
         const url = (cfg.url as string) || (cfg.command as string) || '';
         servers.push({ name, url, status: 'configured', scope: 'project', filePath });
@@ -787,9 +825,8 @@ export type McpServerConfig =
  * `<dir>/.claude.json` it names is read back as the MCP config of the next
  * CLI launched with that CLAUDE_CONFIG_DIR, which executes the servers in it.
  * Legitimate values are a stored profile's dir (`CLAUDE_CONFIG_DIR`) and dirs
- * inside a known project. Canonical compare, exactly like the file allowlist
- * in removeMcpServer: the renderer spells the
- * same dir with other casing, separators or a junction, and `path.resolve`
+ * inside a known project. Canonical compare: the renderer spells
+ * the same dir with other casing, separators or a junction, and `path.resolve`
  * normalizes none of those.
  */
 export function isManagedMcpConfigDir(configDir: string): boolean {
@@ -818,7 +855,7 @@ export function addMcpServer(
   // A profiled CLI (CLAUDE_CONFIG_DIR) reads its user-scope MCP store under
   // the profile dir; writing ~/.claude.json would land servers where that
   // CLI never looks.
-  // Canonical allowlist, as in removeMcpServer: configDir is renderer-chosen.
+  // Canonical allowlist: configDir is renderer-chosen.
   if (configDir && !isManagedMcpConfigDir(configDir)) {
     throw new Error(`Not a writable MCP config path: ${JSON.stringify(path.join(configDir, '.claude.json'))}`);
   }
@@ -833,79 +870,17 @@ export function addMcpServer(
 
   if (scope === 'project' && projectPath) {
     const projects = (json.projects ?? {}) as Record<string, Record<string, unknown>>;
-    const entry = projects[projectPath] ?? {};
+    const key = claudeProjectKey(projects, projectPath);
+    const entry = projects[key] ?? {};
     const servers = (entry.mcpServers ?? {}) as Record<string, unknown>;
     servers[name] = config;
     entry.mcpServers = servers;
-    projects[projectPath] = entry;
+    projects[key] = entry;
     json.projects = projects;
   } else {
     const servers = (json.mcpServers ?? {}) as Record<string, unknown>;
     servers[name] = config;
     json.mcpServers = servers;
-  }
-
-  writeJsonAtomically(filePath, JSON.stringify(json, null, 2) + '\n');
-}
-
-/**
- * Remove an MCP server from a config file at the given scope.
- * filePath is the config file where the server was found (e.g. ~/.claude.json, ~/.mcp.json).
- */
-export function removeMcpServer(
-  name: string,
-  filePath: string,
-  scope: 'user' | 'project',
-  projectPath?: string,
-  configDir?: string,
-): void {
-  // filePath arrives via the renderer as an echo of the list results; it
-  // must name one of the known MCP config files, never an arbitrary
-  // renderer-chosen write target (this function writes the file back).
-  // Every source getClaudeConfig lists must be removable here, or deleting
-  // a listed server silently no-ops on the throw.
-  const allowed = [
-    path.resolve(path.join(homedir(), '.claude.json')),
-    path.resolve(path.join(homedir(), '.mcp.json')),
-    path.resolve(path.join(homedir(), '.claude', 'settings.json')),
-    ...(projectPath
-      ? [path.resolve(path.join(projectPath, '.mcp.json')), path.resolve(path.join(projectPath, '.claude', 'settings.json'))]
-      : []),
-    ...(configDir
-      ? [
-          path.resolve(path.join(configDir, '.claude.json')),
-          path.resolve(path.join(configDir, '.mcp.json')),
-          path.resolve(path.join(configDir, 'settings.json')),
-        ]
-      : []),
-  ];
-  // Compare canonical forms: the allowlist is built from homedir()/projectPath/
-  // configDir while the renderer echoes back whatever getClaudeConfig listed,
-  // and path.resolve normalizes neither drive-letter case nor junctions, so an
-  // exact string compare no-ops deletions on a listed server.
-  const target = canonicalPath(filePath);
-  if (!allowed.some((allowedPath) => canonicalPath(allowedPath) === target)) {
-    throw new Error(`Not a writable MCP config path: ${JSON.stringify(filePath)}`);
-  }
-  // Strict read (P1-18): a missing file has nothing to delete, so the
-  // no-op return stands. A corrupt file throws instead of returning, so a
-  // deletion never reports success while the write below persists a
-  // `{}`-collapsed config over the user's servers.
-  const json = readJsonForRewrite(filePath);
-  if (!json) return;
-
-  if (scope === 'project' && projectPath) {
-    const projects = json.projects as Record<string, Record<string, unknown>> | undefined;
-    const entry = projects?.[projectPath];
-    if (entry && typeof entry.mcpServers === 'object' && entry.mcpServers !== null) {
-      const servers = entry.mcpServers as Record<string, unknown>;
-      delete servers[name];
-    }
-  } else {
-    if (typeof json.mcpServers === 'object' && json.mcpServers !== null) {
-      const servers = json.mcpServers as Record<string, unknown>;
-      delete servers[name];
-    }
   }
 
   writeJsonAtomically(filePath, JSON.stringify(json, null, 2) + '\n');
@@ -949,7 +924,7 @@ export async function getClaudeConfig(projectPath: string, configDir?: string): 
   const mcpServers = Array.from(serverMap.values());
 
   // Agents
-  const pluginAgents = readPluginAgents();
+  const pluginAgents = readPluginAgents(claudeDir);
   const userAgents = readAgentsFromDir(path.join(claudeDir, 'agents'), 'user', 'plugin');
   const projectAgents = readAgentsFromDir(path.join(projectPath, '.claude', 'agents'), 'project', 'plugin');
 
@@ -965,7 +940,7 @@ export async function getClaudeConfig(projectPath: string, configDir?: string): 
   }
 
   // Skills
-  const pluginSkills = readPluginSkills();
+  const pluginSkills = readPluginSkills(claudeDir);
   const userSkills = readSkillsFromDir(path.join(claudeDir, 'skills'), 'user');
   const projectSkills = readSkillsFromDir(path.join(projectPath, '.claude', 'skills'), 'project');
 

@@ -54,9 +54,20 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function git(repo: string, args: string[]): string {
+function git(repo: string, args: string[], okStatuses: readonly number[] = [0]): string {
   const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
-  return r.status === 0 ? r.stdout : ''
+  // OPEN-132: fail CLOSED. Every failure used to return '', which a scan that
+  // could not run (bad repo path, missing git, killed spawn) reported exactly
+  // like a clean push — the gate waved the push through on its own blindness.
+  // `git grep` exits 1 for "no matches", which is a real clean answer, so its
+  // caller allows [0, 1]; every other non-zero status throws with git's stderr.
+  if (r.error || r.status === null) {
+    throw new Error(`git ${args[0] ?? ''} could not run: ${r.error?.message ?? `killed by signal ${r.signal}`}`)
+  }
+  if (!okStatuses.includes(r.status)) {
+    throw new Error(`git ${args[0] ?? ''} failed (exit ${r.status}): ${(r.stderr ?? '').trim() || 'no stderr'}`)
+  }
+  return r.stdout
 }
 
 /** Pattern names this text hits. Used by the self-clean test. */
@@ -96,12 +107,22 @@ function scanTree(repo: string, sha: string): PrivacyHit[] {
   // load-bearing.
   const args = ['grep', '-I', '-n', '-z', '-E']
   for (const p of PRIVACY_PATTERNS) args.push('-e', p.re.source)
-  const out = git(repo, [...args, sha, '--'])
+  // Exit 1 = no matches (clean); anything else is a real failure (OPEN-132).
+  const out = git(repo, [...args, sha, '--'], [0, 1])
   const fields = out.split('\0')
   for (let i = 0; i + 2 < fields.length; i += 3) {
     const file = fields[i].replace(`${sha}:`, '')
     const line = Number(fields[i + 1])
-    const content = fields[i + 2]
+    let content = fields[i + 2]
+    // OPEN-131: a -z record is `sha:file\0lineno\0content\n` — the content is
+    // LF-terminated, so everything after the first LF is the NEXT record's
+    // sha:file chunk, not part of this line. Split it off and requeue it at
+    // the record boundary, or every hit after the first is dropped.
+    const nl = content.indexOf('\n')
+    if (nl >= 0) {
+      fields.splice(i + 3, 0, content.slice(nl + 1))
+      content = content.slice(0, nl)
+    }
     // Re-test EVERY pattern per line: with the patterns joined, grep no longer
     // says which one matched, and a line can match more than one. This re-test is
     // also what rejects git grep -E's over-broad matches (`.` = any char), so it
@@ -122,15 +143,22 @@ function scanRange(repo: string, base: string, sha: string): PrivacyHit[] {
     const short = rev.slice(0, 7)
     let file = ''
     let line = 0
+    // Lines still owed by the current hunk. Inside one, a line that looks like a
+    // file header is content: an added `++ x` is printed as `+++ x`.
+    let oldLeft = 0
+    let newLeft = 0
     for (const raw of git(repo, ['show', '--pretty=format:', '--unified=3', rev]).split('\n')) {
-      if (raw.startsWith('+++ ')) {
+      const inHunk = oldLeft > 0 || newLeft > 0
+      if (!inHunk && raw.startsWith('+++ ')) {
         file = raw.slice(4)
         if (file.startsWith('b/')) file = file.slice(2)
         continue
       }
-      const hunk = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/)
+      const hunk = inHunk ? null : raw.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))?/)
       if (hunk) {
-        line = Number(hunk[1])
+        oldLeft = Number(hunk[1] ?? 1)
+        line = Number(hunk[2])
+        newLeft = Number(hunk[3] ?? 1)
         continue
       }
       if (raw.startsWith('+')) {
@@ -139,9 +167,16 @@ function scanRange(repo: string, base: string, sha: string): PrivacyHit[] {
           if (p.re.test(content)) hits.push({ rev: short, file, line, pattern: p.name })
         }
         line++
+        newLeft--
         continue
       }
-      if (raw.startsWith('-') || raw.startsWith('@@') || raw.startsWith('\\')) continue
+      if (raw.startsWith('-')) {
+        oldLeft--
+        continue
+      }
+      if (raw.startsWith('@@') || raw.startsWith('\\')) continue
+      oldLeft--
+      newLeft--
       line++ // context line (and any diff header ahead of the first @@, which resets it)
     }
   }
@@ -175,8 +210,22 @@ export function formatHits(hits: PrivacyHit[]): string {
 // CLI entry so .githooks/pre-push (or CI) can run the compiled gate:
 //   node dist/main/main/pre-push-gate.js   # pre-push ref lines on stdin, exit 1 = block
 if (require.main === module) {
-  const top = git(process.cwd(), ['rev-parse', 'show-toplevel']).trim()
-  const hits = scanPush(top || process.cwd(), fs.readFileSync(0, 'utf8'))
+  let top = ''
+  try {
+    top = git(process.cwd(), ['rev-parse', 'show-toplevel']).trim()
+  } catch {
+    // Not a repo (or git unavailable): fall back to cwd, which scanPush then
+    // fails on loudly rather than silently.
+  }
+  let hits: PrivacyHit[]
+  try {
+    hits = scanPush(top || process.cwd(), fs.readFileSync(0, 'utf8'))
+  } catch (err) {
+    // OPEN-132: a scan that could not run blocks the push with the reason;
+    // it never degrades to "clean".
+    process.stderr.write(`pre-push: scan failed, blocking the push: ${(err as Error).message}\n`)
+    process.exit(1)
+  }
   if (hits.length) {
     process.stderr.write(`${formatHits(hits)}\n`)
     process.exit(1)

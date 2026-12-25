@@ -4,7 +4,7 @@ import { homedir } from 'os';
 import { STATUS_DIR } from './hook-status';
 import { statusCmd as mkStatusCmd, captureSessionIdCmd as mkCaptureSessionIdCmd, installEventScript, wrapPythonHookCmd, installHookScripts } from './hook-commands';
 import { readJsonSafe } from './fs-utils';
-import { cleanHooks, isIdeHook, type HookHandler, type HooksConfig } from './hooks-utils';
+import { cleanHooks, hasIdeHook, type HookHandler, type HooksConfig } from './hooks-utils';
 import type { InspectorEventType, SettingsValidationResult } from '../shared/types';
 import { pyLiteral, STDIN_UTF8_GUARD } from '../shared/python';
 
@@ -80,14 +80,14 @@ with open(os.path.join(status_dir,sid+".events"),"a") as f:
 `;
     const scriptName = `gemini_event_${hookEvent}.py`;
     installEventScript(scriptName, pyCode);
-    return wrapPythonHookCmd(scriptName, pyCode, GEMINI_HOOK_MARKER);
+    return wrapPythonHookCmd(scriptName, GEMINI_HOOK_MARKER);
   };
 
   const captureSessionIdCmd = mkCaptureSessionIdCmd(SESSION_ID_VAR, GEMINI_HOOK_MARKER);
 
   // Status-changing events
   const ideEvents: Record<string, string> = {
-    SessionStart: 'waiting',
+    SessionStart: 'ready',
     BeforeAgent: 'working',
     AfterTool: 'working',
     AfterAgent: 'completed',
@@ -130,8 +130,7 @@ export function validateGeminiHooks(): SettingsValidationResult {
   let found = 0;
 
   for (const event of EXPECTED_HOOK_EVENTS) {
-    const matchers = existingHooks[event];
-    const installed = matchers?.some(m => m.hooks?.some(h => isIdeHook(h, GEMINI_HOOK_MARKER))) ?? false;
+    const installed = hasIdeHook(existingHooks[event], GEMINI_HOOK_MARKER);
     hookDetails[event] = installed;
     if (installed) found++;
   }

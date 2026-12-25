@@ -3,7 +3,7 @@ import * as path from 'path';
 import { execFile } from 'child_process';
 import type { BrowserWindow } from 'electron';
 import { isLinux } from './platform';
-import { gitBinaryPath, ensureGitProbe } from './git-status';
+import { getGitBinary } from './git-status';
 
 const DEBOUNCE_MS = 300;
 const MAX_WATCHES = 2000;
@@ -128,8 +128,11 @@ function watchOne(dirPath: string, onEvent: (filename: string | null) => void, s
     });
     watcher.on('error', (err: unknown) => onWatcherError(dirPath, err));
     sink.push(watcher);
-  } catch {
-    // Directory doesn't exist or unreadable — that's fine
+  } catch (err) {
+    // Out of watches or handles throws here, not as an 'error' event. Anything
+    // else is a directory that doesn't exist or is unreadable — that's fine.
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOSPC' || code === 'EMFILE' || code === 'ENFILE') onWatcherError(dirPath, err);
   }
 }
 
@@ -179,10 +182,13 @@ async function walkAndWatch(root: string, sink: fs.FSWatcher[], isStale: () => b
   }
 }
 
-function resolveGitDir(projectPath: string): Promise<string> {
+async function resolveGitDir(projectPath: string): Promise<string> {
+  // git discovery lives in git-status.ts — never assume the GUI PATH. Awaited:
+  // the first watcher starts while the probe still runs, and a miss here watches
+  // the wrong folder of a linked worktree for as long as the project is open.
+  const git = await getGitBinary();
   return new Promise((resolve) => {
-    ensureGitProbe(); // git discovery lives in git-status.ts — never assume the GUI PATH
-    execFile(gitBinaryPath(), ['rev-parse', '--git-dir'], { cwd: projectPath, timeout: 3000 }, (err, stdout) => {
+    execFile(git, ['rev-parse', '--git-dir'], { cwd: projectPath, timeout: 3000 }, (err, stdout) => {
       if (err) {
         // pi-lens-ignore: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
         resolve(path.join(projectPath, '.git'));

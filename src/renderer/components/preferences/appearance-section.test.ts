@@ -131,12 +131,26 @@ describe('appearance section: one batched write', () => {
       sidebarViews: {
         fileTree: false, gitPanel: false, sessionHistory: false, discussions: false, activeSessions: false,
       },
-      activeSessionStatuses: { working: true, waiting: false, input: true, completed: true, idle: false, stopped: false },
+      activeSessionStatuses: { working: true, waiting: false, input: true, completed: true, ready: false, stopped: false },
       bidiTextEnabled: true,
     });
     // Diff-included keys are absent when untouched (see the board-metrics case).
     expect(appState.setPreferences.mock.calls[0][0]).not.toHaveProperty('boardCardMetrics');
     expect(appState.setPreference).not.toHaveBeenCalled();
+  });
+
+  it('keeps unsaved edits when the section is shown again', async () => {
+    const { controller, checkbox, select, container } = await mount();
+    select('pref-theme').setValue('light');
+    for (const id of ['pref-bidi-text', 'pref-sidebar-gitPanel', 'pref-active-status-ready']) checkbox(id).checked = true;
+    checkbox('pref-board-card-metrics').checked = false;
+    container.replaceChildren();
+    controller.render(container);
+    controller.save!();
+    const patch = appState.setPreferences.mock.calls[0][0];
+    expect(patch).toMatchObject({ theme: 'light', bidiTextEnabled: true, boardCardMetrics: false });
+    expect(patch.sidebarViews.gitPanel).toBe(true);
+    expect(patch.activeSessionStatuses.ready).toBe(true);
   });
 
   it('seeds the bidi checkbox from the stored preference and round-trips both directions', async () => {
@@ -172,7 +186,7 @@ describe('appearance section: one batched write', () => {
     });
   });
 
-  it('writes showUsageLimits separately and only when it differs from the stored value', async () => {
+  it('writes showUsageLimits in the same patch, and only when it differs from the stored value (OPEN-214)', async () => {
     const { save, checkbox } = await mount();
 
     // Untouched: the checkbox already matches the preference, so no extra write.
@@ -181,29 +195,29 @@ describe('appearance section: one batched write', () => {
     expect(appState.setPreference).not.toHaveBeenCalled();
     expect(appState.setPreferences.mock.calls[0][0]).not.toHaveProperty('showUsageLimits');
 
-    // Flipped: one setPreference for that key, and NOT duplicated in the patch.
+    // Flipped: part of the one batched write, no second persist + emit.
     checkbox('pref-usage-limits').checked = false;
     save();
-    expect(appState.setPreference).toHaveBeenCalledTimes(1);
-    expect(appState.setPreference).toHaveBeenCalledWith('showUsageLimits', false);
-    expect(appState.setPreferences.mock.calls[1][0]).not.toHaveProperty('showUsageLimits');
+    expect(appState.setPreference).not.toHaveBeenCalled();
+    expect(appState.setPreferences).toHaveBeenCalledTimes(2);
+    expect(appState.setPreferences.mock.calls[1][0].showUsageLimits).toBe(false);
   });
 
   it('seeds the six Active Session status rows from the stored set and round-trips them', async () => {
-    // Absent key → the default set (`waiting`, `idle` and `stopped` off), and the
+    // Absent key → the default set (`waiting`, `ready` and `stopped` off), and the
     // save writes all six back in the same batched patch.
     const seeded = await mount();
     expect(seeded.checkbox('pref-active-status-working').checked).toBe(true);
     expect(seeded.checkbox('pref-active-status-waiting').checked).toBe(false);
     expect(seeded.checkbox('pref-active-status-input').checked).toBe(true);
     expect(seeded.checkbox('pref-active-status-completed').checked).toBe(true);
-    expect(seeded.checkbox('pref-active-status-idle').checked).toBe(false);
+    expect(seeded.checkbox('pref-active-status-ready').checked).toBe(false);
     expect(seeded.checkbox('pref-active-status-stopped').checked).toBe(false);
     seeded.checkbox('pref-active-status-waiting').checked = true;
     seeded.save();
     expect(appState.setPreferences).toHaveBeenCalledTimes(1);
     expect(appState.setPreferences.mock.calls[0][0].activeSessionStatuses).toEqual({
-      working: true, waiting: true, input: true, completed: true, idle: false, stopped: false,
+      working: true, waiting: true, input: true, completed: true, ready: false, stopped: false,
     });
 
     const stored = await mount({
@@ -211,21 +225,21 @@ describe('appearance section: one batched write', () => {
     });
     expect(stored.checkbox('pref-active-status-working').checked).toBe(false);
     expect(stored.checkbox('pref-active-status-waiting').checked).toBe(true);
-    // A four-key save predating `idle`/`stopped`: the missing rows seed off and
+    // A four-key save predating `ready`/`stopped`: the missing rows seed off and
     // the save writes the full six.
-    expect(stored.checkbox('pref-active-status-idle').checked).toBe(false);
+    expect(stored.checkbox('pref-active-status-ready').checked).toBe(false);
     expect(stored.checkbox('pref-active-status-stopped').checked).toBe(false);
     stored.checkbox('pref-active-status-completed').checked = true;
     stored.save();
     expect(appState.setPreferences.mock.calls[1][0].activeSessionStatuses).toEqual({
-      working: false, waiting: true, input: false, completed: true, idle: false, stopped: false,
+      working: false, waiting: true, input: false, completed: true, ready: false, stopped: false,
     });
 
     // Ticking the two newest rows is what makes stopped sessions listable.
     const both = await mount({
-      preferences: { activeSessionStatuses: { working: false, waiting: false, input: false, completed: false, idle: true, stopped: true } },
+      preferences: { activeSessionStatuses: { working: false, waiting: false, input: false, completed: false, ready: true, stopped: true } },
     });
-    expect(both.checkbox('pref-active-status-idle').checked).toBe(true);
+    expect(both.checkbox('pref-active-status-ready').checked).toBe(true);
     expect(both.checkbox('pref-active-status-stopped').checked).toBe(true);
   });
 
@@ -250,7 +264,7 @@ describe('appearance section: one batched write', () => {
       sidebarViews: {
         fileTree: true, gitPanel: false, sessionHistory: false, discussions: false, activeSessions: false,
       },
-      activeSessionStatuses: { working: true, waiting: false, input: true, completed: true, idle: false, stopped: false },
+      activeSessionStatuses: { working: true, waiting: false, input: true, completed: true, ready: false, stopped: false },
       bidiTextEnabled: true,
     });
     // Zoom is applied live by its own onChange, never part of the saved patch.
@@ -258,21 +272,15 @@ describe('appearance section: one batched write', () => {
     expect(appState.setPreferences).toHaveBeenCalledTimes(3);
   });
 
-  it('releases the theme and toggle refs on destroy instead of resurrecting them', async () => {
+  it('releases every control on destroy, so a later save writes nothing (OPEN-225)', async () => {
     const { save, destroy, checkbox } = await mount();
     checkbox('pref-bidi-text').checked = true;
     checkbox('pref-usage-limits').checked = false;
+    checkbox('pref-board-card-metrics').checked = false;
     destroy();
     save();
 
-    // destroy() unbinds themeSelect/zoomSelect/bidiTextCheckbox/usageLimitsCheckbox,
-    // so a save on a torn-down section must not write those keys. It does NOT
-    // unbind sidebarCheckboxes / boardCardMetricsCheckbox — the surviving
-    // sidebarViews write is that asymmetry (reported, not fixed here).
-    const patch = appState.setPreferences.mock.calls[0][0];
-    expect(patch).not.toHaveProperty('theme');
-    expect(patch).not.toHaveProperty('bidiTextEnabled');
+    expect(appState.setPreferences.mock.calls[0][0]).toEqual({});
     expect(appState.setPreference).not.toHaveBeenCalled();
-    expect(patch).toHaveProperty('sidebarViews');
   });
 });

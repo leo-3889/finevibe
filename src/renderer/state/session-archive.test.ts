@@ -8,7 +8,7 @@ let uuidCounter = 0;
 vi.stubGlobal('crypto', {
   randomUUID: () => `uuid-${++uuidCounter}`,
 });
-import { archiveSession, archiveSessionOnCreate, buildResumedSession, buildResumedSessionFromCliId, findCreateEntry, syncCreateEntryCliId } from './session-archive';
+import { archiveSession, archiveSessionOnCreate, buildResumedSession, buildResumedSessionFromCliId, CLOSED_HISTORY_RETENTION, findCreateEntry, pruneClosedHistoryRows, pruneUnresumableHistory, syncCreateEntryCliId } from './session-archive';
 import type { ArchivedSession, ProjectRecord, SessionRecord } from '../../shared/types';
 
 beforeEach(() => {
@@ -70,7 +70,7 @@ describe('buildResumedSessionFromCliId()', () => {
 
   it('does not set type field (plain CLI session)', () => {
     const session = buildResumedSessionFromCliId('cli-t', 'T');
-    expect((session as Record<string, unknown>).type).toBeUndefined();
+    expect((session as unknown as Record<string, unknown>).type).toBeUndefined();
   });
 });
 
@@ -149,10 +149,48 @@ describe('exitReason', () => {
     archiveSession(project, makeSession(), { exitReason: 'unhandled_rejection', exitCode: 1, exitSignal: 9, processId: 2028 });
     expect(project.sessionHistory?.[0]).toMatchObject({ exitReason: 'unhandled_rejection', exitCode: 1, exitSignal: 9, processId: 2028 });
   });
-  it('keeps a crash entry even when its transcript is unavailable', () => {
+  it('removes a crash entry when its transcript is unavailable', () => {
     const project = makeProject();
     archiveSession(project, makeSession({ cliSessionId: null }), { exitReason: 'unhandled_rejection', exitCode: 1, processId: 2028, transcriptAvailable: false });
-    expect(project.sessionHistory?.[0]).toMatchObject({ exitReason: 'unhandled_rejection', transcriptAvailable: false, processId: 2028 });
+    expect(project.sessionHistory ?? []).toHaveLength(0);
+  });
+
+  it('removes the creation row (finalize by liveSessionId) when the transcript is unavailable', () => {
+    const project = makeProject();
+    const session = makeSession({ cliSessionId: null });
+    // The row archiveSessionOnCreate wrote at spawn, mirrored by liveSessionId.
+    archiveSessionOnCreate(project, session);
+    expect(project.sessionHistory).toHaveLength(1);
+    archiveSession(project, session, { transcriptAvailable: false, finalize: true });
+    expect(project.sessionHistory).toHaveLength(0);
+  });
+
+  it('removes the closed row sharing the cliSessionId when the transcript is unavailable', () => {
+    const project = makeProject();
+    archiveSession(project, makeSession({ cliSessionId: 'cli-gone' }));
+    expect(project.sessionHistory).toHaveLength(1);
+    archiveSession(project, makeSession({ cliSessionId: 'cli-gone' }), { transcriptAvailable: false });
+    expect(project.sessionHistory).toHaveLength(0);
+  });
+
+  it('pruneUnresumableHistory drops closed transcript-missing rows and keeps the rest', () => {
+    const project = makeProject();
+    archiveSession(project, makeSession({ cliSessionId: 'cli-keep' }));
+    project.sessionHistory!.push({
+      id: 'dead-1',
+      name: 'Dead',
+      providerId: 'claude',
+      cliSessionId: 'cli-dead',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      closedAt: '2026-01-01T01:00:00.000Z',
+      state: 'closed',
+      transcriptAvailable: false,
+      cost: null,
+    });
+    expect(pruneUnresumableHistory(project)).toBe(true);
+    expect(project.sessionHistory!.map((a) => a.cliSessionId)).toEqual(['cli-keep']);
+    // Idempotent: a second call has nothing left to drop.
+    expect(pruneUnresumableHistory(project)).toBe(false);
   });
   it('archiveSession sets exitReason on the new entry when provided', () => {
     const project = makeProject();
@@ -234,13 +272,14 @@ describe('history-on-create', () => {
     // PA-06: the exemption now follows the live tab — an 'active' row is
     // exempt only while a session with its liveSessionId exists.
     project.sessions = [makeSession({ id: 'other-tab' })];
-    const history = Array.from({ length: 499 }, (_, i) => ({
+    const history: ArchivedSession[] = Array.from({ length: 499 }, (_, i) => ({
       id: `c${i}`,
       name: 'closed',
       providerId: 'claude' as const,
       cliSessionId: `c${i}`,
       createdAt: '2026-01-01T00:00:00.000Z',
       closedAt: '2026-01-01T00:00:00.000Z',
+      cost: null,
     }));
     history.push({
       id: 'act',
@@ -248,6 +287,8 @@ describe('history-on-create', () => {
       providerId: 'claude' as const,
       cliSessionId: null,
       createdAt: '2026-01-01T00:00:00.000Z',
+      closedAt: '2026-01-01T00:00:00.000Z',
+      cost: null,
       state: 'active' as const,
       // A different tab's row — finalize must not consume it.
       liveSessionId: 'other-tab',
@@ -321,6 +362,53 @@ describe('history cap exemptions (PA-06)', () => {
     expect(project.sessionHistory!.length).toBe(500);
     expect(ids.has('act-ghost')).toBe(false);
     expect(ids.has('act-live')).toBe(true);
+  });
+});
+
+describe('closed-row retention (OPEN-27)', () => {
+  const closed = (id: string, overrides: Partial<ArchivedSession> = {}): ArchivedSession => ({
+    id,
+    name: 'closed',
+    providerId: 'claude',
+    cliSessionId: id,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    closedAt: '2026-01-01T00:00:00.000Z',
+    cost: null,
+    ...overrides,
+  });
+
+  it('keeps the newest 50 closed rows of a 254-row archive, oldest first', () => {
+    const history = Array.from({ length: 254 }, (_, i) => closed(`c${i}`));
+    const kept = pruneClosedHistoryRows(history)!;
+    expect(kept).toHaveLength(CLOSED_HISTORY_RETENTION);
+    // Newest-last order is preserved: c204..c253 survive, c0..c203 go.
+    expect(kept.map((a) => a.id)).toEqual(Array.from({ length: 50 }, (_, i) => `c${204 + i}`));
+  });
+
+  it('keeps bookmarked closed rows beyond the retention window', () => {
+    const plain = Array.from({ length: 100 }, (_, i) => closed(`c${i}`));
+    const marks = [closed('b0', { bookmarked: true }), closed('b1', { bookmarked: true })];
+    const kept = pruneClosedHistoryRows([...plain, ...marks])!;
+    const ids = new Set(kept.map((a) => a.id));
+    expect(ids.has('b0')).toBe(true);
+    expect(ids.has('b1')).toBe(true);
+    expect(kept.filter((a) => !a.bookmarked)).toHaveLength(CLOSED_HISTORY_RETENTION);
+  });
+
+  it('never prunes active rows', () => {
+    const history = [
+      { id: 'live', name: 'live', providerId: 'claude' as const, cliSessionId: null, createdAt: '0', state: 'active' as const, liveSessionId: 's1', cost: null },
+      ...Array.from({ length: 60 }, (_, i) => closed(`c${i}`)),
+    ];
+    const kept = pruneClosedHistoryRows(history)!;
+    expect(kept.some((a) => a.state === 'active')).toBe(true);
+    expect(kept.filter((a) => a.state !== 'active')).toHaveLength(CLOSED_HISTORY_RETENTION);
+  });
+
+  it('returns null (no copy) when nothing exceeds the window', () => {
+    expect(pruneClosedHistoryRows(Array.from({ length: CLOSED_HISTORY_RETENTION }, (_, i) => closed(`c${i}`)))).toBeNull();
+    expect(pruneClosedHistoryRows([])).toBeNull();
+    expect(pruneClosedHistoryRows(undefined)).toBeNull();
   });
 });
 

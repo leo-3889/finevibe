@@ -33,7 +33,9 @@ describe('getCodexConfig', () => {
       mcpServers: [],
       agents: [],
       skills: [],
+      // The CLI's prompt/slash-command surface is UNVERIFIED: declared unread.
       commands: [],
+      unreadSections: ['commands'],
     });
   });
 
@@ -62,6 +64,24 @@ url = "http://project"
     expect(config.mcpServers).toEqual([
       { name: 'shared', url: 'http://project', status: 'configured', scope: 'project', filePath: path.join('/project', '.codex', 'config.toml') },
       { name: 'userOnly', url: 'http://user', status: 'configured', scope: 'user', filePath: path.join('/mock/home', '.codex', 'config.toml') },
+    ]);
+  });
+
+  it('reads headers and values that carry comments, quotes and escapes', async () => {
+    mockReadFileSync.mockImplementation((inputPath) => {
+      if (n(String(inputPath)) !== '/mock/home/.codex/config.toml') throw new Error('ENOENT');
+      return [
+        '[mcp_servers.one]', 'url = "http://one/#a" # local', '',
+        '[mcp_servers.two] # second', "command = 'C:\\bin\\two.exe' # literal", '',
+        "[mcp_servers.'foo.bar']", 'command = "C:\\\\bin\\\\three.exe"', '',
+        '[[other]]', 'url = "http://not-a-server"',
+      ].join('\n') as any;
+    });
+    const { mcpServers } = await getCodexConfig('/project');
+    expect(mcpServers.map((s) => [s.name, s.url])).toEqual([
+      ['one', 'http://one/#a'],
+      ['two', 'C:\\bin\\two.exe'],
+      ['foo.bar', 'C:\\bin\\three.exe'],
     ]);
   });
 

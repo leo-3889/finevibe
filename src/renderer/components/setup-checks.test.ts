@@ -13,9 +13,12 @@ function makeMeta(overrides: Partial<CliProviderMeta['capabilities']> = {}): Cli
       costTracking: false,
       contextWindow: false,
       hookStatus: false,
-      configReading: false,
       shiftEnterNewline: false,
       pendingPromptTrigger: 'session-start',
+      systemPromptInjection: false,
+      profiles: false,
+      selfTitles: false,
+      polledStatus: false,
       ...overrides,
     },
   };

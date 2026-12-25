@@ -1,4 +1,5 @@
 import { appState } from '../../state.js';
+import { t } from '../../i18n.js';
 import { esc } from '../../dom-utils.js';
 import { getGitStatus, getActiveGitPath, refreshGitStatus } from '../../git-status.js';
 import { showModal, closeModal, setModalError } from '../modal.js';
@@ -17,7 +18,12 @@ export function renderGitStatus(): void {
   // all-zero branch below renders an empty bar — a huge repo looks clean. Show
   // a marker instead of vanishing (isGitRepo stays true in the main module).
   if (status?.errored) {
-    gitStatusEl.innerHTML = '<span class="git-conflicted" title="git status output too large to read">⚠ !</span>';
+    // DOM-build (innerHTML ban): carries a localized title attribute.
+    const marker = document.createElement('span');
+    marker.className = 'git-conflicted';
+    marker.title = t('gitStatusBar.statusTooLargeTooltip');
+    marker.textContent = '\u26A0 !';
+    gitStatusEl.replaceChildren(marker);
     return;
   }
   if (!status || !status.isGitRepo) {
@@ -69,7 +75,7 @@ export async function showBranchContextMenu(e: MouseEvent): Promise<void> {
   // Show loading
   const loadingItem = document.createElement('div');
   loadingItem.className = 'tab-context-menu-item disabled';
-  loadingItem.textContent = 'Loading branches…';
+  loadingItem.textContent = t('gitStatusBar.loadingBranches');
   menu.appendChild(loadingItem);
 
   document.body.appendChild(menu);
@@ -87,7 +93,7 @@ export async function showBranchContextMenu(e: MouseEvent): Promise<void> {
     const searchInput = document.createElement('input');
     searchInput.className = 'branch-search-input';
     searchInput.type = 'text';
-    searchInput.placeholder = 'Filter branches…';
+    searchInput.placeholder = t('gitStatusBar.filterBranches');
     menu.appendChild(searchInput);
 
     const container = document.createElement('div');
@@ -110,7 +116,7 @@ export async function showBranchContextMenu(e: MouseEvent): Promise<void> {
       if (filteredBranches.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'tab-context-menu-item disabled';
-        empty.textContent = 'No matching branches';
+        empty.textContent = t('gitStatusBar.noMatchingBranches');
         container.appendChild(empty);
         return;
       }
@@ -195,7 +201,7 @@ export async function showBranchContextMenu(e: MouseEvent): Promise<void> {
 
     const createItem = document.createElement('div');
     createItem.className = 'tab-context-menu-item';
-    createItem.textContent = 'Create New Branch…';
+    createItem.textContent = t('gitStatusBar.createNewBranch');
     createItem.addEventListener('click', () => {
       hideTabContextMenu();
       promptCreateBranch(gitPath);
@@ -210,7 +216,7 @@ export async function showBranchContextMenu(e: MouseEvent): Promise<void> {
     menu.innerHTML = '';
     const errItem = document.createElement('div');
     errItem.className = 'tab-context-menu-item disabled';
-    errItem.textContent = 'Failed to load branches';
+    errItem.textContent = t('gitStatusBar.failedToLoadBranches');
     menu.appendChild(errItem);
   }
 }
@@ -220,7 +226,7 @@ async function switchBranch(gitPath: string, branchName: string): Promise<void> 
   const freshStatus = project ? getGitStatus(project.id) : null;
   const dirty = freshStatus ? freshStatus.staged + freshStatus.modified + freshStatus.conflicted : 0;
   if (dirty > 0) {
-    const confirmed = confirm(`You have uncommitted changes. Switch to "${branchName}" anyway?`);
+    const confirmed = confirm(t('gitStatusBar.confirmSwitch', { name: branchName }));
     if (!confirmed) return;
   }
 
@@ -228,7 +234,7 @@ async function switchBranch(gitPath: string, branchName: string): Promise<void> 
     await window.finevibe.git.checkoutBranch(gitPath, branchName);
     refreshGitStatus();
   } catch (err) {
-    alert(`Failed to switch branch: ${err instanceof Error ? err.message : err}`);
+    alert(t('gitStatusBar.switchFailed', { error: err instanceof Error ? err.message : String(err) }));
   }
 }
 
@@ -239,19 +245,19 @@ async function switchBranch(gitPath: string, branchName: string): Promise<void> 
 // finally, mirroring sidebar.ts's `cloning`.
 let creating = false;
 function promptCreateBranch(gitPath: string): void {
-  showModal('Create New Branch', [
-    { label: 'Branch name', id: 'branch-name', placeholder: 'feature/my-branch' },
+  showModal(t('gitStatusBar.modalTitle'), [
+    { label: t('gitStatusBar.branchNameLabel'), id: 'branch-name', placeholder: 'feature/my-branch' },
   ], async (values) => {
     if (creating) return;
     creating = true;
     try {
       const name = values['branch-name']?.trim();
       if (!name) {
-        setModalError('branch-name', 'Branch name is required');
+        setModalError('branch-name', t('gitStatusBar.branchNameRequired'));
         return;
       }
       if (/\s/.test(name)) {
-        setModalError('branch-name', 'Branch name cannot contain spaces');
+        setModalError('branch-name', t('gitStatusBar.branchNameNoSpaces'));
         return;
       }
       try {
@@ -259,7 +265,7 @@ function promptCreateBranch(gitPath: string): void {
         closeModal();
         refreshGitStatus();
       } catch (err) {
-        setModalError('branch-name', err instanceof Error ? err.message : 'Failed to create branch');
+        setModalError('branch-name', err instanceof Error ? err.message : t('gitStatusBar.createFailed'));
       }
     } finally {
       creating = false;

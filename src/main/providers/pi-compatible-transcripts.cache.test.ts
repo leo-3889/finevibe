@@ -10,6 +10,7 @@ import { describe, it, expect, vi } from 'vitest';
 const files = new Map<string, string>();
 const handles = new Map<number, { path: string }>();
 let nextFd = 100;
+let readSyncCalls = 0;
 
 const bytesOf = (filePath: string): Buffer => {
   const content = files.get(filePath);
@@ -25,6 +26,7 @@ vi.mock('fs', () => ({
   },
   fstatSync: (fd: number) => ({ size: bytesOf(handles.get(fd)!.path).length }),
   readSync: (fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+    readSyncCalls++;
     const data = bytesOf(handles.get(fd)!.path);
     const start = position === null ? 0 : position;
     const slice = data.subarray(start, start + length);
@@ -57,6 +59,8 @@ const hugeAssistantEntry = (stopReason: string) =>
     message: { role: 'assistant', stopReason, content: 'x'.repeat(TAIL_READ_BYTES + 4096) },
   });
 
+const sessionExit = JSON.stringify({ type: 'custom', customType: 'session_exit' });
+
 /** Register an in-memory transcript; returns its (fake) path. */
 const put = (filePath: string, content: string): string => {
   files.set(filePath, content);
@@ -74,6 +78,19 @@ describe('readTranscriptStatusSync fallback cache (PO-04/PO-07)', () => {
     expect(_statusTailCacheSnapshotForTesting()).toEqual([
       { filePath: file, size: files.get(file)!.length, status: 'waiting' },
     ]);
+  });
+
+  it('a small tail ending in session_exit skips the fallback re-read and leaves the cache untouched', () => {
+    _resetStatusTailCacheForTesting();
+    readSyncCalls = 0;
+    // session_exit is TERMINAL, not `none`: the bounded fallback window and
+    // the size-keyed cache must never be touched for an exited session.
+    const file = put('/vb/exit.jsonl', `${[header('s1', '/proj'), hugeAssistantEntry('stop'), sessionExit].join('\n')}\n`);
+    expect(readTranscriptStatusSync(file)).toBeNull();
+    // Exactly one readSync: the small 16KB tail. A regression (treating
+    // session-exit as 'none') would add the fallback read + a cache entry.
+    expect(readSyncCalls).toBe(1);
+    expect(_statusTailCacheSnapshotForTesting()).toHaveLength(0);
   });
 
   it('re-reads when the file size changes instead of serving the stale cached status', () => {

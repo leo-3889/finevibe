@@ -1,0 +1,45 @@
+# Contained E2E: launch the real Electron app under Xvfb, inside the container.
+# Everything the app would otherwise touch on the host lives inside this image:
+# a private HOME (~/.finevibe reads here), a private userData dir (Electron's
+# single-instance lock is scoped to it), Xvfb as the display, and no host
+# node_modules (Windows .node binaries are useless on Linux anyway).
+FROM node:24-bookworm
+
+# xvfb: the X server Electron needs. The rest: Chromium runtime libs, plus the
+# gyp toolchain the postinstall native rebuild (node-pty, better-sqlite3) needs.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1 libatk-bridge2.0-0 \
+      libatspi2.0-0 libdrm2 libxkbcommon0 libxdamage1 libxfixes3 libxrandr2 \
+      build-essential python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+
+# npm ci runs the repo's postinstall (electron-builder install-app-deps), which
+# compiles node-pty / better-sqlite3 against Electron's ABI for Linux.
+RUN npm ci
+
+COPY . .
+RUN npm run build
+
+# Boot fatal-dialog guard (src/main/main.ts): when NO CLI provider is found the
+# app shows a modal error box, which blocks its event loop for good — every
+# timer and the renderer channel die with it. A stub binary keeps one provider
+# "available" so boot proceeds; it is never spawned by this test (a built-in
+# project tool, kanban or team, is the active tab).
+RUN printf '#!/bin/sh\necho "claude 0.0.0-e2e"\n' > /usr/local/bin/claude && chmod +x /usr/local/bin/claude
+
+# Private session: HOME, config, cache and data all sit inside the image, so
+# the app's ~/.finevibe/state.json and userData never see the host's. The
+# guard variable is what src/e2e/* refuses to run without.
+ENV HOME=/e2e/home \
+    XDG_CONFIG_HOME=/e2e/home/.config \
+    XDG_CACHE_HOME=/e2e/home/.cache \
+    XDG_DATA_HOME=/e2e/home/.local/share \
+    FINEVIBE_E2E_CONTAINED=1
+RUN mkdir -p /e2e/home
+
+# Shell form on purpose: `xvfb-run` needs the shell's job control to reach the
+# Electron child; the exec-form CMD runs it as PID 1 and produces nothing.
+CMD xvfb-run -a ./node_modules/.bin/vitest run --config vitest.e2e.config.ts

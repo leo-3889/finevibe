@@ -24,7 +24,7 @@ function makeInstance(steps: FlowStep[] = []): BrowserTabInstance {
     const e = document.createElement('div');
     e.style = { display: '', removeProperty() {} } as never;
     e.classList = { toggle: () => {}, add: () => {}, remove: () => {}, contains: () => false } as never;
-    e.appendChild = () => {};
+    e.appendChild = (() => {}) as never;
     return e;
   };
   const input = document.createElement('input');

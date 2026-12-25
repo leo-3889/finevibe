@@ -33,12 +33,11 @@ export const DEFAULT_PREFERENCES: Preferences = {
   // default-on costs nothing for accounts that never send them.
   showUsageLimits: true,
   zoomFactor: 1.0,
-  readinessExcludedProviders: [],
   sidebarViews: { gitPanel: true, sessionHistory: true, discussions: true, fileTree: true, activeSessions: true },
-  // Which statuses the Active Sessions sidebar section lists. `waiting`, `idle`
+  // Which statuses the Active Sessions sidebar section lists. `waiting`, `ready`
   // and `stopped` are off by default (upstream 11eecaf8 for `waiting`); all six
   // are configurable, the defaults are what a fresh install has always shown.
-  activeSessionStatuses: { working: true, waiting: false, input: true, completed: true, idle: false, stopped: false },
+  activeSessionStatuses: { working: true, waiting: false, input: true, completed: true, ready: false, stopped: false },
   boardCardMetrics: true,
   tuiMouseMode: false,
   defaultProjectsFolder: '',

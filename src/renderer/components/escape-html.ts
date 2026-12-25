@@ -8,5 +8,8 @@
 // DOM), and PA-34's home convention keeps renderer helpers here.
 
 export function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // OPEN-180: apostrophe too — safe for single-quoted attribute contexts as
+  // well; textContent/double-quoted sinks are unaffected.
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }

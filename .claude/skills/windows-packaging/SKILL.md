@@ -17,7 +17,9 @@ export FB_BUILD=0   # MANDATORY for the nsis/portable legs: build.nsis.artifactN
                     # build.portable.artifactName expand ${env.FB_BUILD}, and an undefined
                     # env macro aborts electron-builder (see docs/packaging.md, Artifact matrix)
 npm run dist:win:local
-# = pre-clean out/win-unpacked + the FineVibe-*.exe / FineVibe-*-win-x64.zip
+# = npm run test:gates first (docs:check, typecheck, suite + coverage floor): a red tree
+#   stops here, before anything in out/ is touched
+#   → pre-clean out/win-unpacked + the FineVibe-*.exe / FineVibe-*-win-x64.zip
 #   outputs (DEFECT 49: a mid-chain failure used to poison the NEXT run —
 #   blocker 3's ENOENT)
 #   → build && icons
@@ -50,14 +52,14 @@ the dir phase — do not delete the check.
 
 **Scope: `win.target` is `[nsis, portable, zip]`, and `dist:win:local` builds `nsis` +
 `zip` only.** The portable exe (`FineVibe-<version>.<build>.exe`, `build.portable.artifactName`)
-is produced only by `npm run dist` on CI — the local flow neither builds nor verifies it,
+is produced only by CI's `npx electron-builder --win` step (or a hand-run `npm run dist`) — the local flow neither builds nor verifies it,
 so "the local build is green" says nothing about the portable artifact.
 
 Verified on this repo (Electron 41.1.0, electron-builder 26.8.1, node-pty 1.1.0,
 better-sqlite3 12.10.0, rcedit 5.0.2, Windows 10.0.26300, Node 24): 111.5 MB Setup.exe,
 exe icon within RGB delta 1.0 of `build/icon.png` at 32×32, `VersionInfo`
 `ProductName=FineVibe` / 4-part `FileVersion`. ~14 min on a loaded box (NSIS+zip phase
-~5 min). CI releases are unaffected: the `windows-2022` runner runs `npm run dist` and
+~5 min). CI releases are unaffected: the `windows-2022` runner calls `npx electron-builder --win` directly and
 electron-builder's full rcedit/vsign path embeds the icon natively — and stamps `FileVersion`
 from `--config.buildVersion=<version>.<build>`, the 4th-part segment the `build_number`
 workflow_dispatch input sets (default: the run number). `win:stamp` is not in that path.
@@ -69,7 +71,7 @@ replaces exactly the icon/version resources they skip.
 | # | Failure text | Cause | Release fix | Local bypass (and its cost) |
 |---|---|---|---|---|
 | 1 | `node-gyp: Could not find any Visual Studio installation` on `moduleName=node-pty` | pack-time `@electron/rebuild` compiles node-pty from source; no VS C++ toolchain (`vswhere` absent). `better-sqlite3` **succeeds** — it downloads a per-ABI prebuild | install VS 2022 Build Tools (C++ workload), or build on the CI `windows-2022` runner which has it | `--config.npmRebuild=false`. Safe: node-pty ships N-API prebuilds (`prebuilds/win32-x64/{pty,conpty,conpty_console_list}.node`, `conpty/conpty.dll`, `winpty.dll`, `winpty-agent.exe`) and electron-builder auto-unpacks `*.node` |
-| 2 | `ERROR: Cannot create symbolic link : A required privilege is not held by the client` extracting `winCodeSign-2.6.0.7z` (the `darwin/10.12/lib/*.dylib` symlinks) | electron-builder runs rcedit (exe metadata + asar-integrity resource) from that archive; the account lacks `SeCreateSymbolicLinkPrivilege` (Developer Mode off, not elevated) | enable Windows Developer Mode, run from an elevated shell, or build on CI | `--config.win.signAndEditExecutable=false` in **both** electron-builder phases, then stamp the exe: `npm run win:stamp` (`scripts/edit-win-exe.mjs`) drives the `rcedit` npm package, whose binary ships directly in `node_modules/rcedit/bin` — no winCodeSign extraction. Sets icon, 4-part file/product version (the 4th part is `FB_BUILD` when it is a plain integer, `0` otherwise — the script prints which it used), product name, file description, company name, original filename. **Cost: nothing is signed.** The app exe, the installed shortcuts and the Setup.exe stub all carry the FineVibe identity — the stub is stamped by makensis itself (`app-builder-lib/out/targets/nsis/NsisTarget.js:196` sets `MUI_ICON`/`MUI_UNICON` from `build/icon.ico`), and `npm run win:verify:setup` audits it; the symlink blocker never touches the installer. On 26.8.1 electron-builder still updates the asar-integrity resource of `FineVibe.exe` in the dir phase. Developer Mode/elevation remains the full fix — never ship a release built this way |
+| 2 | `ERROR: Cannot create symbolic link : A required privilege is not held by the client` extracting `winCodeSign-2.6.0.7z` (the `darwin/10.12/lib/*.dylib` symlinks) | electron-builder runs rcedit (exe metadata + asar-integrity resource) from that archive; the account lacks `SeCreateSymbolicLinkPrivilege` (Developer Mode off, not elevated) | enable Windows Developer Mode, run from an elevated shell, or build on CI | `--config.win.signAndEditExecutable=false` in **both** electron-builder phases, then stamp the exe: `npm run win:stamp` (`scripts/edit-win-exe.mjs`) drives the `rcedit` npm package, whose binary ships directly in `node_modules/rcedit/bin` — no winCodeSign extraction. Sets icon, 4-part file/product version (the 4th part is `FB_BUILD` when it is a plain integer, `0` otherwise — the script prints which it used), product name, file description, company name, original filename, internal name (`FineVibe.exe`, not `electron.exe`) and legal copyright (not GitHub's) — `win:verify` now fails closed on the last two, so a stamp that misses them cannot ship. **Cost: nothing is signed.** The app exe, the installed shortcuts and the Setup.exe stub all carry the FineVibe identity — the stub is stamped by makensis itself (`app-builder-lib/out/targets/nsis/NsisTarget.js:196` sets `MUI_ICON`/`MUI_UNICON` from `build/icon.ico`), and `npm run win:verify:setup` audits it; the symlink blocker never touches the installer. On 26.8.1 electron-builder still updates the asar-integrity resource of `FineVibe.exe` in the dir phase. Developer Mode/elevation remains the full fix — never ship a release built this way |
 | 3 | `ENOENT ... rename 'out\win-unpacked\electron.exe' -> 'FineVibe.exe'` | a stale `out/win-unpacked` from an aborted run | delete the stale output and rebuild | `dist:win:local` pre-cleans it at the **head** of the chain (DEFECT 49: a mid-chain failure used to poison the NEXT run) and again at the tail; manual dir-phase flows delete `out/win-unpacked` first |
 
 **Pre-seeding the winCodeSign cache does not work.** The extraction directory name is a
@@ -173,7 +175,7 @@ file, `9d7d0987`). The checks are one-liners; run them, then quote the result.
 - Cut a real version: `release.yml` `workflow_dispatch` mints version + changelog + tag;
   a `-dev` suffix becomes `~dev` in deb metadata and is a prerelease everywhere else.
 - CI builds on `windows-2022`, pinned deliberately: the `windows-latest` (2025) image
-  breaks node-gyp's Visual Studio detection when compiling node-pty (`release.yml:514-516`,
+  breaks node-gyp's Visual Studio detection when compiling node-pty (`release.yml:530-532`,
   `ci.yml:17-19`). Don't "modernize" the runner label.
 
 ## Linux cross-build (no Windows host)

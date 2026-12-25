@@ -38,7 +38,7 @@ vi.mock('../provider-availability.js', () => {
 });
 
 import { appState, _resetForTesting } from '../state';
-import { buildTeamChatSession, MAX_SYSTEM_PROMPT_BYTES, nextSessionOrdinal, systemPromptByteLength, uniqueMemberId } from './team-state';
+import { buildTeamChatSession, MAX_SYSTEM_PROMPT_BYTES, memberMatchesProjectTool, nextSessionOrdinal, systemPromptByteLength, uniqueMemberId } from './team-state';
 import { getTeamChatProviderMetas } from '../provider-availability.js';
 const mockGetTeamChatProviderMetas = vi.mocked(getTeamChatProviderMetas);
 import { getCost } from '../session-cost.js';
@@ -78,9 +78,11 @@ describe('startTeamChat()', () => {
         costTracking: false,
         contextWindow: false,
         hookStatus: true,
-        configReading: true,
         shiftEnterNewline: false,
         pendingPromptTrigger: 'startup-arg' as const,
+        profiles: true,
+        selfTitles: false,
+        polledStatus: false,
         systemPromptInjection: id === 'claude' || id === 'codex',
       },
       defaultContextWindowSize: 200_000,
@@ -229,9 +231,11 @@ describe('startTeamChat() with a pinned member profile', () => {
         costTracking: false,
         contextWindow: false,
         hookStatus: true,
-        configReading: true,
         shiftEnterNewline: false,
         pendingPromptTrigger: 'startup-arg' as const,
+        profiles: true,
+        selfTitles: false,
+        polledStatus: false,
         systemPromptInjection: true,
       },
       defaultContextWindowSize: 200_000,
@@ -334,10 +338,10 @@ describe('removeProfile clears member pins', () => {
       source: 'custom',
       profileId: profile.id,
     });
-    expect(member.profileId).toBe(profile.id);
+    expect(member?.profileId).toBe(profile.id);
 
     appState.removeProfile(profile.id);
-    expect(appState.getTeamMembers().find((m) => m.id === member.id)?.profileId).toBeUndefined();
+    expect(appState.getTeamMembers().find((m) => m.id === member?.id)?.profileId).toBeUndefined();
   });
 });
 
@@ -351,11 +355,11 @@ describe('updateTeamMember unpin', () => {
       source: 'custom',
       profileId: profile.id,
     });
-    expect(member.profileId).toBe(profile.id);
+    expect(member?.profileId).toBe(profile.id);
 
     // The member modal's "Default" option sends an explicit `profileId: undefined`.
-    appState.updateTeamMember(member.id, { profileId: undefined });
-    expect(appState.getTeamMembers().find((m) => m.id === member.id)?.profileId).toBeUndefined();
+    appState.updateTeamMember(member!.id, { profileId: undefined });
+    expect(appState.getTeamMembers().find((m) => m.id === member?.id)?.profileId).toBeUndefined();
   });
 });
 
@@ -365,7 +369,7 @@ describe('updateTeamMember unpin', () => {
 describe('installAgent configDir threading (P2-116)', () => {
   it('addTeamMember with installAsAgent passes the pinned profile configDir', async () => {
     const profile = await appState.addProfile({ name: 'P116', providerId: 'claude' });
-    const installAgent = vi.fn(async () => []);
+    const installAgent = vi.fn(async (_slug: string, _content: string, _configDir?: string) => []);
     const prev = (window as { finevibe: { provider: unknown } }).finevibe.provider;
     (window as { finevibe: { provider: unknown } }).finevibe.provider = { installAgent, removeAgent: vi.fn() };
     try {
@@ -394,7 +398,7 @@ describe('reconcileAgent rewrite branch (OPEN-56)', () => {
 
   it('rewrites a changed agent into the pinned profile tree, not the default one', async () => {
     const { reconcileAgent } = await import('./team-state');
-    const api = { installAgent: vi.fn(async () => []), removeAgent: vi.fn(async () => undefined) };
+    const api = { installAgent: vi.fn(async (_slug: string, _content: string, _configDir?: string) => []), removeAgent: vi.fn(async (_slug: string) => undefined) };
     const before = member({});
     const after = member({ systemPrompt: 'new' });
     await reconcileAgent(api, { members: [after] } as never, before, after, () => {}, '/cfg/pinned');
@@ -405,7 +409,7 @@ describe('reconcileAgent rewrite branch (OPEN-56)', () => {
 
   it('removes the old slug when the rewrite changed it', async () => {
     const { reconcileAgent } = await import('./team-state');
-    const api = { installAgent: vi.fn(async () => []), removeAgent: vi.fn(async () => undefined) };
+    const api = { installAgent: vi.fn(async (_slug: string, _content: string, _configDir?: string) => []), removeAgent: vi.fn(async (_slug: string) => undefined) };
     const before = member({ agentSlug: 'rev-old' });
     const after = member({ agentSlug: 'rev', systemPrompt: 'new' });
     await reconcileAgent(api, { members: [after] } as never, before, after, () => {}, '/cfg/pinned');
@@ -450,9 +454,11 @@ describe('startTeamChat() ordinal across closed tabs (C4T-01)', () => {
         costTracking: false,
         contextWindow: false,
         hookStatus: true,
-        configReading: true,
         shiftEnterNewline: false,
         pendingPromptTrigger: 'startup-arg' as const,
+        profiles: true,
+        selfTitles: false,
+        polledStatus: false,
         systemPromptInjection: true,
       },
       defaultContextWindowSize: 200_000,
@@ -515,5 +521,43 @@ describe('system prompt size cap (C4TM-06)', () => {
     const exact = 'x'.repeat(MAX_SYSTEM_PROMPT_BYTES);
     const member = appState.addTeamMember({ name: 'A', role: 'r', systemPrompt: exact, source: 'custom' });
     expect(member?.systemPrompt).toBe(exact);
+  });
+});
+
+describe('memberMatchesProjectTool()', () => {
+  function makeMember(profileId?: string): TeamMember {
+    return {
+      id: 'm-1',
+      name: 'Architect',
+      role: 'Design',
+      systemPrompt: 'You are the Architect.',
+      source: 'custom',
+      createdAt: 0,
+      updatedAt: 0,
+      profileId,
+    };
+  }
+
+  it('an unpinned member matches any team-capable tool, not an incapable one', () => {
+    mockGetTeamChatProviderMetas.mockReturnValue([{ id: 'claude' }, { id: 'codex' }] as never);
+    const member = makeMember();
+    expect(memberMatchesProjectTool(member, 'claude', [])).toBe(true);
+    expect(memberMatchesProjectTool(member, 'codex', [])).toBe(true);
+    expect(memberMatchesProjectTool(member, 'gemini', [])).toBe(false);
+  });
+
+  it('a member pinned to a team-capable profile matches only that provider', async () => {
+    mockGetTeamChatProviderMetas.mockReturnValue([{ id: 'claude' }, { id: 'codex' }] as never);
+    const codexProfile = await appState.addProfile({ name: 'Codex Work', providerId: 'codex' });
+    const member = makeMember(codexProfile.id);
+    expect(memberMatchesProjectTool(member, 'codex', appState.profiles)).toBe(true);
+    expect(memberMatchesProjectTool(member, 'claude', appState.profiles)).toBe(false);
+  });
+
+  it('a dangling pin behaves as unpinned and falls back to team-capable tools', () => {
+    mockGetTeamChatProviderMetas.mockReturnValue([{ id: 'claude' }] as never);
+    const member = makeMember('ghost-profile');
+    expect(memberMatchesProjectTool(member, 'claude', [])).toBe(true);
+    expect(memberMatchesProjectTool(member, 'gemini', [])).toBe(false);
   });
 });

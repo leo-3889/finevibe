@@ -2,6 +2,50 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.1.0] - 2026-12-25
+
+### Features
+
+- Group projects into folders in the sidebar: collapse, rename, reorder and ungroup them, move a whole folder or a project up and down, and find projects by folder name
+- A search field filters the sidebar project list
+- Starred projects open their saved tabs in the background at startup, two at a time, and their sessions come first in Active Sessions
+- A project can have a default persona that new sessions start with
+- A tab now tells "ready" apart from "working" and "done": `·` until the first prompt, `…` while working, `✓` when finished
+- Copying from a terminal drops the box borders and padding that CLI tools draw around text
+- More of the app is translated to Chinese: sharing, search, Chrome import, the MCP inspector, GitHub settings and the session inspector
+
+### Fixes
+
+- Sharing a session works again: it used to end as soon as the guest connected
+- Discarding, staging or diffing a file whose name contains `[`, `]`, `*` or `?` no longer touches other files
+- The Git panel says when Git is missing or too slow instead of showing "No uncommitted changes"
+- Text typed, pasted or sent with Ask AI while a tool is still starting is delivered instead of lost, and a first prompt that starts with `-` is no longer read as an option
+- Pasted text can no longer end the paste early and run as typed input
+- Leaving draw mode in a browser tab no longer leaves an invisible layer that blocks clicks
+- Preferences changed in one section are kept when you visit another section before confirming
+- A damaged or unreadable state file is no longer overwritten with defaults, and new team members are saved at once
+- Cancelling a clone in New Project no longer adds the project, and Close Others on a closed tab no longer closes every tab
+- Kanban: deleting a column keeps its tasks in the right project, and cards drop where you point while a filter is on
+- Session search inside one project also finds sessions that run in another folder
+- npm launcher on Windows: install and update complete, and a failed update puts the old version back
+- Claude Code project MCP servers added in FineVibe on Windows show up in Claude Code, and a profile lists its own plugins, agents and skills
+- Codex settings with comments on a section header are edited without breaking the file
+- Renderer crashes are written to `finevibe.log`
+- Linux: the AppImage starts on Ubuntu 24.04 and later without extra packages or flags, also after an in-app update
+- Linux: the `.deb` installs the sound and graphics libraries it needs, so it starts on a minimal Debian 12 or Ubuntu 22.04
+- Linux: terminals opened from the AppImage no longer inherit its library paths, and tools are found when your shell is fish
+- Linux: Git installed outside the desktop's own `PATH` is used for cloning, file search and change detection, and file names with a backslash or line break work
+- Ctrl+Shift+] and Ctrl+Shift+[ switch sessions again on Windows and Linux
+- The backup of the state file and data copied from an older install are readable only by you
+- A tab no longer keeps an outdated status when a tool reports twice in quick succession
+
+### Changes
+
+- The project Overview dashboard and AI Readiness are removed; Kanban and Team are the first two tabs of a project
+- Faster startup: one bundled stylesheet, and the updater loads only when it is needed
+- The app window stays responsive while old session folders are cleaned up
+- Temporary folders for pasted images, screenshots and session status are private to your user
+
 ## [4.0.1] - 2026-12-11
 
 ### Features

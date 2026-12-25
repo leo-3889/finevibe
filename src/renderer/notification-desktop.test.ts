@@ -173,9 +173,21 @@ describe('notification-desktop', () => {
     expect(notificationInstances).toHaveLength(1);
   });
 
-  it('should not notify on non-working → waiting transition', () => {
+  it('should not notify when a working session goes back to ready (SessionStart during compaction)', () => {
     initSession('bg-session');
-    // Session starts as 'waiting' — previous status in notification module is undefined
+    setHookStatus('bg-session', 'working');
+    setHookStatus('bg-session', 'ready');
+    expect(notificationInstances).toHaveLength(0);
+
+    // The turn carries on and its real end still notifies, once.
+    setHookStatus('bg-session', 'working');
+    setHookStatus('bg-session', 'completed');
+    expect(notificationInstances).toHaveLength(1);
+  });
+
+  it('should not notify on non-working → completed transition', () => {
+    initSession('bg-session');
+    // Session starts as 'ready' — previous status in notification module is undefined
     setHookStatus('bg-session', 'completed');
     expect(notificationInstances).toHaveLength(0);
   });

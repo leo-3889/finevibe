@@ -1,11 +1,14 @@
 import { appState } from '../state.js';
 import { openFileReaderChecked } from '../open-file-reader.js';
+import { t } from '../i18n.js';
 
 let overlay: HTMLElement | null = null;
 let input: HTMLInputElement | null = null;
 let resultsList: HTMLElement | null = null;
 let activeIndex = 0;
 let results: string[] = [];
+/** The file query `results` answers, or null while nothing was searched yet. */
+let resultsQuery: string | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 // Request token: only the newest search may paint (see searchFiles).
 let latestSearchToken = 0;
@@ -59,14 +62,11 @@ function onInput(): void {
   debounceTimer = setTimeout(() => searchFiles(), 150);
 }
 
-async function searchFiles(): Promise<void> {
+/** Resolves true when this search painted its answer (nothing newer replaced it). */
+async function searchFiles(): Promise<boolean> {
   const project = appState.activeProject;
-  if (!project || !input) return;
+  if (!project || !input) return false;
 
-  // R2 Phase 4a: remote projects now list for real — main routes the query to
-  // the sftp walk sibling (`remote-fs.ts walkRemoteFiles`) when the project
-  // names a host. The old "not supported yet" notice is retired with the
-  // belt-only behavior it described.
   const { fileQuery } = parseQuery(input.value);
   const token = ++latestSearchToken;
   let files: string[];
@@ -78,10 +78,12 @@ async function searchFiles(): Promise<void> {
   // A stale listFiles response that lands last must not overwrite the newest
   // query's results — the visible list would be the old files and Enter would
   // open the wrong one.
-  if (token !== latestSearchToken) return;
+  if (token !== latestSearchToken) return false;
   results = files;
+  resultsQuery = fileQuery;
   activeIndex = 0;
   renderResults();
+  return true;
 }
 
 function renderResults(emptyText?: string): void {
@@ -91,7 +93,7 @@ function renderResults(emptyText?: string): void {
   if (results.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'quick-open-empty';
-    empty.textContent = emptyText ?? (input?.value ? 'No files found' : 'Type to search files...');
+    empty.textContent = emptyText ?? (input?.value ? t('quickOpen.noFilesFound') : t('quickOpen.typeToSearch'));
     resultsList.appendChild(empty);
     return;
   }
@@ -159,13 +161,24 @@ function onKeydown(e: KeyboardEvent): void {
       break;
     case 'Enter':
       e.preventDefault();
-      selectFile();
+      void confirmSelection();
       break;
     case 'Escape':
       e.preventDefault();
       hideQuickOpen();
       break;
   }
+}
+
+/** Enter. The list may still answer an earlier query (150 ms debounce, slow
+ * search): search for what is typed first, then open its top hit. */
+async function confirmSelection(): Promise<void> {
+  if (parseQuery(input?.value ?? '').fileQuery !== resultsQuery) {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = null;
+    if (!(await searchFiles())) return;
+  }
+  selectFile();
 }
 
 function selectFile(): void {
@@ -192,6 +205,7 @@ export function showQuickOpen(): void {
   overlay.style.display = 'flex';
   input.value = '';
   results = [];
+  resultsQuery = null;
   activeIndex = 0;
   renderResults();
   input.focus();

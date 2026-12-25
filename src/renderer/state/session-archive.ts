@@ -71,6 +71,39 @@ function reopenConversationRow(project: ProjectRecord, session: SessionRecord): 
   return true;
 }
 
+/**
+ * OPEN-27: state.json archived-history bloat. HISTORY_CAP (500) is a crash
+ * bound, not a retention policy - a real library of ~250 closed rows never
+ * reaches it and the file grows forever. Retention keeps only the newest
+ * CLOSED_HISTORY_RETENTION closed rows; bookmarked rows (PA-06 quota is the
+ * write-time cap's business) and active rows are exempt. Applied at the
+ * persist boundary (persistence.ts hydrate/serialize), never inside
+ * archiveSession, so in-session history and the 500-cap semantics are
+ * untouched.
+ */
+export const CLOSED_HISTORY_RETENTION = 50;
+
+/**
+ * Non-mutating retention prune: returns a new history keeping the newest
+ * CLOSED_HISTORY_RETENTION closed, non-bookmarked rows plus every active and
+ * bookmarked row, in insertion order (oldest first, newest last - the layout
+ * every consumer already assumes). Returns null when nothing would be
+ * dropped, so callers can keep the original array by reference.
+ */
+export function pruneClosedHistoryRows(history: ArchivedSession[] | undefined): ArchivedSession[] | null {
+  if (!history || history.length === 0) return null;
+  const prunable = (a: ArchivedSession): boolean => a.state !== 'active' && !a.bookmarked;
+  let prunableCount = 0;
+  for (const a of history) if (prunable(a)) prunableCount++;
+  if (prunableCount <= CLOSED_HISTORY_RETENTION) return null;
+  const keepIds = new Set<string>();
+  let budget = CLOSED_HISTORY_RETENTION;
+  for (let i = history.length - 1; i >= 0 && budget > 0; i--) {
+    if (prunable(history[i])) { keepIds.add(history[i].id); budget--; }
+  }
+  return history.filter((a) => !prunable(a) || keepIds.has(a.id));
+}
+
 /** Active entry mirroring a live session, if one was recorded at creation. */
 export function findCreateEntry(
   project: ProjectRecord,
@@ -133,6 +166,44 @@ function enforceHistoryCap(project: ProjectRecord): void {
 }
 
 /**
+ * One resumability rule for every surface: a row is listed/resumable when its
+ * tab is live (`active`) or its transcript probe did not come back empty.
+ * Closed `transcriptAvailable: false` rows are pruned by the state layer
+ * (close archive, failed resume probe, load hydrate); the display filters and
+ * the team modal use this predicate as defense-in-depth against rows that
+ * slipped through (e.g. a state.json written by an older build).
+ */
+export function isResumableHistoryRow(archived: ArchivedSession): boolean {
+  return archived.state === 'active' || archived.transcriptAvailable !== false;
+}
+
+/**
+ * Drop closed history rows whose transcript probe found nothing: they cannot
+ * be resumed, so they are removed instead of kept as disabled rows. Active
+ * rows stay (their live tab is still switchable). Returns true when a row was
+ * dropped.
+ */
+export function pruneUnresumableHistory(project: ProjectRecord): boolean {
+  const history = project.sessionHistory;
+  if (!history || history.length === 0) return false;
+  const kept = history.filter(isResumableHistoryRow);
+  if (kept.length === history.length) return false;
+  project.sessionHistory = kept;
+  return true;
+}
+
+/** Remove rows belonging to a session whose transcript is gone (cannot resume). */
+function removeUnresumableSessionRows(project: ProjectRecord, session: SessionRecord, finalize: boolean): void {
+  const history = project.sessionHistory;
+  if (!history) return;
+  project.sessionHistory = history.filter((a) => {
+    if (finalize && a.liveSessionId === session.id) return false;
+    if (session.cliSessionId && a.cliSessionId === session.cliSessionId && a.state !== 'active') return false;
+    return true;
+  });
+}
+
+/**
  * Archive a session into project.sessionHistory. If a prior history entry
  * shares the same cliSessionId, update it in place; otherwise push a new one.
  * Caps history at 500 entries; `enforceHistoryCap` keeps only a bounded set
@@ -151,6 +222,13 @@ export function archiveSession(
     finalize?: boolean;
   },
 ): void {
+  // A session with no transcript cannot be resumed: remove its row instead of
+  // keeping a disabled "transcript no longer on disk" entry.
+  if (opts?.transcriptAvailable === false) {
+    removeUnresumableSessionRows(project, session, opts.finalize === true);
+    pruneUnresumableHistory(project);
+    return;
+  }
   const costInfo = getCost(session.id);
   const archived: ArchivedSession = {
     id: crypto.randomUUID(),
@@ -225,6 +303,7 @@ export function archiveSession(
     }
   }
 
+  pruneUnresumableHistory(project);
   enforceHistoryCap(project);
 }
 

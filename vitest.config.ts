@@ -23,14 +23,16 @@ export default defineConfig({
     // this host). Its copies of `src/**` are real `.test.ts` files: left in
     // discovery they double every path-filtered run's counts and re-report
     // stale sources as failures.
-    exclude: ['**/node_modules/**', '**/.flake-tmp/**', '**/dist/**'],
+    // `src/e2e/**` launches the real Electron app and is container-only
+    // (Dockerfile.e2e): the default suite stays a unit suite.
+    exclude: ['**/node_modules/**', '**/.flake-tmp/**', '**/dist/**', 'src/e2e/**'],
     // P1-6: afterEach backstop restoring any leaked console spy before the
     // file tears down (see test/console-guard.ts).
     setupFiles: [fileURLToPath(new URL('./test/console-guard.ts', import.meta.url))],
     alias: {
-      // CI installs with ELECTRON_SKIP_BINARY_DOWNLOAD=1, so importing the real
-      // `electron` module throws ("Electron failed to install correctly").
-      // Redirect it to a test stub for suites that transitively load a module
+      // Under plain Node the real `electron` module exports only the path of its
+      // binary (and throws when that binary is missing), so `BrowserWindow` and
+      // friends are undefined. Redirect it to a test stub for suites that transitively load a module
       // which value-imports from 'electron' (e.g. hook-status.ts).
       electron: fileURLToPath(new URL('./test/electron-stub.ts', import.meta.url)),
     },
@@ -61,35 +63,27 @@ export default defineConfig({
         'src/renderer/notification-sound.ts',
         'src/renderer/git-status.ts',
       ],
-      // Row 19 floor, measured 2026-10-28 over the full suite (`npm run test:coverage`).
-      // A ratchet: raise these as coverage grows, never lower them. `test:coverage` is
-      // the only gate that reads them; ci.yml's final `Coverage floor` step runs it on
-      // every PR, so a breach is red in CI too. The flaky win32 suite (queue OPEN-4)
-      // can redden that same job without the floor being the cause.
+      // The coverage floor: a ratchet, raised as coverage grows and never lowered.
+      // `test:coverage` is the one suite run of ci.yml's matrix job, of release.yml's
+      // `prepare` job (release and artifacts_only dev build) and of `npm run test:gates`,
+      // so a breach is red in all three.
       thresholds: {
-        // Measured 2026-12-06 over the full suite with the map above, rounded
-        // DOWN, so this is a floor and not an aspiration: raise it as coverage
-        // grows, never lower it (v8 drifts ~0.02 pp run to run, hence integers).
-        // Measured now: statements 79.16 / branches 71.77 / functions 76.35 /
-        // lines 81.53, at 4745 tests. Raised twice on 2026-12-06: first from
-        // 71/64/69/73 by covering the seven components that sat at 0%, then to
-        // 77/69/75/80, then to these by cutting 235 uncovered branch arms in
-        // mcp-inspector, session-inspector and file-reader. Lines crossed the
-        // owner's 80% target on the first raise. Branches at 71.77 is the
-        // honest gap and is spread thin across every conditional rather than
-        // sitting in untested files, so it will not close by covering whole
-        // modules: 80% needs 1,373 more arms and the 14 largest-branch files
-        // hold 1,396 uncovered between them.
-        // By area: main 88.8% lines, renderer 65.4% (205 files),
+        // Measured 2026-12-24 over the full suite on Windows: statements 82.23 /
+        // branches 74.47 / functions 78.95 / lines 84.77, at 4871 tests. The floor
+        // sits about one point under that, in integers: v8 drifts ~0.02 pp run to
+        // run and platform branches make the other CI legs differ a little.
+        // The branch gap is spread thin across every conditional rather than
+        // sitting in untested files, so covering whole modules will not close it.
+        // By area (2026-12-06): main 88.8% lines, renderer 65.4% (205 files),
         // and src/preload is fully bridged under test - preload.ts 100% lines
         // (row 22's surface walk) and browser-tab-preload.ts 98.5% lines /
         // 100% functions (row 22's guest-command test; the tail is the
         // pointer-guard branches). The preload share is now at its practical
         // ceiling: the remaining branches are jsdom-unreachable canvas paths.
-        statements: 79,
-        branches: 71,
-        functions: 76,
-        lines: 81,
+        statements: 81,
+        branches: 73,
+        functions: 78,
+        lines: 84,
       }
     },
   },

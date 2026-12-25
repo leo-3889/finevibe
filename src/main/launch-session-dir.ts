@@ -92,10 +92,10 @@ export function launchSessionDir(providerId: LaunchSessionProvider, uiSessionId:
  * on Windows: an npm-installed CLI is a `.cmd` shim, so the spawn goes
  * through `cmd.exe`, and cmd has no escape for a literal `"` (pty-manager's
  * `quoteArgForCmdExe` rejects such argv rather than producing an injectable
- * command line). The prompt is therefore written into the launch's own
- * session dir — pruned with it — and referenced by path (Windows file names
- * can never contain a quote). POSIX launches and quote-free prompts stay
- * inline.
+ * command line), nor for a line break, which ends the command there. The
+ * prompt is therefore written into the launch's own session dir — pruned with it — and referenced by path (Windows file names
+ * can never contain a quote). POSIX launches and one-line quote-free prompts
+ * stay inline.
  *
  * Inline values additionally carry the audit-108 path-spelling guard.
  */
@@ -106,7 +106,7 @@ export function systemPromptArg(prompt: string, sessionDir: string): string {
   // the session-dir file branch there exactly like a quoted prompt: the value
   // handed to the CLI is a file this launch just wrote, contents appended
   // verbatim, never re-resolved.
-  if (isWin && (prompt.includes('"') || isPathSpellingFile(prompt))) {
+  if (isWin && (/["\r\n]/.test(prompt) || isPathSpellingFile(prompt))) {
     const file = path.join(sessionDir, 'system-prompt.md');
     fs.mkdirSync(sessionDir, { recursive: true });
     fs.writeFileSync(file, prompt, 'utf8');
@@ -231,11 +231,9 @@ function pruneLaunchSessionDirsOnce(base: string): void {
   // spawn path is not; defer to the next macrotask, off the spawn, and
   // keep the sweep bounded (PRUNE_SCAN_LIMIT).
   setImmediate(() => {
-    try {
-      pruneLaunchSessionDirs(base);
-    } catch {
+    pruneLaunchSessionDirs(base).catch(() => {
       // Retention is best-effort; a failed sweep costs disk, never a launch.
-    }
+    });
   });
 }
 
@@ -261,8 +259,13 @@ function pruneLaunchSessionDirsOnce(base: string): void {
  * unexamined mtime tail can only be young dirs; expired dirs that overflow
  * the bound are collected by the next launch's pass. Cost: one extra lstat
  * per dir (one syscall, no recursion), incurred only on over-limit bases.
+ *
+ * Yields to the event loop before each dir: the scan takes hundreds of ms on a
+ * well-used base and runs while the window loads. One dir's checks and its
+ * removal stay in a single synchronous block, so a launch that protects the dir
+ * is seen either before the checks or not until the dir is gone.
  */
-export function pruneLaunchSessionDirs(base: string, now = Date.now()): number {
+export async function pruneLaunchSessionDirs(base: string, now = Date.now()): Promise<number> {
   let names: string[];
   try {
     names = fs.readdirSync(base);
@@ -273,6 +276,7 @@ export function pruneLaunchSessionDirs(base: string, now = Date.now()): number {
   let removed = 0;
   const scan = names.length > pruneScanLimit ? oldestDirsFirst(base, names) : names;
   for (const name of scan.slice(0, pruneScanLimit)) {
+    await new Promise((resolve) => setImmediate(resolve));
     const dir = path.join(base, name);
     let dirStat: fs.Stats;
     try {
@@ -288,9 +292,10 @@ export function pruneLaunchSessionDirs(base: string, now = Date.now()): number {
     // P0: a transcript is the conversation's only copy — never expired.
     if (newest > 0) continue;
     const created = Date.parse(readLaunchSessionMeta(dir)?.createdAt ?? '');
-    // 0 = "no transcripts" sentinel from newestTranscriptMtime(); a real mtime
-    // is always > 0, so it must not read as a (very old) age.
-    const ages = [created, newest, dirStat.mtimeMs].filter(a => Number.isFinite(a) && a > 0);
+    // created is NaN when the sidecar is missing or unparseable; the filter
+    // drops it so such a dir ages on dir mtime alone. `newest` is not an age
+    // here — the guard above already skipped every dir WITH a transcript.
+    const ages = [created, dirStat.mtimeMs].filter(a => Number.isFinite(a) && a > 0);
     if (!ages.length || ages.some(a => a > cutoff)) continue;
     try {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -313,24 +318,43 @@ export const SESSIONS_QUOTA_BYTES = 2 * 1024 * 1024 * 1024;
 /** A4: re-arm cadence of the startup/daily sweeps. */
 const RETENTION_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
+/** One shared visit budget + truncated flag threaded through a scan. */
+export interface ScanBudget {
+  entries: number;
+  truncated: boolean;
+}
+
 /** All recursive file bytes under one per-launch dir; symlinks ignored.
+ *  Depth-capped at 5 levels (depth 0..4, OPEN-118): the result is a LOWER
+ *  BOUND — files nested deeper than that are not counted. Transcripts live
+ *  at known shallow depths and the quota sweep only needs an approximate
+ *  total to rank eviction candidates; the cap keeps one pathological tree
+ *  from turning the scan into an unbounded recursive walk.
+ *  Asynchronous: sizing a used base takes over a second of file system calls.
  *  A5: exported — the storage report (ipc-handlers.ts `storage:scan`)
- *  reuses this bounded walk verbatim; do not duplicate it there. */
-export function dirSizeBytes(dir: string, depth = 0): number {
-  if (depth > 4) return 0;
+ *  reuses this walk; do not duplicate it there. It passes a `budget`, which
+ *  bounds the walk by entries visited instead of by depth. */
+export async function dirSizeBytes(dir: string, depth = 0, budget?: ScanBudget): Promise<number> {
+  if (depth > 4 && !budget) return 0;
   let names: string[];
   try {
-    names = fs.readdirSync(dir);
+    names = await fs.promises.readdir(dir);
   } catch {
     return 0;
   }
   let bytes = 0;
+  // One entry at a time on purpose: this is background work, and a fan-out
+  // would fill the thread pool the rest of the app does its file I/O on.
   for (const name of names) {
+    if (budget && budget.entries-- <= 0) {
+      budget.truncated = true;
+      break;
+    }
     const file = path.join(dir, name);
     try {
-      const st = fs.lstatSync(file);
+      const st = await fs.promises.lstat(file);
       if (st.isFile()) bytes += st.size;
-      else if (st.isDirectory()) bytes += dirSizeBytes(file, depth + 1);
+      else if (st.isDirectory()) bytes += await dirSizeBytes(file, depth + 1, budget);
     } catch {
       // Vanished between readdir and stat.
     }
@@ -351,11 +375,11 @@ export function dirSizeBytes(dir: string, depth = 0): number {
  * runs only from the startup/daily arms (setImmediate, off any user
  * path). Returns the number of dirs removed.
  */
-export function enforceLaunchSessionQuota(
+export async function enforceLaunchSessionQuota(
   base: string,
   quotaBytes = SESSIONS_QUOTA_BYTES,
   now = Date.now(),
-): number {
+): Promise<number> {
   let names: string[];
   try {
     names = fs.readdirSync(base);
@@ -363,18 +387,22 @@ export function enforceLaunchSessionQuota(
     return 0;
   }
   let total = 0;
-  const dirs: string[] = [];
+  const sizes = new Map<string, number>();
   for (const name of names) {
     const dir = path.join(base, name);
     try {
-      if (!fs.lstatSync(dir).isDirectory()) continue;
+      if (!(await fs.promises.lstat(dir)).isDirectory()) continue;
     } catch {
       continue;
     }
-    dirs.push(dir);
-    total += dirSizeBytes(dir);
+    const size = await dirSizeBytes(dir);
+    sizes.set(dir, size);
+    total += size;
   }
   if (total <= quotaBytes) return 0;
+  // Over quota (rare). Synchronous from here to the last removal: a launch must
+  // not be able to protect or fill a dir between its checks and its eviction.
+  const dirs = [...sizes.keys()];
   // Same bounded-scan rule as pruneLaunchSessionDirs: on an over-limit
   // base, order by dir mtime (one lstat per name) and examine at most
   // pruneScanLimit dirs.
@@ -403,7 +431,7 @@ export function enforceLaunchSessionQuota(
     // window-sweep predicate, quota included.
     if (!ages.length || ages.some((a) => a > cutoff)) continue;
     const age = Number.isFinite(created) ? created : dirStat.mtimeMs;
-    candidates.push({ dir, age, size: dirSizeBytes(dir) });
+    candidates.push({ dir, age, size: sizes.get(dir) ?? 0 });
   }
   candidates.sort((a, b) => a.age - b.age);
   let removed = 0;
@@ -431,20 +459,20 @@ export function enforceLaunchSessionQuota(
  * first launch long after boot on a base the boot sweep found missing.
  */
 export function startSessionRetentionSweeps(onDaily?: () => void): () => void {
-  const sweepAll = () => {
+  const sweepAll = async () => {
     for (const providerId of ['pi', 'omp', 'pi-bolt'] as const) {
       const base = launchSessionBaseDir(providerId);
       try {
-        pruneLaunchSessionDirs(base);
-        enforceLaunchSessionQuota(base);
+        await pruneLaunchSessionDirs(base);
+        await enforceLaunchSessionQuota(base);
       } catch {
         // Retention is best-effort; a failed sweep costs disk, never the app.
       }
     }
   };
-  setImmediate(sweepAll);
+  setImmediate(() => void sweepAll());
   const timer = setInterval(() => {
-    sweepAll();
+    void sweepAll();
     try {
       onDaily?.();
     } catch {

@@ -5,7 +5,7 @@ import type { Stats, ReadStream } from 'fs';
 
 // P4 copy markers are covered in pi-compatible-provider.test; the fs mock
 // here answers existsSync=true, which would read every dir as copied.
-vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null }));
+vi.mock('../legacy-transcript-copy', () => ({ isLaunchDirCopied: () => false, copyLegacyTranscriptSync: () => null, copyLegacyLaunchTranscripts: async () => null, launchDirCopiedFiles: () => new Set<string>(), findLegacyTranscriptInUnmarkedDirs: () => null }));
 vi.mock('fs', () => ({
   existsSync: vi.fn(() => true),
   readdirSync: vi.fn(),

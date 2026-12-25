@@ -39,7 +39,12 @@ function isExcludedPath(relative: string): boolean {
 }
 
 type IgnoreMatchers = { basename: picomatch.Matcher; fullPath: picomatch.Matcher };
-const ignoreMatcherCache = new Map<string, IgnoreMatchers | null>();
+// OPEN-228: TTL-bound cache — a .finevibeignore created/edited mid-session now
+// takes effect within a minute of the next failed tool call instead of never
+// (no watcher exists; app restart was the only invalidation before).
+const IGNORE_CACHE_TTL_MS = 60_000;
+// The promise is what is cached, so two failures at once share one read.
+const ignoreMatcherCache = new Map<string, { matchers: Promise<IgnoreMatchers | null>; cachedAt: number }>();
 
 /** Read `.finevibeignore`, falling back to the legacy `.vibeyardignore` (pre-rename projects keep working). */
 async function loadFineVibeignore(projectPath: string): Promise<IgnoreMatchers | null> {
@@ -66,10 +71,17 @@ async function loadFineVibeignore(projectPath: string): Promise<IgnoreMatchers |
 }
 
 async function matchesFineVibeignore(projectPath: string, relative: string): Promise<boolean> {
-  if (!ignoreMatcherCache.has(projectPath)) {
-    ignoreMatcherCache.set(projectPath, await loadFineVibeignore(projectPath));
+  const now = Date.now();
+  let cached = ignoreMatcherCache.get(projectPath);
+  if (!cached || now - cached.cachedAt >= IGNORE_CACHE_TTL_MS) {
+    // Expired entries go here, so a removed project leaves nothing behind for long.
+    for (const [key, entry] of ignoreMatcherCache) {
+      if (now - entry.cachedAt >= IGNORE_CACHE_TTL_MS) ignoreMatcherCache.delete(key);
+    }
+    cached = { matchers: loadFineVibeignore(projectPath), cachedAt: now };
+    ignoreMatcherCache.set(projectPath, cached);
   }
-  const matchers = ignoreMatcherCache.get(projectPath);
+  const matchers = await cached.matchers;
   if (!matchers) return false;
   const base = pathBasename(relative);
   return matchers.basename(base) || matchers.fullPath(relative);
@@ -78,8 +90,12 @@ async function matchesFineVibeignore(projectPath: string, relative: string): Pro
 const alertedPerSession = new Map<string, Set<string>>();
 const alertListeners: LargeFileAlertCallback[] = [];
 
-export function onLargeFileAlert(callback: LargeFileAlertCallback): void {
+export function onLargeFileAlert(callback: LargeFileAlertCallback): () => void {
   alertListeners.push(callback);
+  return () => {
+    const i = alertListeners.indexOf(callback);
+    if (i >= 0) alertListeners.splice(i, 1);
+  };
 }
 
 export async function handleToolFailure(sessionId: string, data: ToolFailureData): Promise<void> {
@@ -115,10 +131,20 @@ export async function handleToolFailure(sessionId: string, data: ToolFailureData
   if (appState.isInsightDismissed(project.id, insightId)) return;
 
   if (await matchesFineVibeignore(project.path, relative)) return;
+  // The same file can fail twice while the ignore file is being read.
+  if (alerted.has(filePath)) return;
 
   alerted.add(filePath);
 
-  for (const cb of alertListeners) cb({ sessionId, projectId: project.id, filePath });
+  // OPEN-227: one throwing listener must not skip the others — the dedup entry
+  // is already recorded, so a skipped alert would be suppressed permanently.
+  for (const cb of alertListeners) {
+    try {
+      cb({ sessionId, projectId: project.id, filePath });
+    } catch (err) {
+      console.warn('large-file alert listener failed', err);
+    }
+  }
 }
 
 export function initLargeFileDetector(): void {

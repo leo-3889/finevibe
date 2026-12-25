@@ -1,7 +1,12 @@
-import { moveTask } from '../../board-state.js';
+import { getBoard, moveTask } from '../../board-state.js';
+import { getKanbanProjectIdForElement } from '../kanban/instance.js';
 
 let isDragging = false;
 let dragTaskId: string | null = null;
+// OPEN-208: the project whose board the dragged card lives in. Resolved once
+// at pointerdown (a background pane's cards must move within THAT pane's
+// project, not the active one); undefined = active project (legacy boards).
+let dragProjectId: string | null = null;
 let ghostEl: HTMLElement | null = null;
 let startX = 0;
 let startY = 0;
@@ -69,10 +74,14 @@ function onPointerDown(e: PointerEvent): void {
 
   currentScope = scope;
   dragTaskId = card.dataset.taskId;
+  // Same pane-resolution idiom as board-view.ts: the card sits in a
+  // `.board-view` inside a pane element that carries the session id.
+  const pane = card.closest('.board-view')?.parentElement ?? null;
+  dragProjectId = pane ? getKanbanProjectIdForElement(pane) : null;
   startX = e.clientX;
   startY = e.clientY;
   pointerStarted = true;
-  dragPointerId = e.pointerId ?? null;
+  dragPointerId = e.pointerId;
 
   // Prevent the browser from stealing the gesture (text selection, etc.)
   e.preventDefault();
@@ -116,13 +125,15 @@ function onPointerMove(e: PointerEvent): void {
 }
 
 function onPointerUp(e: PointerEvent): void {
+  // C5G-04 (OPEN-219): ownership check FIRST — a stray pointerup from a second
+  // pointer (e.g. another touch tapping the board) must not cancel a gesture
+  // that is still pending below the drag threshold, nor complete someone
+  // else's drag.
+  if (dragPointerId !== null && e.pointerId !== dragPointerId) return;
   if (!isDragging || !dragTaskId) {
     cancelDrag();
     return;
   }
-  // C5G-04: a pointerup from a non-owning pointer (e.g. a second touch
-  // tapped over the board) must not complete the drag.
-  if (dragPointerId !== null && e.pointerId !== dragPointerId) return;
 
   // Final position update before reading the active target
   highlightNearestTarget(e.clientX, e.clientY);
@@ -130,7 +141,7 @@ function onPointerUp(e: PointerEvent): void {
   if (activeDropTarget) {
     const columnId = activeDropTarget.dataset.columnId!;
     const order = parseInt(activeDropTarget.dataset.order!, 10);
-    moveTask(dragTaskId, columnId, order);
+    moveTask(dragTaskId, columnId, order, dragProjectId ?? undefined);
   }
 
   finish();
@@ -148,6 +159,7 @@ function cancelDrag(): void {
 
   isDragging = false;
   dragTaskId = null;
+  dragProjectId = null;
   pointerStarted = false;
   activeDropTarget = null;
   currentScope = null;
@@ -157,26 +169,31 @@ function cancelDrag(): void {
 /**
  * Inject narrow drop-target strips between cards in every column.
  * Each target stores the columnId and the order index the dragged card
- * would receive if dropped there.
+ * would receive if dropped there. The index counts every card of the column,
+ * not only the ones on screen: a filter can hide some in between.
  */
 function injectDropTargets(excludeTaskId: string): void {
   if (!currentScope) return;
+  const tasks = getBoard(dragProjectId ?? undefined)?.tasks ?? [];
 
   for (const area of currentScope.querySelectorAll('.board-column-cards')) {
     const columnId = (area as HTMLElement).dataset.columnId;
     if (!columnId) continue;
 
-    const cards = Array.from(area.querySelectorAll('.board-card')) as HTMLElement[];
-    let order = 0;
+    const cards = (Array.from(area.querySelectorAll('.board-card')) as HTMLElement[])
+      .filter((card) => card.dataset.taskId !== excludeTaskId);
+    const allIds = tasks
+      .filter((task) => task.columnId === columnId && task.id !== excludeTaskId)
+      .sort((a, b) => a.order - b.order)
+      .map((task) => task.id);
+    const position = (card: HTMLElement): number => allIds.indexOf(card.dataset.taskId!);
 
     // Drop target before the first non-dragged card
-    const firstTarget = createDropTarget(columnId, order);
+    const firstTarget = createDropTarget(columnId, cards.length > 0 ? Math.max(0, position(cards[0])) : 0);
     area.insertBefore(firstTarget, area.firstChild);
 
     for (const card of cards) {
-      if (card.dataset.taskId === excludeTaskId) continue;
-      order++;
-      const target = createDropTarget(columnId, order);
+      const target = createDropTarget(columnId, position(card) + 1);
       // Insert after this card (before its next sibling)
       card.insertAdjacentElement('afterend', target);
     }

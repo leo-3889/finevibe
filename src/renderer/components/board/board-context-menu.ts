@@ -1,3 +1,6 @@
+// OPEN-221: bumps on every open so a stale rAF from a prior menu cannot attach
+// close listeners that hide a newer menu.
+let menuVersion = 0;
 let activeMenu: HTMLElement | null = null;
 let pendingCloseHandler: ((e: Event) => void) | null = null;
 
@@ -52,7 +55,9 @@ export function showContextMenu(x: number, y: number, options: MenuOption[]): vo
     pendingCloseHandler = null;
   };
   // Delay to avoid the triggering contextmenu click from immediately closing
+  const version = ++menuVersion;
   requestAnimationFrame(() => {
+    if (version !== menuVersion) return;
     document.addEventListener('click', close);
     document.addEventListener('keydown', close);
     pendingCloseHandler = close;

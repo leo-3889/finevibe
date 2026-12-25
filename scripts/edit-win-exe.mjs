@@ -64,7 +64,12 @@ try {
       ProductName: productName,
       FileDescription: productName,
       CompanyName: author,
-      OriginalFilename: `${productName}.exe`
+      OriginalFilename: `${productName}.exe`,
+      // Electron leftovers the shell still reads (Properties -> Details, taskbar
+      // tooltips, some applet labels): an unstamped exe keeps InternalName
+      // "electron.exe" and GitHub's copyright. Both are FineVibe's now.
+      InternalName: `${productName}.exe`,
+      LegalCopyright: `Copyright (C) ${author}. All rights reserved.`
     }
   });
 } catch (err) {

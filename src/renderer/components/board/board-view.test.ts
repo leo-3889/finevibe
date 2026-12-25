@@ -35,7 +35,7 @@ vi.mock('../../session-context.js', () => ({
 
 // UI3-10: only addTag is stubbed — the change-key tests above rely on the real
 // board-state (addTask/updateTask/board-changed), so the rest is spread through.
-const mockAddTag = vi.hoisted(() => vi.fn());
+const mockAddTag = vi.hoisted(() => vi.fn((name: string): { name: string; color: string } | undefined => ({ name, color: 'blue' })));
 vi.mock('../../board-state.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../board-state.js')>();
   return { ...actual, addTag: mockAddTag };
@@ -160,8 +160,19 @@ describe('board-view inline tag input (UI3-10)', () => {
     blur(input);
 
     expect(mockAddTag).toHaveBeenCalledTimes(1);
-    expect(mockAddTag).toHaveBeenCalledWith('full');
+    expect(mockAddTag).toHaveBeenCalledWith('full', undefined, expect.any(String));
     expect(container.querySelector('.board-tag-row-input')).toBeNull();
+  });
+
+  it('a refused tag stays in the input', () => {
+    const { container, input } = openTagInput();
+    mockAddTag.mockReturnValueOnce(undefined);
+    input.value = 'extra';
+
+    key(input, 'Enter');
+
+    expect(container.querySelector<HTMLInputElement>('.board-tag-row-input')?.value).toBe('extra');
+    key(input, 'Escape');
   });
 
   it('a board-changed rebuild wipes the row without committing what was typed', () => {
@@ -421,7 +432,7 @@ describe('board-view change key providerId (P2-65)', () => {
 // suite pins the surface: the item exists, is enabled only with an enabled lead,
 // writes board.leadGate, and the change key sees the toggle.
 describe('board-view settings menu (I4 lead Done-gate)', () => {
-  function setupBoard(leadEnabled: boolean | null): { container: HTMLElement; project: NonNullable<ReturnType<typeof appState.activeProject>> } {
+  function setupBoard(leadEnabled: boolean | null): { container: HTMLElement; project: ProjectRecord } {
     const container = setupKanban();
     const project = appState.activeProject!;
     if (leadEnabled !== null) project.lead = { name: 'Lead', charter: 'c', enabled: leadEnabled };
@@ -483,16 +494,18 @@ describe('board-view settings menu (I4 lead Done-gate)', () => {
     // P2-65 residual: the id-based key stayed equal when ▶ on an Active task
     // first set a status, so the card never rebuilt — and the status dot's
     // DOM does not exist on a never-live card, so the targeted patch cannot
-    // create it. The coarse idle/live/done bucket flips the key on the
+    // create it. The coarse stopped/live/done bucket flips the key on the
     // transition.
     setupBoard(true);
     const board = appState.activeProject!.board!;
     board.tasks = [{ id: 't7', columnId: board.columns[0].id, order: 0, title: 'x', prompt: 'p', sessionId: 's7' } as never];
-    mockGetStatus.mockReturnValue('idle');
+    mockGetStatus.mockReturnValue('stopped');
     const before = boardChangeKey(board);
-    mockGetStatus.mockReturnValue('working');
+    mockGetStatus.mockReturnValue('ready');
     const live = boardChangeKey(board);
     expect(live).not.toBe(before);
+    mockGetStatus.mockReturnValue('working');
+    expect(boardChangeKey(board)).toBe(live);
     // …and a working→waiting tick (same bucket) does NOT rebuild: the cheap
     // in-card patch path stays the per-tick mechanism.
     mockGetStatus.mockReturnValue('waiting');

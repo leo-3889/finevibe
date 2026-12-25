@@ -32,7 +32,6 @@ const mockSpawnPty = vi.hoisted(() => vi.fn(async (..._args: unknown[]): Promise
 const mockRegisterSync = vi.hoisted(() => vi.fn());
 const mockUnregisterSync = vi.hoisted(() => vi.fn(() => { calls.push('unregister'); }));
 const mockGetProvider = vi.hoisted(() => vi.fn());
-const mockGetAvailableAsync = vi.hoisted(() => vi.fn(async () => [] as string[]));
 const mockGetSyncedPath = vi.hoisted(() => vi.fn((): string | null => null));
 const mockRegisterSession = vi.hoisted(() => vi.fn());
 // OPEN-24 producer gate: the pty:flow channel's delegate, asserted below.
@@ -138,7 +137,6 @@ vi.mock('./providers/registry', () => ({
   getProvider: mockGetProvider,
   getAllProviderMetas: vi.fn(),
   getAllProviders: vi.fn(),
-  getAvailableProviderIdsAsync: mockGetAvailableAsync,
 }));
 
 vi.mock('./store', () => ({
@@ -158,14 +156,16 @@ vi.mock('./hook-status', () => ({
 vi.mock('./claude-cli', autoStub);
 vi.mock('./providers/resume-handoff', autoStub);
 vi.mock('./session-deep-search', autoStub);
-vi.mock('./git-status', autoStub);
+vi.mock('./git-status', () => {
+  const stub = autoStub();
+  stub.getGitBinary = async () => 'git';
+  return stub;
+});
 vi.mock('./git-watcher', autoStub);
 vi.mock('./file-watcher', autoStub);
 vi.mock('./mcp-ipc-handlers', autoStub);
 vi.mock('./auto-updater', autoStub);
 vi.mock('./menu', autoStub);
-vi.mock('./readiness/analyzer', autoStub);
-vi.mock('./github-cli', autoStub);
 vi.mock('./fs-utils', async (importOriginal) => ({
   ...await importOriginal<typeof import('./fs-utils')>(),
   expandUserPath: (p: string) => p,
@@ -196,11 +196,9 @@ vi.mock('./platform', async () => ({
 }));
 vi.mock('./chrome-import/importer', autoStub);
 vi.mock('./settings-guard', autoStub);
-vi.mock('./finevibeignore', autoStub);
 vi.mock('./close-state', autoStub);
 vi.mock('./profiles', autoStub);
 vi.mock('./claude-keychain', autoStub);
-vi.mock('../shared/token-estimate', autoStub);
 
 import {
   registerIpcHandlers, uidScopedTempDir, CLI_SESSION_ID_RE,
@@ -210,18 +208,14 @@ import {
 // registrations themselves still come through registerIpcHandlers below).
 import {
   _resetEnumerateCacheForTesting, _resetHomeOutsideConsentForTesting,
-  sweepEnumerationCaches, ENUMERATE_CACHE_MAX, TOP_FILES_CACHE_MAX, OUTSIDE_HOME_CONSENT_MAX,
+  sweepEnumerationCaches, ENUMERATE_CACHE_MAX, OUTSIDE_HOME_CONSENT_MAX,
 } from './ipc/fs-domains';
-import { isManagedMcpConfigDir, removeMcpServer } from './claude-cli';
+import { isManagedMcpConfigDir } from './claude-cli';
 import { loadState } from './store';
-import { shouldWarnStatusLine, getDirConsent, recordDirConsent } from './settings-guard';
+import { shouldWarnStatusLine, isKeptStatusLine, getDirConsent, recordDirConsent } from './settings-guard';
 import { cleanupSessionStatus } from './hook-status';
-import { analyzeReadiness } from './readiness/analyzer';
-import { detectRepo } from './github-cli';
-import { buildFineVibeIgnoreMatcher } from './finevibeignore';
-import { estimateTokens } from '../shared/token-estimate';
 
-import { getAllProviders, getAvailableProviderIdsAsync } from './providers/registry';
+import { getAllProviders } from './providers/registry';
 function makeProvider(): CliProvider {
   return {
     // hookStatus off keeps the post-spawn settings-warning block out of the way.
@@ -374,12 +368,12 @@ describe('fs:listFiles enumeration cache (PA-07)', () => {
   it('enumerates once per cwd across keystrokes; git:changed and the TTL invalidate', async () => {
     vi.useFakeTimers();
     fs.writeFileSync(path.join(root, 'a.ts'), 'a');
-    stubGitLsFiles('a.ts\n');
+    stubGitLsFiles('a.ts\0');
     expect(await list(root, 'a')).toEqual(['a.ts']);
 
     // A new file + new keystroke: served from the cache, NO new git spawn.
     fs.writeFileSync(path.join(root, 'b.ts'), 'b');
-    stubGitLsFiles('a.ts\nb.ts\n');
+    stubGitLsFiles('a.ts\0b.ts\0');
     expect(await list(root, 'b')).toEqual([]); // stale by design — TTL-bound:
     // the cache still holds ['a.ts'], so 'b' matches nothing AND no new
     // git spawn fires (the staleness proof below).
@@ -392,7 +386,7 @@ describe('fs:listFiles enumeration cache (PA-07)', () => {
 
     // TTL backstop for trees the watcher never touches.
     fs.writeFileSync(path.join(root, 'c.ts'), 'c');
-    stubGitLsFiles('a.ts\nb.ts\nc.ts\n');
+    stubGitLsFiles('a.ts\0b.ts\0c.ts\0');
     expect(mockGitCloneSpawn).toHaveBeenCalledTimes(2);
     vi.advanceTimersByTime(31_000);
     expect(await list(root, 'c')).toEqual(['c.ts']);
@@ -400,7 +394,7 @@ describe('fs:listFiles enumeration cache (PA-07)', () => {
   });
 
   it('filters the cached list per query without re-enumerating', async () => {
-    stubGitLsFiles('src/alpha.ts\nsrc/beta.ts\nREADME.md\n');
+    stubGitLsFiles('src/alpha.ts\0src/beta.ts\0README.md\0');
     expect(await list(root, 'beta')).toEqual(['src/beta.ts']);
     expect(await list(root, 'src')).toEqual(['src/alpha.ts', 'src/beta.ts']);
     expect(await list(root, '')).toEqual(['src/alpha.ts', 'src/beta.ts', 'README.md']);
@@ -420,16 +414,22 @@ describe('fs:listFiles enumeration cache (PA-07)', () => {
   });
 
   it('asks git for unquoted paths so a non-ASCII filename survives enumeration', async () => {
-    stubGitLsFiles('café/AGENTS.md\n');
+    stubGitLsFiles('café/AGENTS.md\0');
     expect(await list(root, 'café')).toEqual(['café/AGENTS.md']);
     const [cmd, argv] = mockGitCloneSpawn.mock.calls[0] as unknown as [string, string[]];
     expect(cmd).toBe('git');
-    // The same flag readiness/utils.ts pins, for the same reason: by default
+    // The same flag git enumeration pins, for the same reason: by default
     // git octal-escapes non-ASCII paths, so Quick Open listed
     // "caf\303\251/AGENTS.md" — a name that is neither what the user types nor
     // what the file tree shows, so the file was unopenable from Quick Open.
     expect(argv).toContain('core.quotePath=false');
     expect(argv).toContain('ls-files');
+    expect(argv).toContain('-z');
+  });
+
+  it('keeps a name holding quotes, tabs or backslashes as it is', async () => {
+    stubGitLsFiles('a "b"\\t\tc.ts\0');
+    expect(await list(root, 'a')).toEqual(['a "b"\\t\tc.ts']);
   });
 
   it('reports fallback-walked paths with \'/\' separators on a Windows host', async () => {
@@ -447,40 +447,20 @@ describe('fs:listFiles enumeration cache (PA-07)', () => {
     expect(new Set(await list(root))).toEqual(new Set(['a.ts', 'generated/out.js']));
   });
 
-  it('a trailing-slash ignore pattern excludes a fallback-walked directory', async () => {
-    platformState.os = 'win32';
-    stubGitLsFiles(null);
-    fs.mkdirSync(path.join(root, 'generated'));
-    fs.writeFileSync(path.join(root, 'generated', 'bundle.js'), 'bundled');
-    fs.writeFileSync(path.join(root, 'a.ts'), 'source');
-    // picomatch's `generated/` semantics over '/' paths — finevibeignore builds
-    // exactly this, and mocking it is this suite's convention.
-    vi.mocked(buildFineVibeIgnoreMatcher).mockReturnValue((rel: string) => rel.split('/')[0] === 'generated');
-
-    const res = await handlers.get('fs:topFilesByTokens')!({}, root, 10) as {
-      ok: boolean;
-      files: Array<{ path: string }>;
-    };
-    expect(res.ok).toBe(true);
-    // The excluded directory never reaches the scan; on the pre-fix native
-    // spelling (`generated\bundle.js`) the pattern missed and it was read.
-    expect(res.files.map((f) => f.path)).toEqual(['a.ts']);
-  });
-
   it('a git:changed invalidation drops the enumeration already in flight (UI3-11)', async () => {
     // Park enumeration #1: its git spawn never calls back, so the tree is
     // "being walked" while the repo changes underneath it.
     let releaseStale: (() => void) | null = null;
     mockGitCloneSpawn.mockImplementation(((...args: unknown[]) => {
       const cb = args[args.length - 1] as (err: Error | null, stdout: unknown) => void;
-      releaseStale = () => cb(null, { stdout: 'a.ts\ngone.ts\n' });
+      releaseStale = () => cb(null, { stdout: 'a.ts\0gone.ts\0' });
     }) as never);
 
     const stale = list(root, 'a'); // enumeration #1 — parked mid-walk
     await Promise.resolve();
 
     // The repo changes; the debounced git:changed signal invalidates.
-    stubGitLsFiles('a.ts\nb.ts\n');
+    stubGitLsFiles('a.ts\0b.ts\0');
     (await gitChangedListener())();
 
     // The invalidation must drop the parked walk as well: a new caller starts a
@@ -495,7 +475,7 @@ describe('fs:listFiles enumeration cache (PA-07)', () => {
     // Its cache write must be dropped too: the cache keeps the fresh listing, so
     // 'gone' matches nothing with no third spawn. Clearing only the Map let the
     // late write repopulate it, undoing the invalidation for a whole TTL.
-    stubGitLsFiles('a.ts\nb.ts\ngone.ts\n');
+    stubGitLsFiles('a.ts\0b.ts\0gone.ts\0');
     expect(await list(root, 'gone')).toEqual([]);
     expect(mockGitCloneSpawn).toHaveBeenCalledTimes(2);
     expect(await list(root, 'b')).toEqual(['b.ts']);
@@ -514,6 +494,14 @@ describe('fs:trashItem / fs:showInFolder shell wiring', () => {
   });
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('refuses a blank path, which would resolve to the app folder', async () => {
+    knownPaths.push(path.dirname(process.cwd()));
+    expect(await handlers.get('fs:trashItem')!({}, '')).toEqual({ ok: false, error: 'No path was given' });
+    expect(await handlers.get('fs:exists')!({}, ' ')).toBe(false);
+    expect(await handlers.get('fs:listFiles')!({}, '', '')).toEqual([]);
+    expect(shell.trashItem).not.toHaveBeenCalled();
   });
 
   it('refuses to trash the project root itself (OPEN-58)', async () => {
@@ -552,50 +540,6 @@ describe('fs:trashItem / fs:showInFolder shell wiring', () => {
     expect(await handlers.get('fs:showInFolder')!({}, dir)).toEqual({ ok: true });
     expect(shell.openPath).toHaveBeenCalledWith(dir);
     expect(shell.showItemInFolder).not.toHaveBeenCalled();
-  });
-});
-
-// PA-24: the stats widget rendered this every poll; the JSON file used to be
-// read and parsed in full each time. Memoized by (path, mtime, size).
-describe('stats:getCache memoization (PA-24)', () => {
-  it('re-parses only when the file mtime/size changes', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-statscache-'));
-    osHomeOverride.value = root;
-    try {
-      fs.mkdirSync(path.join(root, '.claude'));
-      const file = path.join(root, '.claude', 'stats-cache.json');
-      const get = () => handlers.get('stats:getCache')!({}) as Promise<unknown>;
-
-      fs.writeFileSync(file, JSON.stringify({ v: 1, pad: 'x'.repeat(64) }));
-      // Quantize the file's clock to a WHOLE SECOND before the memo takes its first
-      // (mtime, size) snapshot. NTFS records sub-ms mtimes and `utimesSync` takes
-      // integer ms, so a ms-quantized key looks exact there; ext4 keeps the
-      // nanoseconds that conversion implies (it reports `…796.999`), and the
-      // restore below passes a `Date`, which truncates the fractional ms — so the
-      // key lands ~1 ms off and the memo re-parses on Linux. Whole seconds are
-      // exact on every filesystem, and the +5000 bump below stays a real change.
-      const q = fs.statSync(file);
-      const wholeSec = Math.floor(q.mtimeMs / 1000) * 1000;
-      fs.utimesSync(file, new Date(wholeSec), new Date(wholeSec));
-      expect(await get()).toEqual({ v: 1, pad: 'x'.repeat(64) });
-
-      // Rewrite with identical size, restored mtime: the memo answers, no re-parse.
-      const st = fs.statSync(file);
-      fs.writeFileSync(file, JSON.stringify({ v: 2, pad: 'y'.repeat(64) }));
-      fs.utimesSync(file, new Date(st.atimeMs), new Date(st.mtimeMs));
-      expect(await get()).toEqual({ v: 1, pad: 'x'.repeat(64) });
-
-      // A real write bumps the mtime → re-read.
-      fs.utimesSync(file, new Date(st.atimeMs), new Date(st.mtimeMs + 5000));
-      expect(await get()).toEqual({ v: 2, pad: 'y'.repeat(64) });
-
-      // Unreadable file → null, memo dropped.
-      fs.rmSync(file);
-      expect(await get()).toBeNull();
-    } finally {
-      osHomeOverride.value = '';
-      fs.rmSync(root, { recursive: true, force: true });
-    }
   });
 });
 
@@ -831,59 +775,6 @@ describe('store:save preferences allowlist (SA-P2-4)', () => {
   });
 });
 
-describe('readiness/github git-executing handlers share the root gate', () => {
-  it('blocks a cwd the renderer invented before any git runs', async () => {
-    // Both handlers shell out to git in the named cwd (`git ls-files`,
-    // `git remote get-url`) - the same sink the 13 git:* handlers gate.
-    // The analyzer/detectRepo stubs are the autoStub proxies; importing them
-    // statically is what lets these assertions see the calls.
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-git-gate-'));
-    try {
-      const outside = path.join(root, 'invented');
-      fs.mkdirSync(outside);
-
-      // S4-03: readiness:analyze is async now — the gate throw lands on
-      // the invoke promise, the renderer-visible rejection over IPC.
-      await expect(handlers.get('readiness:analyze')!({}, outside))
-        .rejects.toThrow(/not within a known project/);
-      expect(vi.mocked(analyzeReadiness)).not.toHaveBeenCalled();
-      expect(vi.mocked(detectRepo)).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('runs them for a known project, on the resolved path', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-git-gate-'));
-    try {
-      knownPaths.push(root);
-
-      await handlers.get('readiness:analyze')!({}, root, ['codex']);
-      await handlers.get('github:detectRepo')!({}, root);
-
-      expect(vi.mocked(analyzeReadiness)).toHaveBeenCalledWith(root, ['codex']);
-      expect(vi.mocked(detectRepo)).toHaveBeenCalledWith(root);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('probes provider availability through the async twin before the analyzer (S4-03)', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-git-gate-'));
-    try {
-      knownPaths.push(root);
-      const order: string[] = [];
-      vi.mocked(getAvailableProviderIdsAsync).mockImplementationOnce(async () => { order.push('probe'); return []; });
-      vi.mocked(analyzeReadiness).mockImplementationOnce(async () => { order.push('analyze'); return {} as never; });
-      await handlers.get('readiness:analyze')!({}, root);
-      expect(order).toEqual(['probe', 'analyze']);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-});
-
 const OUTSIDE_HOME = process.platform === 'win32' ? 'C:\\Windows' : '/etc';
 
 describe('pty launch path gate (P1-15)', () => {
@@ -918,6 +809,13 @@ describe('pty launch path gate (P1-15)', () => {
       expect(fakeWin.webContents.send).toHaveBeenCalledWith('pty:exit', 'ui-1', 1, undefined, SPAWN_REJECTED_EXIT_REASON, undefined);
     },
   );
+
+  it('refuses a tab id that is not a plain file name before any side effect', async () => {
+    const bad = '../../outside';
+    await create(bad, null, { providerId: 'claude' });
+    expect(mockSpawnPty).not.toHaveBeenCalled();
+    expect(fakeWin.webContents.send).toHaveBeenCalledWith('pty:exit', bad, 1, undefined, SPAWN_REJECTED_EXIT_REASON, undefined);
+  });
 
   it('accepts the id shapes the providers use (OPEN-58)', () => {
     for (const ok of ['3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f', '01HZX3Q9V8K7M6N5P4R3S2T1', 'rollout-2026-01-01T10:00:00-abc']) {
@@ -1380,6 +1278,16 @@ describe('pty:create provider hooks', () => {
 describe('session:syncRestored', () => {
   const syncRestored = (sessions: unknown[]) =>
     handlers.get('session:syncRestored')!({}, sessions);
+  beforeEach(() => { knownPaths.push('/proj'); });
+
+  it('drops a record outside the known projects or with an unmanaged config folder', () => {
+    mockRegisterSync.mockReturnValue(true);
+    const record = { sessionId: 'ui-1', providerId: 'omp', cliSessionId: 'cli-1', cwd: '/proj', createdAt: '2026-09-30T10:00:00.000Z' };
+    syncRestored([{ ...record, cwd: '/elsewhere' }, { ...record, cwd: '' }]);
+    vi.mocked(isManagedMcpConfigDir).mockReturnValue(false);
+    syncRestored([{ ...record, configDir: '/foreign' }]);
+    expect(mockRegisterSync).not.toHaveBeenCalled();
+  });
 
   it('mirrors a known-id session title-only and registers it for forwarding', () => {
     mockRegisterSync.mockReturnValue(true);
@@ -1735,6 +1643,22 @@ it('cancels superseded IPC searches, palette cancellation and window destruction
   expect(sender.listenerCount('destroyed')).toBe(0);
 });
 
+it('forwards the deep-search scope to searchSessions (OPEN-6 item 3)', async () => {
+  const calls: Array<[unknown, unknown, unknown]> = [];
+  vi.mocked(searchSessions).mockImplementation((...args) => {
+    calls.push(args as [unknown, unknown, unknown]);
+    return Promise.resolve([]);
+  });
+  const scope = { projectPath: '/repo', cliSessionIds: ['s1'] };
+  const result = await handlers.get('session:deepSearch')!({ sender: new EventEmitter() }, 'q', scope);
+  expect(result).toEqual([]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0][0]).toBe('q');
+  // Dropping or reshaping `scope` in the handler must fail here, not pass.
+  expect(calls[0][1]).toEqual(scope);
+  expect(calls[0][2]).toBeInstanceOf(AbortSignal);
+});
+
 describe('store:startup-prefs', () => {
   /** Call the sync channel the way `ipcRenderer.sendSync` does and read the reply. */
   function reply(preferences: Record<string, unknown>): unknown {
@@ -1864,6 +1788,17 @@ describe('clipboard:readForPaste file lists', () => {
     vi.mocked(clipboard.read).mockReturnValue(`${uri}\r\nhttps://example.com/x\r\n`);
 
     expect((await readPaste()).files).toEqual([fileURLToPath(uri)]);
+  });
+
+  it('a Linux file list that cannot be read leaves the text paste working', async () => {
+    platformState.os = 'linux';
+    formatsWith('text/uri-list', 'text/plain');
+    vi.mocked(clipboard.readText).mockReturnValue('notes');
+    vi.mocked(clipboard.read).mockImplementation(() => { throw new Error('owner changed'); });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(await readPaste()).toMatchObject({ text: 'notes', files: [] });
+    warn.mockRestore();
   });
 
   it.runIf(process.platform === 'win32')('drops relative names and keeps only paths a CLI can read', async () => {
@@ -2147,6 +2082,41 @@ describe('clipboard:readForPaste bounds + off-main encode (P4)', () => {
     expect(utilityProcess.fork).toHaveBeenCalledTimes(1);
   });
 
+  it('the late exit of a killed worker does not reject the request of its replacement', async () => {
+    vi.useFakeTimers();
+    try {
+      const workers = [0, 1].map(() => {
+        const listeners = new Map<string, (e: unknown) => void>();
+        return {
+          listeners, sent: [] as number[], kill: vi.fn(),
+          on(ev: string, cb: (e: unknown) => void) { listeners.set(ev, cb); },
+          postMessage(msg: { id: number }) { this.sent.push(msg.id); },
+        };
+      });
+      vi.mocked(utilityProcess.fork).mockReturnValueOnce(workers[0] as never).mockReturnValueOnce(workers[1] as never);
+      formatsWith('image/bmp');
+      const toPNG = vi.fn(() => Buffer.from('MAIN-PNG'));
+      vi.mocked(clipboard.readImage).mockReturnValue({
+        isEmpty: () => false, getSize: () => ({ width: 1, height: 1 }), toBitmap: () => Buffer.from([1, 2, 3, 255]), toPNG,
+      } as never);
+
+      const first = readPaste();
+      await vi.advanceTimersByTimeAsync(15_000); // the first worker hangs and is killed
+      await first;
+      expect(workers[0].kill).toHaveBeenCalled();
+      expect(toPNG).toHaveBeenCalledTimes(1);
+
+      const second = readPaste();
+      await vi.advanceTimersByTimeAsync(0);
+      workers[0].listeners.get('exit')!(1);
+      workers[1].listeners.get('message')!({ data: { id: workers[1].sent[0], ok: true, png: new Uint8Array([9, 9]).buffer } });
+      await second;
+      expect(toPNG).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('degrades to the main-thread encode when the worker cannot start — never a crash', async () => {
     vi.mocked(utilityProcess.fork).mockReturnValue(null as never);
     formatsWith('image/tiff');
@@ -2182,7 +2152,9 @@ describe('clipboard:readForPaste bounds + off-main encode (P4)', () => {
     // hook-status's getStatusDir shape; Windows' per-user %TEMP% needs none.
     platformState.os = 'linux';
     const realGetuid = process.getuid;
-    (process as { getuid?: unknown }).getuid = () => 4321;
+    // The folder must also be ours, so the uid is the one new files get here (0 on Windows).
+    const uid = realGetuid?.() ?? 0;
+    (process as { getuid?: unknown }).getuid = () => uid;
     const mkdir = vi.spyOn(fs.promises, 'mkdir');
     try {
       registerIpcHandlers(); // the dir name is resolved per registration
@@ -2191,7 +2163,7 @@ describe('clipboard:readForPaste bounds + off-main encode (P4)', () => {
 
       const payload = await readPaste();
 
-      expect(payload.imagePath).toContain(`finevibe-paste-4321${path.sep}`);
+      expect(payload.imagePath).toContain(`finevibe-paste-${uid}${path.sep}`);
       // 0700: the parent is world-writable and a pasted screenshot is
       // whatever the user just copied.
       expect(mkdir.mock.calls[0][1]).toEqual({ recursive: true, mode: 0o700 });
@@ -2318,6 +2290,18 @@ describe('settings banner + repair profile threading (P1-14 / P2-127)', () => {
     expect(provider.reinstallSettings).not.toHaveBeenCalled();
   });
 
+  it("reads an empty configDir as none, never as a folder relative to the app", async () => {
+    knownPaths.push('/proj');
+    await handlers.get('settings:reinstall')!({}, 'claude', '');
+    expect(provider.reinstallSettings).toHaveBeenCalledWith(undefined, undefined);
+    await handlers.get('settings:validate')!({}, 'claude', undefined, '');
+    expect(provider.validateSettings).toHaveBeenLastCalledWith(undefined, undefined);
+    const getConfig = vi.fn(async () => ({}));
+    Object.assign(provider, { getConfig });
+    await handlers.get('provider:getConfig')!({}, 'claude', '/proj', '');
+    expect(getConfig).toHaveBeenCalledWith('/proj', undefined);
+  });
+
   it('settings:reinstall without a configDir keeps repairing the default dir', async () => {
     await handlers.get('settings:reinstall')!({}, 'claude');
     expect(provider.reinstallSettings).toHaveBeenCalledWith(undefined, undefined);
@@ -2332,8 +2316,7 @@ describe('settings banner + repair profile threading (P1-14 / P2-127)', () => {
   });
 
   // SA-P2-5: projectPath reaches installCopilotHooks' mkdirSync+writeFileSync,
-  // so it carries the same known-project gate as mcp:removeServer — a project
-  // the board never registered is refused before any provider runs.
+  // so a project the board never registered is refused before any provider runs.
   it('settings:reinstall refuses a projectPath outside the known project roots', async () => {
     knownPaths.push('/proj');
     const result = await handlers.get('settings:reinstall')!({}, 'copilot', undefined, '/home/attacker/victim');
@@ -2374,6 +2357,8 @@ describe('settings banner + repair profile threading (P1-14 / P2-127)', () => {
       foreignStatusLineCommand: '/usr/bin/other-statusline', hookDetails: {},
     }));
     vi.mocked(loadState).mockReturnValue({ projects: [], preferences: {} } as never);
+    const actual = await vi.importActual<typeof import('./settings-guard')>('./settings-guard');
+    vi.mocked(isKeptStatusLine).mockImplementation(actual.isKeptStatusLine);
 
     // Matching declined record → Keep.
     vi.mocked(getDirConsent).mockReturnValue({ consent: 'declined', command: '/usr/bin/other-statusline' });
@@ -2519,7 +2504,29 @@ describe('team-agent install/remove scope (P2-116 / P2-117)', () => {
     expect(fs.existsSync(neighbor)).toBe(true);
   });
 
-  it('remove probes the .agent.md naming and skips unmarked same-slug files', async () => {
+  it('stamps the frontmatter even when the body already mentions the marker', async () => {
+    const gemini = agentProvider('gemini', path.join(root, 'gemini-agents'));
+    vi.mocked(getAllProviders).mockReturnValue([gemini] as never);
+    await handlers.get('provider:installAgent')!({}, 'auditor', `---\nname: auditor\n---\n${markerLine('auditor')}\n`);
+    expect(gemini.installAgent.mock.calls[0][1].startsWith(`---\n${markerLine('auditor')}\n`)).toBe(true);
+  });
+
+  it("a marked neighbour does not get the user's own Copilot agent deleted", async () => {
+    const dir = path.join(root, 'copilot-agents');
+    fs.mkdirSync(dir);
+    const own = path.join(dir, 'cmo.agent.md');
+    fs.writeFileSync(own, '---\nname: cmo\n---\nwritten by the user\n');
+    fs.writeFileSync(path.join(dir, 'cmo.md'), stamped('cmo'));
+    const copilot = agentProvider('copilot', dir);
+    copilot.removeAgent = vi.fn(async (slug: string) => { fs.rmSync(path.join(dir, `${slug}.agent.md`)); });
+    vi.mocked(getAllProviders).mockReturnValue([copilot] as never);
+    expect(await handlers.get('provider:removeAgent')!({}, 'cmo')).toEqual([
+      { providerId: 'copilot', filePath: own, status: 'skipped' },
+    ]);
+    expect(fs.existsSync(own)).toBe(true);
+  });
+
+  it('remove reads the .agent.md naming and leaves a same-slug .md alone', async () => {
     const dir = path.join(root, 'copilot-agents');
     fs.mkdirSync(dir);
     const installed = path.join(dir, 'cmo.agent.md');
@@ -2533,7 +2540,6 @@ describe('team-agent install/remove scope (P2-116 / P2-117)', () => {
     vi.mocked(getAllProviders).mockReturnValue([copilot] as never);
     const results = await handlers.get('provider:removeAgent')!({}, 'cmo') as Array<{ filePath: string; status: string }>;
     expect(results).toEqual([
-      { providerId: 'copilot', filePath: userNote, status: 'skipped' },
       { providerId: 'copilot', filePath: installed, status: 'removed' },
     ]);
     expect(fs.existsSync(installed)).toBe(false);
@@ -2661,6 +2667,23 @@ describe('fs:cloneRepo gates', () => {
     const res = await handlers.get('fs:cloneRepo')!({}, 'git@github.com:owner/repo.git', path.join(os.homedir(), 'repo'));
     expect(res).toEqual({ ok: true });
   });
+
+  // OPEN-105: the clone destination takes the CACHED confirm. The picker
+  // flow probes the destination (fs:listDirs names it) before the clone, so
+  // the consent the user already gave must be reused: ONE dialog for the
+  // probe AND the clone, not a second modal on the write.
+  it('reuses the cached home-outside consent across probe and clone (OPEN-105)', async () => {
+    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1 } as never);
+    mockGitCloneSpawn.mockImplementationOnce((_cmd: string, _args: unknown, _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => cb(null, '', ''));
+    // A home-outside destination that does not exist: the probe enumerates
+    // (readdir deny-path -> []), the clone proceeds past the ENOENT inspect.
+    const dest = process.platform === 'win32' ? 'C:\\finevibe-open105-nonexistent' : '/finevibe-open105-nonexistent';
+    await handlers.get('fs:listDirs')!({}, dest);
+    const res = await handlers.get('fs:cloneRepo')!({}, 'https://github.com/owner/repo', dest);
+    expect(res).toEqual({ ok: true });
+    // ONE dialog total: the clone answered from the probe's cached consent.
+    expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+  });
 });
 
 // S4-04: the sidebar's Add-Project path input fires fs:listDirs per
@@ -2722,8 +2745,7 @@ describe('fs:listDirs keystroke path (S4-04)', () => {
 });
 
 // S4-03: Preferences→Setup fires provider:checkBinary for all seven providers
-// per section mount, installAgent filters targets, and readiness:analyze
-// probes availability — all must ride the async probe twin (Wave E), not the
+// per section mount and installAgent filters targets — all must ride the async probe twin (Wave E), not the
 // sync `where`/`npm prefix -g` chain, and keep their response shapes.
 describe('provider binary probes are async (S4-03)', () => {
   it('provider:checkBinary uses the async probe twin when the provider has one', async () => {
@@ -2756,132 +2778,6 @@ describe('provider binary probes are async (S4-03)', () => {
   });
 });
 
-// UI3-11: whole-repo top-files scans stacked per widget mount. Concurrent
-// scans of one cwd must share a single walk, each caller slicing to its own
-// limit from the shared sorted result.
-describe('fs:topFilesByTokens shared walk (UI3-11)', () => {
-  it('coalesces concurrent scans of one cwd into a single file walk', async () => {
-    vi.mocked(buildFineVibeIgnoreMatcher).mockReturnValue(() => false);
-    // The enumeration suite leaks its execFile stub; reject git here so the
-    // walk fallback sees the real temp tree.
-    vi.mocked(mockGitCloneSpawn).mockImplementation(((...args: unknown[]) => {
-      const cb = args[args.length - 1] as (err: Error | null) => void;
-      cb(new Error('not a git repository'));
-    }) as never);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-topfiles-'));
-    const openSpy = vi.spyOn(fs.promises, 'open');
-    try {
-      for (const n of ['a.ts', 'b.ts', 'c.ts']) fs.writeFileSync(path.join(dir, n), 'word '.repeat(10));
-      knownPaths.push(dir);
-
-      openSpy.mockClear();
-      const [r10, r2] = await Promise.all([
-        handlers.get('fs:topFilesByTokens')!({}, dir, 10),
-        handlers.get('fs:topFilesByTokens')!({}, dir, 2),
-      ]);
-
-      expect(r10, JSON.stringify(r10)).toMatchObject({ ok: true });
-      expect((r10 as { ok: boolean; files: unknown[] }).files).toHaveLength(3);
-      expect((r2 as { ok: boolean; files: unknown[] }).files).toHaveLength(2);
-      // One shared walk: each file opened once, not once per caller.
-      expect(openSpy).toHaveBeenCalledTimes(3);
-    } finally {
-      openSpy.mockRestore();
-      fs.rmSync(dir, { recursive: true, force: true });
-      const i = knownPaths.indexOf(dir);
-      if (i >= 0) knownPaths.splice(i, 1);
-    }
-  });
-});
-
-// C2M-03: the shared walk deduped CONCURRENT mounts only — every mount after
-// a walk settled re-scanned the whole tree (the stats widget polls). The
-// settled result is now cached per cwd on the enumeration's contract: TTL,
-// cleared by git:changed.
-describe('fs:topFilesByTokens result cache (C2M-03)', () => {
-  let dir: string;
-  let openSpy: ReturnType<typeof vi.spyOn>;
-
-  async function gitChangedListener(): Promise<() => void> {
-    const gitWatcher = await import('./git-watcher');
-    const subscribed = vi.mocked(gitWatcher.onGitChanged).mock.calls;
-    expect(subscribed.length).toBeGreaterThan(0);
-    return subscribed[subscribed.length - 1][0] as () => void;
-  }
-
-  beforeEach(() => {
-    vi.mocked(buildFineVibeIgnoreMatcher).mockReturnValue(() => false);
-    // Real temp tree, so reject git: the walk fallback does the enumerating.
-    vi.mocked(mockGitCloneSpawn).mockImplementation(((...args: unknown[]) => {
-      const cb = args[args.length - 1] as (err: Error | null) => void;
-      cb(new Error('not a git repository'));
-    }) as never);
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-topfiles-cache-'));
-    for (const n of ['a.ts', 'b.ts', 'c.ts']) fs.writeFileSync(path.join(dir, n), 'word '.repeat(10));
-    knownPaths.push(dir);
-    // The cache is module state (the enumerate suite resets it the same way).
-    _resetEnumerateCacheForTesting();
-    openSpy = vi.spyOn(fs.promises, 'open');
-  });
-  afterEach(() => {
-    openSpy.mockRestore();
-    fs.rmSync(dir, { recursive: true, force: true });
-    const i = knownPaths.indexOf(dir);
-    if (i >= 0) knownPaths.splice(i, 1);
-  });
-
-  const scan = (): Promise<Record<string, unknown>> =>
-    handlers.get('fs:topFilesByTokens')!({}, dir, 10) as Promise<Record<string, unknown>>;
-
-  it('serves a repeat scan from the cache without re-reading any file', async () => {
-    expect((await scan()).files).toHaveLength(3);
-    expect(openSpy).toHaveBeenCalledTimes(3);
-
-    openSpy.mockClear();
-    const again = await scan();
-    expect(again.files).toHaveLength(3);
-    expect(openSpy).not.toHaveBeenCalled();
-  });
-
-  it('re-scans after the git:changed invalidation the renderer also receives', async () => {
-    expect((await scan()).files).toHaveLength(3);
-
-    (await gitChangedListener())();
-    openSpy.mockClear();
-    fs.writeFileSync(path.join(dir, 'd.ts'), 'word '.repeat(10));
-    const rescan = await scan();
-    expect(openSpy).toHaveBeenCalledTimes(4);
-    expect(rescan.files).toHaveLength(4);
-  });
-
-  // C2M-05: the scan allocated and read every file IN FULL (Buffer.alloc of
-  // the size gate, 16-way) to compute a heuristic token estimate. The read is
-  // now one 1 MiB head sample, scaled back up to the file's size.
-  it('reads one 1 MiB head sample and scales the estimate to the file size', async () => {
-    vi.mocked(estimateTokens).mockImplementation((text: string) => text.length);
-    // vitest's `fs` namespace carries no FileHandle export; take the
-    // prototype off a real handle (the spy is prototype-wide, as needed).
-    const probe = await fs.promises.open(path.join(dir, 'a.ts'), 'r');
-    const readSpy = vi.spyOn(Object.getPrototypeOf(probe) as Record<string, (...args: any[]) => any>, 'read');
-    await probe.close();
-    const size = 1024 * 1024 + 4096;
-    fs.writeFileSync(path.join(dir, 'big.ts'), 'a'.repeat(size));
-    try {
-      const res = await scan();
-      const lengths = readSpy.mock.calls.map((c) => (c as unknown as [unknown, number, number])[2]);
-      expect(Math.max(...lengths)).toBe(1024 * 1024);
-      const big = (res.files as Array<{ path: string; tokens: number; size: number }>)
-        .find((f) => f.path === 'big.ts');
-      // head-sample estimate × (size / readBytes) = the full-file estimate
-      expect(big?.tokens).toBe(size);
-      expect(big?.size).toBe(size);
-    } finally {
-      readSpy.mockRestore();
-      vi.mocked(estimateTokens).mockReset();
-    }
-  });
-});
-
 // C3A-02: the config watcher reads the provider config tree under a
 // renderer-supplied projectPath — the channel takes git:watchProject's
 // PROJECT tier, so a config tree (a read-allowed dir) never starts a watcher.
@@ -2896,35 +2792,6 @@ describe('config:watchProject gate (C3A-02)', () => {
     knownPaths.push('/proj');
     handlers.get('config:watchProject')!({}, 'claude', '/proj');
     expect(provider.startConfigWatcher).toHaveBeenCalledWith(fakeWin, path.resolve('/proj'));
-  });
-});
-
-// C3A-01: removeMcpServer's write allowlist is derived from the renderer's
-// own projectPath+configDir, so the handler gates both before the call.
-describe('mcp:removeServer path gates (C3A-01)', () => {
-  it('refuses a configDir outside the managed-profile allowlist', async () => {
-    vi.mocked(isManagedMcpConfigDir).mockReturnValueOnce(false);
-    const result = await handlers.get('mcp:removeServer')!(
-      {}, 'srv', '/home/attacker/.claude/.claude.json', 'user', undefined, '/home/attacker/.claude',
-    );
-    expect(result).toMatchObject({ success: false });
-    expect(removeMcpServer).not.toHaveBeenCalled();
-  });
-  it('refuses a project scope outside the known projects', async () => {
-    knownPaths.push('/proj');
-    const result = await handlers.get('mcp:removeServer')!(
-      {}, 'srv', '/foreign/.mcp.json', 'project', '/foreign', undefined,
-    );
-    expect(result).toMatchObject({ success: false, error: 'Path is not within a known project' });
-    expect(removeMcpServer).not.toHaveBeenCalled();
-  });
-  it('passes a known project plus a managed configDir through', async () => {
-    knownPaths.push('/proj');
-    const result = await handlers.get('mcp:removeServer')!(
-      {}, 'srv', '/proj/.mcp.json', 'project', '/proj', '/profiles/work',
-    );
-    expect(result).toEqual({ success: true });
-    expect(removeMcpServer).toHaveBeenCalledWith('srv', '/proj/.mcp.json', 'project', '/proj', '/profiles/work');
   });
 });
 
@@ -2948,9 +2815,6 @@ describe('vibeyard:listImportableProjects', () => {
 describe('enumeration cache caps and sweep (B1)', () => {
   const list = (cwd: string, query = ''): Promise<string[]> =>
     handlers.get('fs:listFiles')!({}, cwd, query) as Promise<string[]>;
-  const scan = (cwd: string): Promise<Record<string, unknown>> =>
-    handlers.get('fs:topFilesByTokens')!({}, cwd, 10) as Promise<Record<string, unknown>>;
-
   function stubGit(stdout: string | null) {
     mockGitCloneSpawn.mockImplementation(((...args: unknown[]) => {
       const cb = args[args.length - 1] as (err: Error | null, stdout: unknown, stderr?: string) => void;
@@ -2967,7 +2831,6 @@ describe('enumeration cache caps and sweep (B1)', () => {
     return d;
   }
   beforeEach(() => {
-    vi.mocked(buildFineVibeIgnoreMatcher).mockReturnValue(() => false);
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'finevibe-cache-cap-'));
     knownPaths.push(root);
     _resetEnumerateCacheForTesting();
@@ -2982,7 +2845,7 @@ describe('enumeration cache caps and sweep (B1)', () => {
   });
 
   it('bounds enumerateCache at the cap; a touched cwd survives, the oldest re-enumerates', async () => {
-    stubGit('a.ts\n');
+    stubGit('a.ts\0');
     const dirs = Array.from({ length: ENUMERATE_CACHE_MAX }, (_, i) => subdir(`c${i}`));
     for (const d of dirs) expect(await list(d)).toEqual(['a.ts']);
     expect(mockGitCloneSpawn).toHaveBeenCalledTimes(ENUMERATE_CACHE_MAX);
@@ -3000,52 +2863,24 @@ describe('enumeration cache caps and sweep (B1)', () => {
     expect(mockGitCloneSpawn).toHaveBeenCalledTimes(ENUMERATE_CACHE_MAX + 2); // survived: no spawn
   });
 
-  it('bounds topFilesCache at the cap; a touched cwd survives, the oldest re-reads', async () => {
-    stubGit(null); // reject git: the walk fallback enumerates (readdir only)
-    const openSpy = vi.spyOn(fs.promises, 'open');
-    const dirs = Array.from({ length: TOP_FILES_CACHE_MAX }, (_, i) => subdir(`t${i}`));
-    for (const d of dirs) {
-      openSpy.mockClear();
-      expect(((await scan(d)).files as unknown[]).length).toBe(1);
-      expect(openSpy).toHaveBeenCalledTimes(1); // the one file was read
-    }
-    await scan(dirs[0]!); // touch-refresh to the recency tail
-    await scan(subdir('overflow'));
-
-    openSpy.mockClear();
-    await scan(dirs[1]!); // evicted: the file is opened again
-    expect(openSpy).toHaveBeenCalledTimes(1);
-    openSpy.mockClear(); // the dirs[1] re-read above is the expected eviction cost
-    await scan(dirs[0]!); // touched: served from the cache
-    expect(openSpy).not.toHaveBeenCalled();
-    openSpy.mockRestore();
-  });
-
   it('sweepEnumerationCaches drops TTL-expired entries and keeps fresh ones', async () => {
     vi.useFakeTimers();
-    stubGit('a.ts\n');
+    stubGit('a.ts\0');
     const a = subdir('sweep-a');
     const b = subdir('sweep-b');
     expect(await list(a)).toEqual(['a.ts']); // enumerateCache: a
-    expect(await scan(a)).toMatchObject({ ok: true }); // topFilesCache: a
     expect(mockGitCloneSpawn).toHaveBeenCalledTimes(1);
 
     vi.advanceTimersByTime(30_001); // a is now TTL-expired
     expect(await list(b)).toEqual(['a.ts']); // b enters fresh (spawn 2)
-    expect(await scan(b)).toMatchObject({ ok: true }); // b's scan shares the listing
 
     sweepEnumerationCaches();
 
     expect(await list(a)).toEqual(['a.ts']);
     expect(mockGitCloneSpawn).toHaveBeenCalledTimes(3);
-    // b's fresh entries survived the sweep: no spawn, no file open.
-    const openSpy = vi.spyOn(fs.promises, 'open');
-    console.log('SPY created; calls so far:', openSpy.mock.calls.length);
+    // b's fresh entries survived the sweep: no spawn.
     expect(await list(b)).toEqual(['a.ts']);
-    expect(((await scan(b)).files as unknown[]).length).toBe(1);
     expect(mockGitCloneSpawn).toHaveBeenCalledTimes(3);
-    expect(openSpy).not.toHaveBeenCalled();
-    openSpy.mockRestore();
   });
 });
 

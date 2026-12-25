@@ -7,7 +7,7 @@ import * as os from 'os';
 import type { CliProvider, TranscriptDiscovery } from './provider';
 import type { CliProviderMeta, ProviderConfig, SettingsValidationResult } from '../../shared/types';
 import { removeEnvKey } from '../../shared/env-vars';
-import { tokenizeArgs } from '../../shared/launch-args';
+import { promptArg, tokenizeArgs } from '../../shared/launch-args';
 import { getFullPath } from '../pty-manager';
 import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
 import { getCodexConfig } from '../codex-config';
@@ -67,7 +67,7 @@ export class CodexProvider implements CliProvider {
       costTracking: false,
       contextWindow: false,
       hookStatus: true,
-      configReading: true,
+      mcpWritable: false,
       shiftEnterNewline: false,
       pendingPromptTrigger: 'startup-arg',
       // planModeArg intentionally UNSET — VERIFICATION-PENDING. Codex plan mode is
@@ -79,7 +79,8 @@ export class CodexProvider implements CliProvider {
       // on 2026-10-21: the CLI is not installed here. Never ship a planModeArg
       // from docs alone — an unknown flag makes codex exit at startup, bricking
       // every spawn. Probe outcomes + the `/plan` startup-input fallback are in
-      // docs/provider-contracts.md and todos/archives/plans/ask-ai-plan-mode-provider-support-plan.md.
+      // docs/provider-contracts.md; the original investigation plan is closed
+      // and kept only in the maintainer's gitignored local archive.
       systemPromptInjection: true,
       profiles: false,
       selfTitles: false,
@@ -129,9 +130,9 @@ export class CodexProvider implements CliProvider {
       // `codex resume <id> [PROMPT]` takes a trailing prompt (openai/codex#26818):
       // dropping it here silently loses a queued prompt on Restart Session.
       args.push('resume', opts.cliSessionId);
-      if (opts.initialPrompt) args.push(opts.initialPrompt);
+      if (opts.initialPrompt) args.push(promptArg(opts.initialPrompt));
     } else if (opts.initialPrompt) {
-      args.push(opts.initialPrompt);
+      args.push(promptArg(opts.initialPrompt));
     }
     if (opts.extraArgs) {
       args.push(...tokenizeArgs(opts.extraArgs));

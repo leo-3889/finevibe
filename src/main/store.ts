@@ -4,6 +4,7 @@ import * as os from 'os';
 import type { PersistedState, Preferences, ProjectRecord } from '../shared/types';
 import { DEFAULT_PREFERENCES } from '../shared/default-preferences';
 import { boundedSet } from './bounded-map';
+import { isWithin } from './fs-utils';
 
 export type { SessionRecord, ProjectRecord, Preferences, PersistedState } from '../shared/types';
 
@@ -34,6 +35,10 @@ let stateCache: LoadedState | null = null;
 // change between cases.
 export function invalidateStateCache(): void {
   stateCache = null;
+  // OPEN-107: the derived gate-root memo is fs-derived state too - a forced
+  // invalidation (fs mock semantics change between cases, config-dir edits)
+  // must not keep serving project roots validated against the old state.
+  knownProjectPaths = null;
   gateRootCanonicalByPath.clear();
   gateRootMemo = null;
   gateRootRawPaths = null;
@@ -296,7 +301,15 @@ function graftMainOwnedState(state: PersistedState): void {
     // never overwritten by the defaults loadState would return.
     if (fs.existsSync(STATE_FILE) || fs.existsSync(`${STATE_FILE}.tmp`)) loadState();
   }
-  if (!state.preferences) return;
+  if (!state.preferences) {
+    // OPEN-109: normalize at the boundary BEFORE the graft. The old early
+    // return skipped the whole graft for a payload without `preferences`,
+    // and saveState/saveStateSync then replaced the cache's preferences with
+    // defaults - erasing every main-owned consent (statusLineConsent*,
+    // chromeImport) on a renderer write that merely omitted the object.
+    // The defaults clone is exactly what those writers normalize to anyway.
+    state.preferences = cloneDefaultPreferences();
+  }
   const authoritative = stateCache?.preferences;
   if (!authoritative) return;
   state.preferences.statusLineConsent = authoritative.statusLineConsent;
@@ -360,8 +373,8 @@ let lastState: PersistedState | null = null;
 // P1-12: the cache is the MAIN-VALIDATED canonical root set — renderer-
 // supplied paths enter it only through deriveGateRoots.
 
-// P1-12: the gate root set (isWithinKnownProject → fs:*, git:*, readiness,
-// MCP config writes) is main-owned. `projects[].path` arrives from the
+// P1-12: the gate root set (isWithinKnownProject -> fs:*, git:*, MCP config
+// writes) is main-owned. `projects[].path` arrives from the
 // renderer (`store:save`) and from a disk file any local peer can write, so
 // neither is trusted verbatim: a gate root must be a real, existing,
 // canonical directory that is not a filesystem root (`C:\`, `/`), not the
@@ -444,11 +457,21 @@ function recheckCanonicalRoot(canonical: string): { canonical: string } | { drop
   // platform-native separators collapse to one shape on every OS.
   const resolved = path.resolve(canonical);
   if (resolved === path.parse(resolved).root) return { drop: 'filesystem root' };
-  if (resolved === path.resolve(canonicalHomeRoot())) return { drop: 'home root' };
+  // OPEN-104: containment, not equality. The home root AND every ancestor of
+  // it are refused: an ancestor (e.g. `/Users`, `C:\Users`) would gate the
+  // whole home tree through isWithinKnownProject's prefix match. The exact
+  // match stays its own drop reason for the log message.
+  const homeRoot = path.resolve(canonicalHomeRoot());
+  if (isWithin(resolved, homeRoot)) {
+    return { drop: resolved === homeRoot ? 'home root' : 'ancestor of home root' };
+  }
   // PA-08: realpath'd once per process (canonicalCliConfigRoots) — the
   // forbidden-tree check is pure string compares now.
+  // OPEN-104: containment again - a project INSIDE a CLI config tree
+  // (~/.claude/projects) launders that tree's read allowlist into the
+  // git-exec/destructive root set; the exact match is isWithin's '' case.
   for (const realDir of canonicalCliConfigRoots()) {
-    if (resolved === realDir) return { drop: 'CLI config dir' };
+    if (isWithin(realDir, resolved)) return { drop: 'CLI config dir' };
   }
   return { canonical };
 }
@@ -577,6 +600,10 @@ export function saveStateSync(state: PersistedState): void {
   // S1-02: same graft as saveState via the shared helper (SA-P2-7) — the
   // renderer's beforeunload flush is a whole-state write too.
   graftMainOwnedState(state);
+  // Every later flush, trailing write and retry sends `lastState`: left on the
+  // payload of an earlier async save, it wrote that older state over this one
+  // (macOS: close the window, quit later).
+  lastState = state;
   stateCache = { ...state, preferences: state.preferences ?? cloneDefaultPreferences() };
   knownProjectPaths = deriveGateRoots(state.projects);
   // A synchronous write is a disk write: it opens the throttle window for
@@ -734,6 +761,8 @@ function performStateWrite(state: PersistedState): void {
   // write failure and arm the ENOSPC backoff for a write that worked.
   try {
     fs.writeFileSync(STATE_FILE_GOOD, payload, { mode: 0o600 });
+    // The mode applies only on create; an older build left this file 0644.
+    fs.chmodSync(STATE_FILE_GOOD, 0o600);
   } catch {
     // Best-effort: the next successful write recreates it.
   }

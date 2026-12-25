@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../session-cost.js', () => ({ restoreCost: vi.fn() }));
 vi.mock('../session-context.js', () => ({ restoreContext: vi.fn() }));
@@ -88,7 +88,7 @@ describe('serializeForSave', () => {
 describe('serializeForSave predefined-cache eviction (C4TM-07)', () => {
   const suggestions = (n: number) =>
     Array.from({ length: n }, (_, i) => ({
-      id: `s${i}`, name: `S${i}`, role: 'r', systemPrompt: 'p', source: 'custom', createdAt: 0, updatedAt: 0,
+      id: `s${i}`, name: `S${i}`, role: 'r', systemPrompt: 'p', source: 'custom' as const, createdAt: 0, updatedAt: 0,
     }));
   function stateWithCache(fetchedAt: number, count: number): PersistedState {
     const state = baseState({});
@@ -135,7 +135,7 @@ describe('hydrateLoadedState', () => {
 
     hydrateLoadedState(state, {} as Preferences);
 
-    expect(state.preferences.defaultProfiles).toEqual({ pi: 'work' });
+    expect(state.preferences!.defaultProfiles).toEqual({ pi: 'work' });
     expect((state.preferences as { defaultProfileId?: string }).defaultProfileId).toBeUndefined();
   });
 
@@ -145,7 +145,7 @@ describe('hydrateLoadedState', () => {
 
     hydrateLoadedState(state, {} as Preferences);
 
-    expect(state.preferences.defaultProfiles).toBeUndefined();
+    expect(state.preferences!.defaultProfiles).toBeUndefined();
     expect((state.preferences as { defaultProfileId?: string }).defaultProfileId).toBeUndefined();
   });
 
@@ -160,7 +160,7 @@ describe('hydrateLoadedState', () => {
       sidebarViews: { gitPanel: true, sessionHistory: true, discussions: true, fileTree: true, activeSessions: true },
     } as Preferences);
 
-    expect(state.preferences.sidebarViews).toEqual({
+    expect(state.preferences!.sidebarViews).toEqual({
       gitPanel: false,
       sessionHistory: true,
       discussions: false,
@@ -173,16 +173,16 @@ describe('hydrateLoadedState', () => {
     const state = baseState({});
     // A partial object reads a missing sub-key as false in the panel resolver,
     // which would silently switch those rows off. The four-key shape is what
-    // 940e9a5b wrote, before `idle`/`stopped` became listable.
+    // 940e9a5b wrote, before `ready`/`stopped` became listable.
     state.preferences = {
       activeSessionStatuses: { working: true, waiting: false, input: true, completed: true },
     } as unknown as PersistedState['preferences'];
 
     hydrateLoadedState(state, {
-      activeSessionStatuses: { working: false, waiting: false, input: true, completed: true, idle: false, stopped: false },
+      activeSessionStatuses: { working: false, waiting: false, input: true, completed: true, ready: false, stopped: false },
     } as Preferences);
 
-    expect(state.preferences.activeSessionStatuses).toEqual({
+    expect(state.preferences!.activeSessionStatuses).toEqual({
       working: true,
       waiting: false,
       input: true,
@@ -190,9 +190,24 @@ describe('hydrateLoadedState', () => {
       // Inherited from the defaults: the save predates the two new statuses, and
       // a missing key would otherwise read as "off" — which happens to be the
       // default here, so the restored view is unchanged.
-      idle: false,
+      ready: false,
       stopped: false,
     });
+  });
+
+  it.each([
+    ['waiting on: new tabs stay listed', { waiting: true, idle: false }, true],
+    ['waiting off: new tabs stay hidden', { waiting: false, idle: true }, false],
+    ['an explicit ready choice wins over waiting', { waiting: true, ready: false }, false],
+  ])('derives `ready` from an older save and drops `idle` (%s)', (_label, saved, ready) => {
+    const state = baseState({});
+    state.preferences = { activeSessionStatuses: saved } as unknown as PersistedState['preferences'];
+    const defaults = { working: true, waiting: false, input: true, completed: true, ready: false, stopped: false };
+
+    hydrateLoadedState(state, { activeSessionStatuses: defaults } as Preferences);
+
+    expect(state.preferences!.activeSessionStatuses).toEqual({ ...defaults, waiting: saved.waiting, ready });
+    expect(state.preferences!.activeSessionStatuses).not.toHaveProperty('idle');
   });
 
   // The multi-host feature now lives on branch `extract/hosts-standalone`. What
@@ -203,7 +218,7 @@ describe('hydrateLoadedState', () => {
   it('loads a pre-extraction state.json, keeping records and dropping host keys', () => {
     const state = baseState({});
     Object.assign(state, { hosts: [{ id: 'h1', name: 'lab', host: 'lab.example.com' }] });
-    Object.assign(state.preferences, { activeHostId: 'h1' });
+    Object.assign(state.preferences!, { activeHostId: 'h1' });
     Object.assign(state.projects[0], { hostId: 'h1' });
     Object.assign(state.projects[0].sessions[0], { hostId: 'h1', sshHost: 'lab.example.com' });
     Object.assign(state.projects[0].sessions[0], { name: 'S' });
@@ -216,7 +231,7 @@ describe('hydrateLoadedState', () => {
     expect(state.projects.map((p) => p.id)).toEqual(['p1']);
     expect(state.projects[0].sessions.map((s) => s.id)).toEqual(['s1']);
     expect(Object.hasOwn(state, 'hosts')).toBe(false);
-    expect(Object.hasOwn(state.preferences, 'activeHostId')).toBe(false);
+    expect(Object.hasOwn(state.preferences!, 'activeHostId')).toBe(false);
     expect(Object.hasOwn(state.projects[0], 'hostId')).toBe(false);
     expect(Object.hasOwn(state.profiles![0], 'hostId')).toBe(false);
     const session = state.projects[0].sessions[0];
@@ -231,8 +246,8 @@ describe('hydrateLoadedState', () => {
 
 describe('hydrateLoadedState active rows', () => {
   const rows = () => [
-    { id: 'a1', name: 'live', providerId: 'claude' as const, cliSessionId: 'cli-1', createdAt: '0', state: 'active' as const, liveSessionId: 's1' },
-    { id: 'a2', name: 'orphan', providerId: 'claude' as const, cliSessionId: 'cli-2', createdAt: '0', state: 'active' as const, liveSessionId: 'gone' },
+    { id: 'a1', name: 'live', providerId: 'claude' as const, cliSessionId: 'cli-1', createdAt: '0', state: 'active' as const, liveSessionId: 's1', cost: null },
+    { id: 'a2', name: 'orphan', providerId: 'claude' as const, cliSessionId: 'cli-2', createdAt: '0', state: 'active' as const, liveSessionId: 'gone', cost: null },
   ];
 
   it('finalizes rows whose tab did not survive, keeps live ones', () => {
@@ -245,6 +260,95 @@ describe('hydrateLoadedState active rows', () => {
     expect(live.state).toBe('active');
     expect(orphan.state).toBe('closed');
     expect(orphan.closedAt).toBeTruthy();
+  });
+
+  it('prunes closed transcript-missing rows and reports the change', () => {
+    const state = baseState({});
+    state.projects[0].sessionHistory = [
+      { id: 'dead', name: 'gone', providerId: 'claude', cliSessionId: 'cli-1', createdAt: '0', closedAt: '0', state: 'closed', transcriptAvailable: false, cost: null },
+      { id: 'ok', name: 'live', providerId: 'claude', cliSessionId: 'cli-2', createdAt: '0', closedAt: '0', state: 'closed', cost: null },
+    ];
+
+    expect(hydrateLoadedState(state, {} as Preferences)).toBe(true);
+    expect(state.projects[0].sessionHistory!.map((r) => r.id)).toEqual(['ok']);
+  });
+});
+
+describe('closed-row retention at the persist boundary (OPEN-27)', () => {
+  const closedRow = (i: number, overrides: Record<string, unknown> = {}) => ({
+    id: `c${i}`,
+    name: `row ${i}`,
+    providerId: 'claude' as const,
+    cliSessionId: `cli-${i}`,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    closedAt: '2026-01-01T00:00:00.000Z',
+    state: 'closed' as const,
+    cost: null,
+    ...overrides,
+  });
+
+  it('trims a 254-row closed archive to the newest 50 at load and reports the prune', () => {
+    const state = baseState({});
+    state.projects[0].sessionHistory = Array.from({ length: 254 }, (_, i) => closedRow(i));
+
+    expect(hydrateLoadedState(state, {} as Preferences)).toBe(true);
+    const kept = state.projects[0].sessionHistory!;
+    expect(kept).toHaveLength(50);
+    // Newest-last order preserved: the 50 newest closed rows survive.
+    expect(kept.map((r) => r.id)).toEqual(Array.from({ length: 50 }, (_, i) => `c${204 + i}`));
+  });
+
+  it('keeps bookmarked and live rows beyond the retention window', () => {
+    const state = baseState({});
+    state.projects[0].sessionHistory = [
+      closedRow(0, { bookmarked: true }),
+      { id: 'live', name: 'live', providerId: 'claude' as const, cliSessionId: 'cli-live', createdAt: '0', state: 'active' as const, liveSessionId: 's1', cost: null },
+      ...Array.from({ length: 100 }, (_, i) => closedRow(10 + i)),
+    ];
+
+    hydrateLoadedState(state, {} as Preferences);
+    const kept = state.projects[0].sessionHistory!;
+    const ids = new Set(kept.map((r) => r.id));
+    expect(ids.has('c0')).toBe(true); // bookmarked: exempt
+    expect(ids.has('live')).toBe(true); // active with a live tab: exempt
+    expect(kept.filter((r) => r.state !== 'active' && !r.bookmarked)).toHaveLength(50);
+  });
+
+  it('does not touch an archive already within the window', () => {
+    const state = baseState({});
+    const history = Array.from({ length: 50 }, (_, i) => closedRow(i));
+    state.projects[0].sessionHistory = history;
+
+    expect(hydrateLoadedState(state, {} as Preferences)).toBe(false);
+    expect(state.projects[0].sessionHistory).toHaveLength(50);
+    expect(state.projects[0].sessionHistory!.map((r) => r.id)).toEqual(history.map((r) => r.id));
+  });
+
+  it('serializeForSave bounds the on-disk history without mutating live memory', () => {
+    const state = baseState({});
+    state.projects[0].sessionHistory = [
+      closedRow(0, { bookmarked: true }),
+      ...Array.from({ length: 254 }, (_, i) => closedRow(i)),
+    ];
+
+    const out = serializeForSave(state);
+    const saved = out.projects[0].sessionHistory!;
+    const ids = new Set(saved.map((r) => r.id));
+    expect(ids.has('c0')).toBe(true); // bookmark exempt
+    expect(saved).toHaveLength(51); // 50 newest closed + 1 bookmark
+    expect(ids.has('c253')).toBe(true);
+    expect(ids.has('c203')).toBe(false);
+    // Live memory untouched (the open history panel keeps its rows this session).
+    expect(state.projects[0].sessionHistory).toHaveLength(255);
+  });
+
+  it('a round-tripped bloated archive stays bounded', () => {
+    const state = baseState({});
+    state.projects[0].sessionHistory = Array.from({ length: 254 }, (_, i) => closedRow(i));
+    const round = JSON.parse(JSON.stringify(serializeForSave(state))) as PersistedState;
+    expect(round.projects[0].sessionHistory).toHaveLength(50);
+    hydrateLoadedState(round, {} as Preferences);
+    expect(round.projects[0].sessionHistory).toHaveLength(50);
   });
 });
 
@@ -269,7 +373,7 @@ describe('hydrateLoadedState remote-terminal drop (C5R-01)', () => {
       id: 'r1', name: 'Remote', type: 'remote-terminal', cliSessionId: null, createdAt: '0',
     });
     state.projects[0].sessionHistory = [
-      { id: 'h1', name: 'R', providerId: 'claude', cliSessionId: null, createdAt: '0', state: 'active', liveSessionId: 'r1' },
+      { id: 'h1', name: 'R', providerId: 'claude', cliSessionId: null, createdAt: '0', state: 'active', liveSessionId: 'r1', cost: null },
     ];
 
     hydrateLoadedState(state, {} as Preferences);
@@ -277,60 +381,46 @@ describe('hydrateLoadedState remote-terminal drop (C5R-01)', () => {
     expect(state.projects[0].sessionHistory![0].state).toBe('closed');
     expect(state.projects[0].sessionHistory![0].closedAt).toBeTruthy();
   });
-});
 
-describe('hydrateLoadedState githubLastSeen age prune (PA-31)', () => {
-  // Fixed clock so the 90-day cutoff is deterministic.
-  const NOW = Date.parse('2026-10-22T00:00:00.000Z');
-  const iso = (daysAgo: number) => new Date(NOW - daysAgo * 86_400_000).toISOString();
-
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it('drops entries older than 90 days and unparseable timestamps, keeps fresh ones', () => {
+  it('drops legacy project-tab sessions and repairs activeSessionId off a dropped tab', () => {
     const state = baseState({});
-    state.projects[0].githubLastSeen = {
-      fresh: iso(1),
-      boundary: iso(90), // exactly at the cutoff: kept (only strictly older is dropped)
-      stale: iso(90.5),
-      garbage: 'not-a-date', // cannot be aged → dropped
-    };
+    state.projects[0].sessions.push({
+      id: 'pt1', name: 'Legacy', type: 'project-tab' as never, cliSessionId: null, createdAt: '0',
+    });
+    state.projects[0].activeSessionId = 'pt1';
 
     hydrateLoadedState(state, {} as Preferences);
 
-    expect(state.projects[0].githubLastSeen).toEqual({ fresh: iso(1), boundary: iso(90) });
+    expect(state.projects[0].sessions.map((s) => s.id)).toEqual(['s1']);
+    // The active pointer followed the dropped tab, so it must be repaired to
+    // the first surviving session (not left dangling).
+    expect(state.projects[0].activeSessionId).toBe('s1');
   });
 
-  it('deletes the key when every entry is dropped (no empty {} reaches disk)', () => {
+  it('repairs activeSessionId to null when the dropped remote-terminal was the only session', () => {
     const state = baseState({});
-    state.projects[0].githubLastSeen = { stale: iso(91), garbage: 'x' };
+    state.projects[0].sessions = [{
+      id: 'r1', name: 'Remote', type: 'remote-terminal', cliSessionId: null, createdAt: '0',
+    }];
+    state.projects[0].activeSessionId = 'r1';
 
     hydrateLoadedState(state, {} as Preferences);
 
-    expect('githubLastSeen' in state.projects[0]).toBe(false);
+    expect(state.projects[0].sessions).toHaveLength(0);
+    expect(state.projects[0].activeSessionId).toBeNull();
   });
 
-  it('keeps an all-fresh map untouched, by reference (no identity churn)', () => {
+  it('leaves a dangling activeSessionId untouched when unrelated sessions are dropped', () => {
     const state = baseState({});
-    const seen = { pr: iso(89), issue: iso(2) };
-    state.projects[0].githubLastSeen = seen;
+    state.projects[0].sessions.push({
+      id: 'r1', name: 'Remote', type: 'remote-terminal', cliSessionId: null, createdAt: '0',
+    });
+    state.projects[0].activeSessionId = 'ghost-id';
 
     hydrateLoadedState(state, {} as Preferences);
 
-    expect(state.projects[0].githubLastSeen).toBe(seen);
-  });
-
-  it('does not create githubLastSeen for a project that has none', () => {
-    const state = baseState({});
-
-    hydrateLoadedState(state, {} as Preferences);
-
-    expect('githubLastSeen' in state.projects[0]).toBe(false);
+    expect(state.projects[0].sessions.map((s) => s.id)).toEqual(['s1']);
+    expect(state.projects[0].activeSessionId).toBe('ghost-id');
   });
 });
 

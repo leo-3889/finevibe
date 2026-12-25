@@ -56,3 +56,34 @@ describe('parseCost throttle (P5)', () => {
     expect(getCost('s1')!.totalCostUsd).toBe(5);
   });
 });
+
+describe('setCostData dedupe', () => {
+  beforeEach(() => _resetForTesting());
+
+  const data = (read: number, creation: number, apiMs = 0) => ({
+    cost: { total_cost_usd: 1, total_api_duration_ms: apiMs },
+    context_window: {
+      total_input_tokens: 100,
+      current_usage: { cache_read_input_tokens: read, cache_creation_input_tokens: creation },
+    },
+    model: 'm',
+  }) as never;
+
+  it('reads null cost and context blocks as zero', () => {
+    setCostData('s1', { cost: null, context_window: null, model: 'm' } as never);
+    expect(getCost('s1')).toMatchObject({ totalCostUsd: 0, totalInputTokens: 0, model: 'm' });
+  });
+
+  it('emits when only a cache count changed, and stays quiet for identical data (OPEN-185)', () => {
+    const seen: Array<[number, number]> = [];
+    onChange((_id, cost) => seen.push([cost.cacheReadTokens, cost.cacheCreationTokens]));
+    setCostData('s1', data(10, 5));
+    setCostData('s1', data(10, 5));
+    setCostData('s1', data(20, 5));
+    setCostData('s1', data(20, 6));
+    expect(seen).toEqual([[10, 5], [20, 5], [20, 6]]);
+    expect(getCost('s1')?.cacheReadTokens).toBe(20);
+    setCostData('s1', data(20, 6, 900));
+    expect(getCost('s1')?.totalApiDurationMs).toBe(900);
+  });
+});

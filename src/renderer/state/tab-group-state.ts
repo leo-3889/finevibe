@@ -11,10 +11,10 @@ export const TAB_GROUP_DWELL_MS = 450;
 /**
  * True for tabs a group may contain. Mirrors the `renameSession` guard
  * (`state.ts`) and the menu's `renamable` flag (`tab-list.ts`): the pinned
- * project tools (overview / Kanban / team) are never groupable.
+ * project tools (kanban / team) are never groupable.
  */
 export function isGroupableTab(session: Pick<SessionRecord, 'type'>): boolean {
-  return session.type !== 'project-tab' && session.type !== 'kanban' && session.type !== 'team';
+  return session.type !== 'kanban' && session.type !== 'team';
 }
 
 /** The group containing `sessionId`, or null when the tab is ungrouped. */

@@ -2,7 +2,6 @@ import { promises as fs, createReadStream, createWriteStream } from 'fs';
 import { finished } from 'stream/promises';
 import type { Readable } from 'stream';
 import path from 'path';
-import JSZip from 'jszip';
 import { dialog, BrowserWindow } from 'electron';
 import type { ArchivedSession, ProviderId } from '../shared/types.js';
 import { getProvider } from './providers/registry.js';
@@ -117,6 +116,8 @@ export async function exportSessionArchive(
   });
   if (canceled || !filePath) return null;
 
+  // Loaded here: at the top of the file it delayed the window by about 145 ms.
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   zip.file('meta.json', metaJson);
   zip.file(
@@ -140,16 +141,20 @@ export async function exportSessionArchive(
     sources.push(transcriptStream);
     zip.file(`transcript/${path.basename(transcriptPath)}`, transcriptStream);
   }
-  for (const [name, stream] of await openSidecarStreams(params.meta.liveSessionId)) {
-    sources.push(stream as Readable);
-    zip.file(`sidecars/${name}`, stream);
+  // Opened and handed to JSZip in one step: a stream that failed while another
+  // file was still being looked up would have had no error listener yet.
+  for (const filePath of await sidecarPaths(params.meta.liveSessionId)) {
+    const stream = createReadStream(filePath);
+    sources.push(stream);
+    zip.file(`sidecars/${path.basename(filePath)}`, stream);
   }
 
   // `pipe()` returns the DESTINATION, so an error listener chained off it only
   // sees write-side failures. A source-side error — the transcript file being
   // removed underneath us (Codex compacts .jsonl into .jsonl.zst while the user
   // sits in the save dialog) — then surfaces as an unhandled 'error' event on
-  // the zip stream: src/main installs no uncaughtException handler, so it is a
+  // the zip stream: src/main's last-resort net is a logging-only
+  // `unhandledRejection` handler (uncaughtException stays fatal), so it is a
   // crash, and this promise never settles.
   const out = createWriteStream(filePath);
   // Hoisted so the catch below can reach it: on a write-side failure the
@@ -185,19 +190,19 @@ export async function exportSessionArchive(
 }
 
 /**
- * Open `STATUS_DIR/<uiSessionId>.*` sidecars as read streams; missing files
+ * The `STATUS_DIR/<uiSessionId>.*` sidecars to stream into the zip; missing files
  * are skipped. PA-20: the `.events` file is uncapped on disk (the 64 KiB
  * read budget bounds readers, not writers), so buffering all seven suffixes
  * whole spikes main-process memory during the export; JSZip's
  * `streamFiles: true` consumes each stream incrementally, exactly as the
  * transcript above already does.
  */
-async function openSidecarStreams(uiSessionId: string | undefined): Promise<Array<[string, NodeJS.ReadableStream]>> {
+async function sidecarPaths(uiSessionId: string | undefined): Promise<string[]> {
   if (!uiSessionId) return [];
   // The id is renderer-supplied history data: the STATUS_DIR guard rejects
   // anything that could escape the directory via `..`.
   const suffixes = ['.events', '.status', '.cost', '.name', '.sessionid', '.toolfailure', '.subagents'];
-  const out: Array<[string, NodeJS.ReadableStream]> = [];
+  const out: string[] = [];
   for (const suffix of suffixes) {
     const filePath = statusFilePath(uiSessionId, suffix.slice(1));
     if (filePath === null) return out;
@@ -211,7 +216,7 @@ async function openSidecarStreams(uiSessionId: string | undefined): Promise<Arra
     // A file unlinked between stat and open errors the stream mid-zip; the
     // export's stream-error path already rejects and deletes the partial
     // archive — the same exposure the transcript stream accepts.
-    out.push([`${uiSessionId}${suffix}`, createReadStream(filePath)]);
+    out.push(filePath);
   }
   return out;
 }

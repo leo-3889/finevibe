@@ -13,7 +13,8 @@ vi.mock('./board/board-context-menu.js', () => ({ showContextMenu: vi.fn() }));
 vi.mock('./modal.js', () => ({ showConfirmModal: vi.fn(), showPropertiesDialog: vi.fn() }));
 vi.mock('../platform.js', () => ({ isMac: false, isWin: true, isLinux: false }));
 
-import { _cacheForTesting, _resetForTesting, sortEntries, type DirEntry } from './file-tree.js';
+import { _cacheForTesting, _resetForTesting, sortEntries, createEntry, type DirEntry } from './file-tree.js';
+import { FILE_PATH_DRAG_TYPE } from '../drag-types.js';
 
 function entry(name: string): DirEntry {
   return { name, path: `/p/${name}`, isDirectory: false };
@@ -22,6 +23,39 @@ function entry(name: string): DirEntry {
 function dirEntry(name: string): DirEntry {
   return { name, path: `/p/${name}`, isDirectory: true };
 }
+
+// The drag-start contract (OPEN-71): a file row must publish its path under
+// the internal drag type AND under text/plain (the terminal drop path reads
+// FILE_PATH_DRAG_TYPE first, text/plain is the interop fallback), with
+// effectAllowed=copy. Silently dropping either format breaks drag-to-terminal.
+describe('file-tree dragstart (OPEN-71)', () => {
+  function dragstartOn(row: HTMLElement): { types: Map<string, string>; effectAllowed: string } {
+    const types = new Map<string, string>();
+    const dataTransfer = {
+      effectAllowed: '',
+      setData: (type: string, value: string) => { types.set(type, value); },
+      getData: (type: string) => types.get(type) ?? '',
+    };
+    const event = new Event('dragstart', { bubbles: true });
+    Object.defineProperty(event, 'dataTransfer', { value: dataTransfer });
+    row.dispatchEvent(event);
+    return { types, effectAllowed: dataTransfer.effectAllowed };
+  }
+
+  it('a file row sets FILE_PATH_DRAG_TYPE and text/plain to the entry path, effectAllowed copy', () => {
+    const [row] = createEntry('p1', 0, entry('note.md'));
+    expect((row as HTMLElement).draggable).toBe(true);
+    const { types, effectAllowed } = dragstartOn(row as HTMLElement);
+    expect(types.get(FILE_PATH_DRAG_TYPE)).toBe('/p/note.md');
+    expect(types.get('text/plain')).toBe('/p/note.md');
+    expect(effectAllowed).toBe('copy');
+  });
+
+  it('a dragstart without a dataTransfer is a no-op, not a throw', () => {
+    const [row] = createEntry('p1', 0, entry('note.md'));
+    expect(() => row.dispatchEvent(new Event('dragstart', { bubbles: true }))).not.toThrow();
+  });
+});
 
 // Pins the collator semantics sortEntries relies on. The comparator used to build a
 // fresh Intl.Collator per comparison (44x slower); hoisting it is order-identical, but

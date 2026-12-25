@@ -56,6 +56,12 @@ function lastClient(): FakeClient {
   return mockState.clients[mockState.clients.length - 1];
 }
 
+/** The nth client, once its handshake has started (the SDK loads on the first connect). */
+async function connectingClient(n: number): Promise<FakeClient> {
+  await vi.waitFor(() => expect(mockState.clients).toHaveLength(n));
+  return lastClient();
+}
+
 beforeEach(() => {
   mockState.clients.length = 0;
   mockState.connectImpl = () => Promise.resolve();
@@ -66,7 +72,7 @@ describe('mcp-client lifecycle', () => {
     const d = defer();
     mockState.connectImpl = () => d.promise;
     const p = mcp.connect('a', 'http://localhost:3000/mcp');
-    const client = lastClient();
+    const client = await connectingClient(1);
 
     const disc = mcp.disconnect('a');
     d.resolve();
@@ -80,11 +86,18 @@ describe('mcp-client lifecycle', () => {
     expect(client.close).toHaveBeenCalledTimes(1);
   });
 
+  it('disconnect while the SDK is still loading opens no connection', async () => {
+    const p = mcp.connect('a', 'http://localhost:3000/mcp');
+    await mcp.disconnect('a');
+    expect((await p).success).toBe(false);
+    expect(mockState.clients).toHaveLength(0);
+  });
+
   it('disconnectAll while connecting covers the pending entry', async () => {
     const d = defer();
     mockState.connectImpl = () => d.promise;
     const p = mcp.connect('a', 'http://localhost:3000/mcp');
-    const client = lastClient();
+    const client = await connectingClient(1);
 
     const all = mcp.disconnectAll();
     d.resolve();
@@ -102,11 +115,11 @@ describe('mcp-client lifecycle', () => {
     const db = defer();
     mockState.connectImpl = () => da.promise;
     const pa = mcp.connect('a', 'http://a/mcp');
-    const clientA = lastClient();
+    const clientA = await connectingClient(1);
 
     mockState.connectImpl = () => db.promise;
     const pb = mcp.connect('a', 'http://b/mcp');
-    const clientB = lastClient();
+    const clientB = await connectingClient(2);
 
     db.resolve();
     const rb = await pb;

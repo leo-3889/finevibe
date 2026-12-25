@@ -88,7 +88,6 @@ export function displayKeys(accelerator: string): string {
   let display = accelerator;
   if (isMac) {
     display = display.replace(/CmdOrCtrl/g, 'Cmd');
-    display = display.replace(/Ctrl\+/g, 'Ctrl+');
   } else {
     display = display.replace(/CmdOrCtrl/g, 'Ctrl');
   }
@@ -153,6 +152,11 @@ export function canonicalAlnumKey(e: KeyboardEvent): string {
   return e.key;
 }
 
+/** What Shift makes of the punctuation keys on a US layout: Ctrl+Shift+] arrives as `}`. */
+const SHIFTED_PUNCTUATION: Record<string, string> = {
+  '[': '{', ']': '}', ';': ':', "'": '"', ',': '<', '.': '>', '/': '?', '\\': '|', '`': '~', '-': '_', '=': '+',
+};
+
 /** Check if a KeyboardEvent matches an accelerator string */
 function matchesAccelerator(e: KeyboardEvent, accelerator: string): boolean {
   const parsed = parseAccelerator(accelerator);
@@ -177,6 +181,7 @@ function matchesAccelerator(e: KeyboardEvent, accelerator: string): boolean {
 
   // Direct match
   if (eventKey === parsedKey) return true;
+  if (parsed.shift && eventKey === SHIFTED_PUNCTUATION[parsedKey]) return true;
   // Case-insensitive for letters
   if (eventKey.length === 1 && parsedKey.length === 1 && eventKey.toLowerCase() === parsedKey.toLowerCase()) return true;
   // Number keys
@@ -274,16 +279,20 @@ function isModalOpen(): boolean {
  * keys — `menu.test.ts` pins that every other entry is `registerAccelerator:
  * false` or `accelerator: ''`, so anything missing there is unclaimed and a
  * legitimate override target. Keys use the `eventToAccelerator` spelling
- * (the only writer of `preferences.keybindings`).
+ * (the only writer of `preferences.keybindings`). Role-default accelerators
+ * verified against the installed Electron role table (41.1.0): hideOthers is
+ * `Command+Alt+H`, pasteAndMatchStyle is `Cmd+Option+Shift+V` on mac, and the
+ * `delete` role carries NO accelerator (so Cmd+Backspace is not claimed and
+ * must stay out of this map).
  */
 const MAC_MENU_OWNED_CHORDS = new Map<string, string>([
   ['CmdOrCtrl+Shift+W', 'Close Window'],
   ['CmdOrCtrl+Q', 'Quit'],
   ['CmdOrCtrl+H', 'Hide'],
+  ['CmdOrCtrl+Alt+H', 'Hide Others'],
   ['CmdOrCtrl+M', 'Minimize'],
   ['CmdOrCtrl+Shift+Z', 'Redo'],
-  ['CmdOrCtrl+Shift+V', 'Paste and Match Style'],
-  ['CmdOrCtrl+Backspace', 'Delete'],
+  ['CmdOrCtrl+Shift+Alt+V', 'Paste and Match Style'],
   // Row 77: the app-menu Preferences… item registers its own key (the other
   // non-role accelerator in src/main/menu.ts, mac-only — `Close Window`
   // CmdOrCtrl+Shift+W is the one above) — `menu.test.ts` still pins that
@@ -346,7 +355,18 @@ export class ShortcutManager {
         'the menu action fires and this shortcut never does. Pick another key to keep the shortcut.',
       );
     }
-    const current = { ...(appState.preferences.keybindings ?? {}) };
+    // OPEN-142: matchEvent walks shortcuts in registration order, so a key
+    // shared by two overrides silently belongs to the earlier id — the later
+    // binding never fires. Warn so the conflict is visible, not mysterious.
+    const overrides = appState.preferences.keybindings ?? {};
+    const dupeOwner = Object.keys(overrides).find((otherId) => otherId !== id && overrides[otherId] === keys);
+    if (dupeOwner) {
+      console.warn(
+        `Keybinding ${keys} for ${id} duplicates the override for ${dupeOwner}: ` +
+        'the earlier-registered shortcut wins and this one never fires. Pick another key to keep the shortcut.',
+      );
+    }
+    const current = { ...overrides };
     current[id] = keys;
     appState.setPreference('keybindings', current);
   }

@@ -14,7 +14,6 @@ import {
   sessionExitReasonFromTail,
   readSessionExitReasonSync,
   findTranscriptPathSync,
-  readSessionHeaderSync,
   TAIL_READ_BYTES,
   HEADER_READ_BYTES,
 } from './pi-compatible-transcripts';
@@ -284,9 +283,42 @@ describe('transcriptStatusFromTail', () => {
     expect(transcriptStatusFromTail('not json at all')).toBeNull();
   });
 
+  it('maps a custom_message (injected subagent notification) to working, even after an assistant stop', () => {
+    // Pi records subagent notifications as `custom_message` entries (observed
+    // customTypes: 'subagent-incremental-child-notify', 'subagent-notify').
+    // They are injected user-role messages driving the next parent turn, so
+    // scanning past one to an older `assistant stop` reported `completed`
+    // while the parent was mid-turn processing the notification.
+    const notify = JSON.stringify({
+      type: 'custom_message',
+      customType: 'subagent-incremental-child-notify',
+      message: { role: 'user', content: 'child progress' },
+    });
+    expect(transcriptStatusFromTail(notify)).toBe('working');
+    expect(transcriptStatusFromTail([userMsg(), assistant('stop'), notify].join('\n'))).toBe('working');
+  });
+
   it('returns null when only non-event entries are present', () => {
     const tail = [titleEntry('t'), '{"type":"model_change","id":"m"}'].join('\n');
     expect(transcriptStatusFromTail(tail)).toBeNull();
+  });
+});
+
+describe('readTranscriptStatusSync custom_message hold', () => {
+  it('reads working for a transcript ending in a custom_message after an assistant stop', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-cmsg-'));
+    try {
+      const file = path.join(dir, 't.jsonl');
+      fs.writeFileSync(file, `${[
+        JSON.stringify({ type: 'session', version: 3, id: 's1', cwd: dir }),
+        JSON.stringify({ type: 'message', message: { role: 'user', content: 'go' } }),
+        JSON.stringify({ type: 'message', message: { role: 'assistant', stopReason: 'stop' } }),
+        JSON.stringify({ type: 'custom_message', customType: 'subagent-incremental-child-notify', message: { role: 'user', content: 'child progress' } }),
+      ].join('\n')}\n`);
+      expect(readTranscriptStatusSync(file)).toBe('working');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -433,6 +465,13 @@ describe('sessionExitReasonFromTail', () => {
     const tail = [sessionExitWith({ reason: 'oom' }), '{"type":"custom","customType":"sess'].join('\n');
     expect(sessionExitReasonFromTail(tail)).toEqual({ reason: 'oom' });
   });
+
+  it('skips a bare JSON scalar tail line and still yields the exit reason', () => {
+    // A scalar (`null`, `0`) parses fine and is not an entry: the backwards
+    // scan must keep going and still find the marker (the `continue` branch).
+    const tail = [sessionExitWith({ reason: 'oom', kind: 'fatal' }), 'null', '0'].join('\n');
+    expect(sessionExitReasonFromTail(tail)).toEqual({ reason: 'oom', kind: 'fatal' });
+  });
 });
 
 describe('readSessionExitReasonSync', () => {
@@ -557,7 +596,7 @@ describe('findTranscriptPathInFlatDir requireCwd (shared override folder)', () =
       const id = 'a2ca84bd-a54d-45ff-a407-cf4f62c2c9c2';
       const projA = path.join(dir, 'proj-a');
       fs.writeFileSync(path.join(dir, `2026-12-10T00-00-00-000Z_${id}.jsonl`),
-        JSON.stringify({ type: 'session', version: 3, id, timestamp: 't', cwd: projA }) + '\n');
+        `${JSON.stringify({ type: 'session', version: 3, id, timestamp: 't', cwd: projA })}\n`);
       expect(findTranscriptPathInFlatDir(dir, id, path.join(dir, 'proj-b'))).not.toBeNull();
       expect(findTranscriptPathInFlatDir(dir, id, path.join(dir, 'proj-b'), true)).toBeNull();
       expect(findTranscriptPathInFlatDir(dir, id, projA, true)).not.toBeNull();

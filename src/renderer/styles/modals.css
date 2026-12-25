@@ -355,10 +355,6 @@
   font-size: 11px;
 }
 
-#readiness-section.hidden {
-  display: none;
-}
-
 .config-section {
   border-bottom: 1px solid var(--border);
 }

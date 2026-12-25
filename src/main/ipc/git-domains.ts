@@ -10,10 +10,8 @@
  * owns. The git handlers closed over four gates declared beside them
  * (`requireGitRoot` / `requireGitFilePath` /
  * `requireGitFilePath`) and the watched-roots set `requireGitRoot` admits from
- * — all git-private except `requireGitRoot` itself, which is exported because
- * `github:detectRepo` (app-domains) and `readiness:analyze` (support-domains)
- * use the same root rule; ipc-handlers.ts imports it from here and forwards it
- * as those two domains' dep. The shared project gates stay in project-gates.ts.
+ * — all git-private except `requireGitRoot` itself, which is exported for its
+ * own unit tests. The shared project gates stay in project-gates.ts.
  *
  * The ONE injected dep is `notifyGitChanged`: the emitter lives in
  * git-watcher.ts and the `onGitChanged(invalidateEnumerations)` subscription

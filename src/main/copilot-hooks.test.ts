@@ -2,6 +2,7 @@ import { vi } from 'vitest';
 
 vi.mock('fs', () => ({
   existsSync: vi.fn(),
+  statSync: vi.fn(),
   readFileSync: vi.fn(),
   writeFileSync: vi.fn(),
   mkdirSync: vi.fn(),
@@ -48,6 +49,7 @@ import {
   installCopilotHooks,
   validateCopilotHooks,
   cleanupCopilotHooks,
+  sweepStaleCopilotHooks,
   COPILOT_HOOK_MARKER,
   _resetForTesting,
 } from './copilot-hooks';
@@ -55,6 +57,8 @@ import {
 const mockReadFileSync = vi.mocked(fs.readFileSync);
 const mockWriteFileSync = vi.mocked(fs.writeFileSync);
 const mockUnlinkSync = vi.mocked(fs.unlinkSync);
+const mockFsExistsSync = vi.mocked(fs.existsSync);
+const mockStatSync = vi.mocked(fs.statSync);
 const mockInstallEventScript = vi.mocked(installEventScript);
 
 const n = (p: string) => p.replace(/\\/g, '/');
@@ -199,7 +203,7 @@ describe('installCopilotHooks', () => {
     const start = hooks.sessionStart[0].bash as string;
     expect(start).toContain('"sessionStart"');
     expect(start).toContain('"session_start"');
-    expect(start).toContain('"waiting"');
+    expect(start).toContain('"ready"');
     expect(start).toContain('"FINEVIBE_SESSION_ID"');
 
     const submit = hooks.userPromptSubmitted[0].bash as string;
@@ -395,5 +399,98 @@ describe('cleanupCopilotHooks', () => {
     installCopilotHooks(PROJECT);
     cleanupCopilotHooks();
     expect(mockUnlinkSync).not.toHaveBeenCalled();
+  });
+});
+
+// OPEN-51: the hook file must not surface as untracked in the user's own
+// repo. The install adds it to .git/info/exclude (local, never committed),
+// and the boot sweep removes files a crash stranded.
+describe('git exclude + stale sweep (OPEN-51)', () => {
+  const managed = JSON.stringify({
+    version: 1,
+    hooks: { sessionStart: [{ bash: `python3 capture.py ${COPILOT_HOOK_MARKER}` }] },
+  });
+  const hookFileFor = (p: string) => path.join(p, '.github', 'hooks', 'finevibe-copilot-hooks.json');
+  const EXCLUDE_REL = '.github/hooks/finevibe-copilot-hooks.json';
+
+  function mockGitRepo(extraFiles: Record<string, string> = {}, gitIsDir = true): void {
+    const files: Record<string, string> = {};
+    for (const [k, v] of Object.entries(extraFiles)) files[n(k)] = v;
+    mockReadFileSync.mockImplementation((p: any) => {
+      const key = n(String(p));
+      if (files[key] !== undefined) return files[key];
+      throw new Error('ENOENT');
+    });
+    mockFsExistsSync.mockImplementation((p: any) => n(String(p)).endsWith('/.git'));
+    mockStatSync.mockImplementation((p: any) => {
+      if (n(String(p)).endsWith('/.git')) return { isDirectory: () => gitIsDir } as fs.Stats;
+      throw new Error('ENOENT');
+    });
+  }
+
+  it('installing in a git repo writes the hook path into .git/info/exclude', () => {
+    mockGitRepo();
+    installCopilotHooks(PROJECT);
+    const excludePath = path.join(PROJECT, '.git', 'info', 'exclude');
+    const call = findWrite(excludePath);
+    expect(call).toBeDefined();
+    expect(String(call![1])).toContain(EXCLUDE_REL);
+  });
+
+  it('does not duplicate the exclude entry on repeat installs', () => {
+    mockGitRepo({ [path.join(PROJECT, '.git', 'info', 'exclude')]: `${EXCLUDE_REL}\n` });
+    installCopilotHooks(PROJECT);
+    const excludePath = path.join(PROJECT, '.git', 'info', 'exclude');
+    expect(findWrite(excludePath)).toBeUndefined();
+  });
+
+  it('separates the entry from an exclude file lacking a trailing newline', () => {
+    mockGitRepo({ [path.join(PROJECT, '.git', 'info', 'exclude')]: 'user-pattern' });
+    installCopilotHooks(PROJECT);
+    const excludePath = path.join(PROJECT, '.git', 'info', 'exclude');
+    const call = findWrite(excludePath);
+    expect(String(call![1])).toBe(`user-pattern\n${EXCLUDE_REL}\n`);
+  });
+
+  it('skips the exclude write outside a git repo', () => {
+    mockFiles({});
+    mockFsExistsSync.mockReturnValue(false);
+    mockStatSync.mockImplementation(() => { throw new Error('ENOENT'); });
+    installCopilotHooks(PROJECT);
+    expect(findWrite(path.join(PROJECT, '.git', 'info', 'exclude'))).toBeUndefined();
+  });
+
+  it('skips a .git FILE (worktree or submodule) instead of throwing ENOTDIR', () => {
+    mockGitRepo({}, false);
+    installCopilotHooks(PROJECT);
+    expect(findWrite(path.join(PROJECT, '.git', 'info', 'exclude'))).toBeUndefined();
+  });
+
+  it('the boot sweep unlinks a stranded managed hook file', () => {
+    mockFiles({ [hookFileFor(PROJECT)]: managed });
+    sweepStaleCopilotHooks([PROJECT]);
+    expect(mockUnlinkSync).toHaveBeenCalledWith(hookFileFor(PROJECT));
+  });
+
+  it('the boot sweep leaves a user-replaced file and absent files alone', () => {
+    mockFiles({ [hookFileFor(PROJECT)]: JSON.stringify({ version: 1, hooks: {} }) });
+    sweepStaleCopilotHooks([PROJECT, '/mock/empty-project']);
+    expect(mockUnlinkSync).not.toHaveBeenCalled();
+  });
+});
+
+describe('a hook file with the wrong shapes', () => {
+  // The file sits in the project, so a cloned repository can bring any JSON, and
+  // the boot sweep reads it in every known project before the window opens.
+  it.each([
+    ['an event that is no list', { sessionStart: {} }],
+    ['a null entry', { sessionStart: [null] }],
+    ['a command that is no string', { sessionStart: [{ bash: 1 }] }],
+  ])('%s is not ours and never throws', (_name, hooks) => {
+    mockReadFileSync.mockImplementation(() => JSON.stringify({ hooks }));
+    mockUnlinkSync.mockClear();
+    expect(() => sweepStaleCopilotHooks(['/project'])).not.toThrow();
+    expect(mockUnlinkSync).not.toHaveBeenCalled();
+    expect(validateCopilotHooks('/project').hooks).toBe('missing');
   });
 });

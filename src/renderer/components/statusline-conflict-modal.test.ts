@@ -10,7 +10,7 @@ vi.mock('../i18n.js', () => ({ t: (key: string) => key }));
 const OVERLAY_ID = 'statusline-conflict-overlay';
 const FOREIGN = 'C:\\Users\\x\\.other\\statusline.cmd';
 
-let showStatusLineConflictModal: (cmd: string) => Promise<'replace' | 'keep'>;
+let showStatusLineConflictModal: (cmd: string) => Promise<'replace' | 'keep' | 'dismissed'>;
 
 function overlay(): HTMLElement {
   return document.getElementById(OVERLAY_ID)!;
@@ -57,10 +57,10 @@ describe('statusline-conflict-modal', () => {
     expect(await done).toBe('replace');
   });
 
-  it('re-showing resolves the pending prompt as keep; ESC on the live prompt keeps', async () => {
+  it('re-showing dismisses the pending prompt, which is not a Keep (OPEN-231); ESC on the live prompt keeps', async () => {
     const first = showStatusLineConflictModal('a');
     const second = showStatusLineConflictModal('b');
-    expect(await first).toBe('keep');
+    expect(await first).toBe('dismissed');
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(await second).toBe('keep');
   });

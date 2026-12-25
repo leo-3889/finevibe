@@ -146,6 +146,7 @@ vi.mock('./pty-manager', () => ({ killAllPtys: vi.fn(), getFullPathAsync: vi.fn(
 vi.mock('./store', () => ({
   flushState: vi.fn(),
   loadState: vi.fn(() => ({ preferences: {} })),
+  getKnownProjectPaths: vi.fn(() => []),
 }));
 vi.mock('./menu', () => ({ createAppMenu: vi.fn() }));
 vi.mock('./hook-status', () => ({ restartAndResync: vi.fn() }));

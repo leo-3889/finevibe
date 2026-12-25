@@ -223,3 +223,10 @@
 .session-history-dialog .history-bookmark-btn {
   opacity: 1;
 }
+
+/* The panel is scoped to the project's coding tool; this line names it and the hidden count. */
+.history-scope-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 8px 4px;
+}

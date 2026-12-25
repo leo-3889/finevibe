@@ -49,6 +49,11 @@
   color: var(--text-primary);
 }
 
+.team-header-default {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 .team-header-actions {
   display: flex;
   gap: 8px;
@@ -127,6 +132,19 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Project-default marker in the card heading (below the role line). */
+.team-card-default-badge {
+  display: inline-block;
+  margin-top: 3px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 2px 6px;
 }
 
 /* Pinned-backend pill in the card header (right of the name/role block). */

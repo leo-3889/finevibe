@@ -16,8 +16,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { STATUS_DIR, SCRIPT_DIR } from './hook-status';
 import { isWin, pythonBin as PY } from './platform';
-import { STOP_INFLIGHT_TRUST_MS } from '../shared/constants';
-import { STDIN_UTF8_GUARD } from '../shared/python';
+import { STDIN_UTF8_GUARD, pythonCommand } from '../shared/python';
 
 /**
  * Live pythonBin + UTF-8 mode on Windows (see STDIN_UTF8_GUARD for why).
@@ -26,7 +25,7 @@ import { STDIN_UTF8_GUARD } from '../shared/python';
  * hook commands must spawn the pinned interpreter (P2-23).
  */
 function pyUtf8Cmd(): string {
-  return isWin ? `${PY} -X utf8` : PY;
+  return pythonCommand(PY, isWin);
 }
 // Python helper scripts are written to SCRIPT_DIR by installEventScript() and
 // are deliberately kept on exit (hook-status.ts cleanup: deleting them races
@@ -39,15 +38,24 @@ let scriptsInstalled = false;
 
 /**
  * How long (ms) an in-flight subagent registry entry is trusted before the Stop
- * writer stops counting it. Guards against a lost SubagentStop (which is known
- * to be unreliable, anthropics/claude-code#27755) wedging a session in
- * 'working' forever. Generous because a slow-but-active subagent keeps its
- * entry fresh via PostToolUse (see claude-cli.ts captureEventCmd).
+ * writer stops counting it (OPEN-STATUS-4: 60 min, NOT the renderer's 10-min
+ * STOP_INFLIGHT_TRUST_MS; the two windows must not be conflated).
+ *
+ * A registry entry refreshes ONLY on the child's own PostToolUse, so a single
+ * tool call lasting longer than the window ages the entry out and the Stop
+ * writer reports 'completed' while the subagent still runs. 60 min covers
+ * realistic tool calls. A lost SubagentStop (known unreliable,
+ * anthropics/claude-code#27755) is still released by the renderer's
+ * STOP_FALLBACK_MS backstop (10 min, = STOP_INFLIGHT_TRUST_MS), so a stale
+ * entry never wedges a session forever. Note the repeat delay: until the
+ * entry ages out (up to this window) every subsequent genuine Stop still
+ * resolves to 'working'; each of those is released by the same 10-min
+ * backstop.
  *
  * Only reached on the FALLBACK branch of stop_status_writer.py — a Stop whose
  * `background_tasks` is empty or absent.
  */
-export const STOP_STALE_MS = STOP_INFLIGHT_TRUST_MS;
+export const STOP_STALE_MS = 60 * 60 * 1000;
 
 /**
  * Ensure the shared Python helper scripts exist in SCRIPT_DIR.
@@ -62,6 +70,7 @@ status=sys.argv[2]
 sid=os.environ.get(sys.argv[3],'')
 status_dir=sys.argv[4]
 if sid:
+    os.makedirs(status_dir,exist_ok=True)
     with open(os.path.join(status_dir,sid+'.status'),'w') as f:
         f.write(event+':'+status)
 `);
@@ -96,14 +105,12 @@ if sid:
   // The registry is also the whole answer on older CLIs, where the key is
   // absent entirely.
   //
-  // argv: [1]=session-id env var, [2]=status_dir, [3]=stale_ms, [4]=marker.
+  // argv: [1]=session-id env var, [2]=status_dir (the marker is appended
+  // last for isIdeHook recognition; the writer never reads it).
   installEventScript('stop_status_writer.py', `import sys,os,json,time
 ${STDIN_UTF8_GUARD}sid=os.environ.get(sys.argv[1],'')
 status_dir=sys.argv[2]
-try:
-    stale_ms=int(sys.argv[3])
-except:
-    stale_ms=600000
+stale_ms=${STOP_STALE_MS}
 if not sid:
     sys.exit(0)
 d={}
@@ -157,7 +164,16 @@ if not inflight:
             c=json.load(f)
         ids=c.get('ids')
         if isinstance(ids,dict):
-            inflight=any(now-int(v)<stale_ms for v in ids.values())
+            # Per-entry coercion: one non-numeric or null timestamp must not
+            # sink the whole scan into the except branch (which reads idle and
+            # could fire a false completion); bad entries are skipped, valid
+            # ones still count.
+            for v in ids.values():
+                try: ms=int(v)
+                except: continue
+                if now-ms<stale_ms:
+                    inflight=True
+                    break
         else:
             inflight=int(c.get('n',0))>0 and now-int(c.get('t',0))<stale_ms
     except:
@@ -181,8 +197,15 @@ if isinstance(bt,list) and not force_working:
         with open(bp+'.tmp','w') as f:
             f.write(out)
         os.replace(bp+'.tmp',bp)
-with open(os.path.join(status_dir,sid+'.status'),'w') as f:
+# OPEN-112: atomic like the .background write above. A plain truncate-then-write
+# lets a coarse-mtime reader sample the empty intermediate and drop the
+# transition forever (the same hazard statusCmd's POSIX branch documents);
+# os.replace stamps the final mtime in one atomic step. The .status.tmp suffix
+# keeps the watcher off the temp name.
+sp=os.path.join(status_dir,sid+'.status')
+with open(sp+'.tmp','w') as f:
     f.write('Stop:'+status)
+os.replace(sp+'.tmp',sp)
 `);
 
   // session_id_capture.py — captures session_id from JSON stdin
@@ -252,11 +275,11 @@ export function statusCmd(
     // Pinned interpreter, like every other generator: bare `python` is the
     // Store stub on many machines, and on `py -3`-only boxes it fails —
     // silently killing every event:status hook (tabs never show working).
-    // NOTE: PowerShell's Set-Content in status_writer.py is truncate-then-write
-    // like the old POSIX branch, and has no cheap atomic rename from a shell
-    // one-liner; the Python writer is left as-is because NTFS mtime is 100 ns,
-    // far below the 2 s poll cadence, so the lost-update window below is a
-    // POSIX (coarse-mtime tmpfs/HFS+) hazard.
+    // NOTE: status_writer.py is plain truncate-then-write (open 'w', no
+    // atomic rename) — the POSIX branch below is the only atomic one. NTFS
+    // mtime resolution is 100 ns, far below the 2 s poll cadence, so the
+    // lost-update window is a POSIX (coarse-mtime tmpfs/HFS+) hazard, not an
+    // NTFS one.
     return `${pyUtf8Cmd()} "${py}" "${event}" "${status}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
   }
   // Write to a temp name, then rename into place. `>` truncates the target
@@ -298,7 +321,14 @@ export function stopStatusCmd(
 ): string {
   const py = path.join(SCRIPT_DIR, 'stop_status_writer.py').replace(/\\/g, '/');
   const dir = STATUS_DIR.replace(/\\/g, '/');
-  return `${pyUtf8Cmd()} "${py}" "${sessionIdVar}" "${dir}" "${STOP_STALE_MS}" "${hookMarker}"`;
+  // The staleness window is baked into the script BODY, not passed via argv:
+  // the script channel cannot diverge from the command shape and survives a
+  // skipped or failed settings.json rewrite (a probe failure returns early
+  // before installHookScripts, and settings.json may be EACCES). The
+  // boot-time installHooksOnly (settings-guard) refreshes both the command
+  // and the script anyway, so the window still reaches existing installs.
+  // The marker stays the last quoted argv so isIdeHook recognizes it.
+  return `${pyUtf8Cmd()} "${py}" "${sessionIdVar}" "${dir}" "${hookMarker}"`;
 }
 
 /**
@@ -340,20 +370,13 @@ export function installEventScript(scriptName: string, pythonCode: string): void
 /**
  * Return a hook command that invokes a pre-installed Python event script.
  * The script must already exist in SCRIPT_DIR — call `installEventScript`
- * first.
+ * first. Scripts always read from stdin when invoked by CLI hooks; nothing
+ * extra needs piping.
  *
  * @param scriptName Unique name for the .py file
- * @param _pythonCode Unused; retained for call-site compatibility
  * @param hookMarker The marker string to identify IDE hooks
- * @param _pipeStdin Unused; scripts always read from stdin when invoked by
- *   Claude Code hooks
  */
-export function wrapPythonHookCmd(
-  scriptName: string,
-  _pythonCode: string,
-  hookMarker: string,
-  _pipeStdin = true,
-): string {
+export function wrapPythonHookCmd(scriptName: string, hookMarker: string): string {
   const pyCmd = path.join(SCRIPT_DIR, scriptName).replace(/\\/g, '/');
   return `${pyUtf8Cmd()} "${pyCmd}" "${hookMarker}"`;
 }

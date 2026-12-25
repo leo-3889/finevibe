@@ -24,7 +24,6 @@ const fakeMeta: CliProviderMeta = {
     costTracking: false,
     contextWindow: false,
     hookStatus: false,
-    configReading: false,
     shiftEnterNewline: false,
     pendingPromptTrigger: 'session-start',
     systemPromptInjection: false,

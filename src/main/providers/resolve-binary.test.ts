@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as path from 'path';
 
 const mockExecSync = vi.fn();
+const mockExecFileSync = vi.fn();
 const mockExecFile = vi.fn();
 
 vi.mock('child_process', () => {
@@ -19,6 +20,8 @@ vi.mock('child_process', () => {
   });
   return {
     execSync: (...args: unknown[]) => mockExecSync(...args),
+    // The sync PATH probe (`where`/`which`) runs shell-free via execFileSync.
+    execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
     // PA-01 async probes and the row-17 spawn-lane probes go through promisify(execFile).
     execFile,
   };
@@ -76,6 +79,7 @@ beforeEach(() => {
   _resetNpmPrefixMemoForTesting();
   mockStatSync.mockImplementation(() => { throw new Error('ENOENT'); });
   mockExecSync.mockImplementation(() => { throw new Error('not found'); });
+  mockExecFileSync.mockImplementation(() => { throw new Error('not found'); });
   mockExecFile.mockImplementation(() => { throw new Error('not found'); });
   mockStatAsync.mockImplementation(() => Promise.reject(new Error('ENOENT')));
   mockReadFile.mockImplementation(() => Promise.reject(new Error('ENOENT')));
@@ -186,7 +190,7 @@ describe('resolveBinary (Windows)', () => {
   it('re-resolves when the cached binary disappears', () => {
     // statSync default: everything ENOENT, including the cached path.
     const cache = { path: 'C:\\cached\\claude.cmd', pathEnv: MOCKED_PATH };
-    mockExecSync.mockImplementation((cmd: string) => {
+    mockExecFileSync.mockImplementation((cmd: string) => {
       if (typeof cmd === 'string' && cmd.startsWith('where')) return 'C:\\bin\\claude.cmd\n';
       throw new Error('not found');
     });
@@ -217,7 +221,7 @@ describe('resolveBinary (Windows)', () => {
       if (String(p) === scoopPath) return fileStat;
       throw new Error('ENOENT');
     });
-    mockExecSync.mockImplementation((cmd: string) => {
+    mockExecFileSync.mockImplementation((cmd: string) => {
       if (typeof cmd === 'string' && cmd.startsWith('where')) return 'D:\\tools\\claude.cmd\n';
       throw new Error('not found');
     });
@@ -263,53 +267,57 @@ describe('validateBinaryExists (Windows)', () => {
 
   it('caches positive results: the second call spawns no probes', () => {
     // Resolve via `where` (subprocess) so the probe count is meaningful.
-    mockExecSync.mockImplementation((cmd: string) => {
+    mockExecFileSync.mockImplementation((cmd: string) => {
       if (typeof cmd === 'string' && cmd.startsWith('where')) return 'C:\\bin\\claude.cmd\n';
       throw new Error('not found');
     });
 
     expect(validateBinaryExists('claude')).toBe(true);
-    const probesAfterFirst = mockExecSync.mock.calls.length;
+    const probeCount = () => mockExecSync.mock.calls.length + mockExecFileSync.mock.calls.length;
+    const probesAfterFirst = probeCount();
     expect(probesAfterFirst).toBeGreaterThan(0);
 
     // Any probe on a cache hit throws: bin dirs, nvm, which and npm prefix
     // must all stay untouched on the second call (audit P3-5).
     mockExecSync.mockImplementation(() => { throw new Error('SUBPROCESS ON CACHE HIT'); });
+    mockExecFileSync.mockImplementation(() => { throw new Error('SUBPROCESS ON CACHE HIT'); });
     mockStatSync.mockImplementation(() => { throw new Error('FS PROBE ON CACHE HIT'); });
 
     expect(validateBinaryExists('claude')).toBe(true);
-    expect(mockExecSync).toHaveBeenCalledTimes(probesAfterFirst);
+    expect(probeCount()).toBe(probesAfterFirst);
   });
 
   it('caches negative results for the TTL and re-probes after it expires', () => {
     vi.useFakeTimers();
+    const probeCount = () => mockExecSync.mock.calls.length + mockExecFileSync.mock.calls.length;
     try {
       expect(validateBinaryExists('claude')).toBe(false);
-      const probesAfterFirst = mockExecSync.mock.calls.length;
+      const probesAfterFirst = probeCount();
       expect(probesAfterFirst).toBeGreaterThan(0);
 
       expect(validateBinaryExists('claude')).toBe(false);
-      expect(mockExecSync).toHaveBeenCalledTimes(probesAfterFirst);
+      expect(probeCount()).toBe(probesAfterFirst);
 
       vi.setSystemTime(Date.now() + 31_000);
       expect(validateBinaryExists('claude')).toBe(false);
-      expect(mockExecSync.mock.calls.length).toBeGreaterThan(probesAfterFirst);
+      expect(probeCount()).toBeGreaterThan(probesAfterFirst);
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('invalidateBinaryCache clears the entry for one binary', () => {
+    const probeCount = () => mockExecSync.mock.calls.length + mockExecFileSync.mock.calls.length;
     expect(validateBinaryExists('claude')).toBe(false);
-    const probesAfterFirst = mockExecSync.mock.calls.length;
+    const probesAfterFirst = probeCount();
 
     invalidateBinaryCache('gemini');
     expect(validateBinaryExists('claude')).toBe(false);
-    expect(mockExecSync).toHaveBeenCalledTimes(probesAfterFirst);
+    expect(probeCount()).toBe(probesAfterFirst);
 
     invalidateBinaryCache('claude');
     expect(validateBinaryExists('claude')).toBe(false);
-    expect(mockExecSync.mock.calls.length).toBeGreaterThan(probesAfterFirst);
+    expect(probeCount()).toBeGreaterThan(probesAfterFirst);
   });
 });
 
@@ -435,6 +443,50 @@ describe('validateBinaryExistsAsync — PA-01 cross-launch disk cache', () => {
     expect(persisted.claude).toMatchObject({ exists: false });
   });
 
+  describe('npm prefix', () => {
+    const npmCalls = () => mockExecFile.mock.calls.filter((c) => String(c[0]) === 'npm').length;
+    const seedPrefix = (checkedAt: number, pathEnv = MOCKED_PATH) => {
+      const entry = { exists: true, path: 'D:\\npm-prefix', mtimeMs: null, pathEnv, checkedAt };
+      mockReadFile.mockImplementation((p) => (String(p) === CACHE_FILE
+        ? Promise.resolve(JSON.stringify({ 'npm prefix -g': entry }) as unknown as never)
+        : Promise.reject(new Error('ENOENT'))));
+    };
+    beforeEach(() => {
+      mockExecFile.mockImplementation((...args: unknown[]) => {
+        const cb = args[args.length - 1] as (err: unknown, stdout?: string) => void;
+        if (args[0] === 'npm') setTimeout(() => cb(null, 'D:\\npm-prefix\n'), 5);
+        else cb(new Error('not found'));
+      });
+    });
+
+    it('starts npm once for several missing CLIs and remembers the answer on disk', async () => {
+      await Promise.all(['claude', 'gemini', 'codex'].map(validateBinaryExistsAsync));
+      expect(npmCalls()).toBe(1);
+      await flushAsync();
+      const persisted = JSON.parse(String(mockWriteFile.mock.calls.at(-1)![1]));
+      expect(persisted['npm prefix -g']).toMatchObject({ path: 'D:\\npm-prefix', pathEnv: MOCKED_PATH });
+    });
+
+    it('uses the remembered prefix without starting npm, and still looks inside it', async () => {
+      seedPrefix(Date.now() - 60_000);
+      const shim = path.join('D:\\npm-prefix', 'gemini.cmd');
+      mockStatAsync.mockImplementation((p) => (String(p) === shim
+        ? Promise.resolve({ mtimeMs: 1, isFile: () => true } as never)
+        : Promise.reject(new Error('ENOENT'))));
+      await expect(validateBinaryExistsAsync('gemini')).resolves.toBe(true);
+      expect(npmCalls()).toBe(0);
+    });
+
+    it.each([
+      ['older than a day', () => seedPrefix(Date.now() - 25 * 60 * 60 * 1000)],
+      ['from another PATH', () => seedPrefix(Date.now(), 'D:\\other')],
+    ])('asks npm again when the entry is %s', async (_name, seed) => {
+      seed();
+      await expect(validateBinaryExistsAsync('gemini')).resolves.toBe(false);
+      expect(npmCalls()).toBe(1);
+    });
+  });
+
   it('boot-time invalidation before the first probe must not wipe the cache file', async () => {
     // registry.initProviders → invalidateAvailabilityCache lands on
     // invalidateBinaryCache() BEFORE any probe loaded the file. Clearing an
@@ -466,7 +518,7 @@ describe('resolveBinaryAsync (Windows)', () => {
   /** Answer `where <name>` with a path; every other spawn fails. */
   const answerWhere = (resolved: string) => {
     mockExecFile.mockImplementation(((
-      cmd: string, args: readonly string[], _opts: unknown,
+      cmd: string, _args: readonly string[], _opts: unknown,
       cb: (err: unknown, stdout?: string) => void,
     ) => {
       if (cmd === 'where') cb(null, `${resolved}\r\n`);

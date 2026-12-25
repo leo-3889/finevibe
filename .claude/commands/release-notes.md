@@ -20,8 +20,10 @@ for a local/manual cut and for backfilling a version the workflow did not annota
 ## Instructions
 
 1. **Determine the target version:**
-   - If an argument was provided (e.g., `v0.3.0`), use that as the version. Strip any leading `v` for display but use the `v`-prefixed form for tags.
-   - If no argument was provided, read the version from `package.json` and prefix it with `v` for the tag name.
+   - If an argument was provided (e.g., `v0.3.0`), use that as the version. Strip any leading `v` for display
+     but use the `v`-prefixed form for tags.
+   - If no argument was provided, read the version from `package.json` and prefix it with `v` for the tag
+     name.
 
 2. **Find the previous version tag:**
    - Run `git tag --list 'v*' --sort=-version:refname` to list all version tags sorted descending.

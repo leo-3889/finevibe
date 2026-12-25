@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { getGitFiles, getGitDiff, checkoutGitBranch, createGitBranch, gitDiscardFile } from './git-status';
+import { getGitFiles, getGitDiff, checkoutGitBranch, createGitBranch, gitDiscardFile, gitStageFile, gitUnstageFile } from './git-status';
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -59,6 +59,45 @@ describe('getGitFiles (real repository)', { timeout: REAL_REPO_TIMEOUT }, () => 
     const diff = await getGitDiff(repoDir, 'c d.txt', 'staged');
     expect(diff).toContain('c d.txt');
     expect(diff).not.toContain('(no diff available)');
+  });
+});
+
+// OPEN-250: git reads a pathspec as a pattern, so `[id].tsx` (a normal Next.js
+// route file) also matched `i.tsx` and discarding one reverted the other.
+describe('file names that look like patterns (real repository)', { timeout: REAL_REPO_TIMEOUT }, () => {
+  let repoDir: string;
+  const read = (name: string) => fs.readFileSync(path.join(repoDir, name), 'utf-8');
+
+  beforeEach(async () => {
+    repoDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'git-literal-real-')));
+    await git(repoDir, ['init', '-q']);
+    await git(repoDir, ['config', 'user.email', 'test@example.com']);
+    await git(repoDir, ['config', 'user.name', 'Test']);
+    await git(repoDir, ['config', 'core.autocrlf', 'false']);
+    for (const name of ['[id].tsx', 'i.tsx']) fs.writeFileSync(path.join(repoDir, name), 'old\n');
+    await git(repoDir, ['add', '.']);
+    await git(repoDir, ['commit', '-qm', 'init']);
+    for (const name of ['[id].tsx', 'i.tsx']) fs.writeFileSync(path.join(repoDir, name), `new ${name}\n`);
+  });
+
+  afterEach(async () => {
+    await fs.promises.rm(repoDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  it('discards only the named file', async () => {
+    await gitDiscardFile(repoDir, '[id].tsx', 'working');
+    expect(read('[id].tsx')).toBe('old\n');
+    expect(read('i.tsx')).toBe('new i.tsx\n');
+  });
+
+  it('diffs, stages and unstages only the named file', async () => {
+    expect(await getGitDiff(repoDir, '[id].tsx', 'working')).not.toContain('new i.tsx');
+    await gitStageFile(repoDir, '[id].tsx');
+    const staged = async () => (await getGitFiles(repoDir)).filter((f) => f.area === 'staged').map((f) => f.path);
+    expect(await staged()).toEqual(['[id].tsx']);
+    await gitStageFile(repoDir, 'i.tsx');
+    await gitUnstageFile(repoDir, '[id].tsx');
+    expect(await staged()).toEqual(['i.tsx']);
   });
 });
 

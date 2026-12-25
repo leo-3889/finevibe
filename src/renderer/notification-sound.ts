@@ -53,7 +53,9 @@ export function initNotificationSound(): void {
     const prev = previousStatus.get(sessionId);
     previousStatus.set(sessionId, status);
 
-    // Don't notify for the session the user is currently looking at
+    // No chime for the active tab of the active project. This is not a focus check:
+    // the active tab stays silent while the window is in the background, and another
+    // visible split pane still chimes.
     const activeId = appState.activeProject?.activeSessionId;
     if (prev === 'working' && (status === 'waiting' || status === 'completed' || status === 'input') && appState.preferences.soundOnSessionWaiting && sessionId !== activeId) {
       const now = Date.now();

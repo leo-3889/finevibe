@@ -1,6 +1,6 @@
 {
   "name": "finevibe",
-  "version": "4.0.1",
+  "version": "4.1.0",
   "description": "A terminal-centric IDE for AI-powered CLI tools, built on Electron",
   "author": {
     "name": "leo-3889",
@@ -43,7 +43,7 @@
   },
   "main": "./dist/main/main/main.js",
   "scripts": {
-    "docs:check": "node dev/audit/pointer-check.js docs",
+    "docs:check": "node dev/audit/pointer-check.js docs && node dev/audit/docs-manifest.js --check",
     "build": "npm run build:core && npm run build:renderer && npm run copy-assets",
     "build:core": "tsc -p tsconfig.main.json && tsc -p tsconfig.preload.json",
     "build:renderer": "node scripts/build-renderer.mjs",
@@ -55,20 +55,22 @@
     "predev": "node scripts/require-built.js",
     "dev": "npm run build:core && npm run dev:renderer && npm run copy-assets && electron .",
     "postinstall": "node -e \"try{require('electron-builder/package.json');require('child_process').execSync('electron-builder install-app-deps',{stdio:'inherit'})}catch(e){console.warn('postinstall: electron-builder install-app-deps skipped/failed:',e.message)}\"",
-    "pack": "npm run build && npm run icons && electron-builder --dir",
-    "dist": "npm run build && npm run icons && electron-builder",
+    "pack": "npm run test:gates && npm run build && npm run icons && electron-builder --dir",
+    "dist": "npm run test:gates && npm run build && npm run icons && electron-builder",
     "win:stamp": "node scripts/edit-win-exe.mjs",
     "win:verify": "node scripts/verify-win-exe.mjs",
     "win:verify:native": "node scripts/verify-win-exe.mjs out/win-unpacked",
     "win:verify:setup": "node -e \"const {readdirSync}=require('fs'),{execFileSync}=require('child_process');const names=readdirSync('out').filter(n=>/^FineVibe-Setup-.*\\.exe$/.test(n));if(!names.length){console.error('no FineVibe-Setup-*.exe in out/ - the nsis leg produced nothing');process.exit(1)}for(const n of names)execFileSync(process.execPath,['scripts/verify-win-exe.mjs','out/'+n],{stdio:'inherit'})\"",
-    "dist:win:local": "node scripts/clean-win-artifacts.mjs && npm run build && npm run icons && npx electron-builder --win dir --x64 --publish never --config.npmRebuild=false --config.win.signAndEditExecutable=false && npm run win:verify:native && npm run win:stamp && npm run win:verify && npx electron-builder --win nsis zip --prepackaged out/win-unpacked --x64 --publish never --config.npmRebuild=false --config.win.signAndEditExecutable=false && npm run win:verify:setup && node -e \"require('fs').rmSync('out/win-unpacked',{recursive:true,force:true})\"",
+    "dist:win:local": "npm run test:gates && node scripts/clean-win-artifacts.mjs && npm run build && npm run icons && npx electron-builder --win dir --x64 --publish never --config.npmRebuild=false --config.win.signAndEditExecutable=false && npm run win:verify:native && npm run win:stamp && npm run win:verify && npx electron-builder --win nsis zip --prepackaged out/win-unpacked --x64 --publish never --config.npmRebuild=false --config.win.signAndEditExecutable=false && npm run win:verify:setup && node -e \"require('fs').rmSync('out/win-unpacked',{recursive:true,force:true})\"",
     "clean": "node -e \"const fs=require('fs');for(const p of ['dist','out','coverage'])fs.rmSync(p,{recursive:true,force:true});for(const f of fs.readdirSync('.').filter(f=>f.endsWith('.tsbuildinfo')))fs.rmSync(f)\"",
     "clean:caches": "node scripts/clean-caches.js",
     "prepare": "git config core.hooksPath .githooks || true",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "typecheck": "tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.main-tests.json"
+    "typecheck": "tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.main-tests.json && tsc -p tsconfig.e2e.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
+    "test:gates": "npm run docs:check && npm run typecheck && npm run test:coverage",
+    "test:e2e:docker": "node scripts/e2e/run-docker.mjs"
   },
   "build": {
     "appId": "com.finevibe.app",
@@ -114,13 +116,34 @@
         "deb"
       ],
       "category": "Development",
-      "icon": "build/icons"
+      "icon": "build/icons",
+      "extraFiles": [
+        {
+          "from": "scripts/linux/AppRun",
+          "to": "AppRun"
+        }
+      ]
+    },
+    "toolsets": {
+      "appimage": "1.0.2"
     },
     "deb": {
       "publish": null,
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0",
+        "libgbm1",
+        "libasound2t64 | libasound2"
+      ],
       "recommends": [
-        "libsecret-tools",
-        "libasound2t64"
+        "libsecret-tools"
       ]
     },
     "win": {
@@ -149,9 +172,7 @@
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
-    "@types/dompurify": "^3.0.5",
     "@types/picomatch": "^4.0.2",
-    "@types/ssh2": "^1.15.6",
     "@vitest/coverage-v8": "^4.1.0",
     "electron": "^41.0.0",
     "electron-builder": "^26.8.1",
@@ -174,11 +195,9 @@
     "chokidar": "^5.0.0",
     "dompurify": "^3.3.3",
     "electron-updater": "^6.8.3",
-    "gridstack": "^12.6.0",
     "jszip": "^3.10.2",
     "marked": "^17.0.5",
     "node-pty": "^1.1.0",
-    "picomatch": "^4.0.3",
-    "ssh2": "^1.17.0"
+    "picomatch": "^4.0.3"
   }
 }

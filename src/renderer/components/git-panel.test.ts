@@ -9,6 +9,7 @@ vi.mock('../git-status.js', () => ({
   onChange: vi.fn(),
   gitChangeCount: vi.fn(),
   gitStatusErrored: vi.fn(),
+  gitMissing: vi.fn(),
   getActiveGitPath: vi.fn(),
   getWorktrees: vi.fn(),
   setActiveWorktree: vi.fn(),
@@ -29,6 +30,7 @@ import {
   onChange as onGitStatusChange,
   gitChangeCount,
   gitStatusErrored,
+  gitMissing,
   getActiveGitPath,
   getWorktrees,
 } from '../git-status.js';
@@ -96,6 +98,7 @@ beforeEach(() => {
   setActiveProject('p1');
   vi.mocked(gitChangeCount).mockReturnValue(2);
   vi.mocked(gitStatusErrored).mockReturnValue(false);
+  vi.mocked(gitMissing).mockReturnValue(false);
   vi.mocked(getActiveGitPath).mockReturnValue('/repo');
   vi.mocked(getWorktrees).mockReturnValue(null);
 });
@@ -187,7 +190,7 @@ describe('git-panel mount/refresh loads — cold-load vs refresh', () => {
     fireGitStatusChange({ staged: 1, modified: 1, untracked: 0, conflicted: 0 });
     failed.reject(new Error('git failed'));
     await failed.promise.catch(() => undefined);
-    expect(container.querySelector('.git-panel-body')!.textContent).toBe('');
+    expect(container.querySelector('.git-panel-body')!.textContent).toContain('Could not list');
 
     // The subsequent same-path refresh is therefore cold again — loader shows.
     const d = deferred<GitFileEntry[]>();
@@ -257,6 +260,24 @@ describe('git-panel load generation — stale response guard', () => {
     // The detached node keeps its loader; the abandoned response never painted.
     expect(hasLoader(mount)).toBe(true);
     expect(mount.textContent).not.toContain('a.ts');
+  });
+});
+
+describe('git-panel — says why there is no list', () => {
+  it('git was not found', () => {
+    vi.mocked(gitChangeCount).mockReturnValue(null);
+    vi.mocked(gitMissing).mockReturnValue(true);
+    const container = makeContainer();
+    mountGitPanel(project, container);
+    expect(container.textContent).toContain('Git was not found');
+  });
+
+  it('the list request failed', async () => {
+    const { container, reject, promise } = mountLoading();
+    reject(new Error('cut off'));
+    await promise.catch(() => {});
+    await Promise.resolve();
+    expect(container.textContent).toContain('Could not list the changes');
   });
 });
 

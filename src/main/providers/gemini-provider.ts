@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import type { CliProvider, TranscriptDiscovery } from './provider';
 import type { CliProviderMeta, ProviderConfig, SettingsValidationResult } from '../../shared/types';
-import { tokenizeArgs } from '../../shared/launch-args';
+import { promptArg, tokenizeArgs } from '../../shared/launch-args';
 import { getFullPath } from '../pty-manager';
 import { resolveBinary, resolveBinaryAsync, validateBinaryExists, validateBinaryExistsAsync } from './resolve-binary';
 import { getGeminiConfig } from '../gemini-config';
@@ -86,7 +86,7 @@ export class GeminiProvider implements CliProvider {
       costTracking: false,
       contextWindow: false,
       hookStatus: true,
-      configReading: true,
+      mcpWritable: false,
       shiftEnterNewline: false,
       pendingPromptTrigger: 'startup-arg',
       planModeArg: '--approval-mode=plan',
@@ -139,7 +139,7 @@ export class GeminiProvider implements CliProvider {
     // browser-tab / team / Restart Session prompt delivered to a dormant
     // session (the shape copilot-provider.ts:81-90 documents for the same case).
     if (opts.initialPrompt) {
-      args.push('-i', opts.initialPrompt);
+      args.push('-i', promptArg(opts.initialPrompt));
     }
     return args;
   }

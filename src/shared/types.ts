@@ -20,11 +20,11 @@ export type Locale = 'en' | 'zh-CN';
 
 /**
  * The session statuses a provider can report through the `.status` channel.
- * `idle` and `stopped` are renderer-only and never cross the channel. `idle` is
- * not "PTY exited": PTY exit removes the session record, and no production path
- * calls setIdle.
+ * `ready` = the CLI is up and nothing has been asked of it yet; `waiting` = a
+ * turn stopped early (an error, an interrupt). `stopped` is renderer-only: no
+ * live session record. It never crosses the channel.
  */
-export type CliSessionStatus = 'working' | 'waiting' | 'completed' | 'input';
+export type CliSessionStatus = 'ready' | 'working' | 'waiting' | 'completed' | 'input';
 
 export interface CliProviderCapabilities {
   sessionResume: boolean;
@@ -39,7 +39,12 @@ export interface CliProviderCapabilities {
    * project instead.
    */
   hookScope?: 'user' | 'project';
-  configReading: boolean;
+  /**
+   * The provider's MCP config has a writable path allowlist FineVibe can
+   * write to (`addMcpServer`). False/absent means the Provider Tools UI shows
+   * no add control for that tool.
+   */
+  mcpWritable?: boolean;
   shiftEnterNewline: boolean;
   pendingPromptTrigger: PendingPromptTrigger;
   planModeArg?: string;
@@ -55,7 +60,7 @@ export interface CliProviderCapabilities {
   selfTitles: boolean;
   /**
    * The CLI has no hooks to report status, so the main process polls its
-   * on-disk transcript and derives a status (working/completed/idle),
+   * on-disk transcript and derives a status (ready/working/waiting/completed),
    * mirroring it into the same `.status` channel Claude's hooks push to.
    * Mutually exclusive with hookStatus: a provider is one or the other.
    */
@@ -91,7 +96,18 @@ export interface McpServer { name: string; url: string; status: string; scope: '
 export interface Agent { name: string; model: string; category: 'plugin' | 'built-in'; scope: 'user' | 'project'; filePath: string }
 export interface Skill { name: string; description: string; scope: 'user' | 'project'; filePath: string }
 export interface Command { name: string; description: string; scope: 'user' | 'project'; filePath: string }
-export interface ProviderConfig { mcpServers: McpServer[]; agents: Agent[]; skills: Skill[]; commands: Command[] }
+export type ProviderConfigSection = 'mcpServers' | 'agents' | 'skills' | 'commands';
+export interface ProviderConfig {
+  mcpServers: McpServer[];
+  agents: Agent[];
+  skills: Skill[];
+  commands: Command[];
+  /**
+   * OPEN-80: sections this provider's config reader cannot see. Their empty
+   * arrays mean "not read", not "none configured"; absent = every section read.
+   */
+  unreadSections?: ProviderConfigSection[];
+}
 export type ClaudeConfig = ProviderConfig;
 
 // --- Cost / Context (shared with renderer modules) ---
@@ -121,7 +137,6 @@ type SessionType =
   | 'file-reader'
   | 'remote-terminal'
   | 'browser-tab'
-  | 'project-tab'
   | 'kanban'
   | 'team';
 
@@ -418,6 +433,23 @@ export interface LeadReviewNote {
   createdAt: number;
 }
 
+/**
+ * A sidebar grouping of projects. Virtual only: it never names a filesystem
+ * folder and nothing outside the sidebar reads it. Folders own their ordered
+ * member ids; a folder with no live member is deleted by AppState's mutations.
+ */
+export interface ProjectFolder {
+  id: string;
+  name: string;
+  /** Ordered member project ids (a project belongs to at most one folder). */
+  projectIds: string[];
+  /** Sidebar collapse state; absent = expanded. */
+  collapsed?: boolean;
+  /** The top-level, non-favorited project this folder is shown right below;
+   * absent = above all of them (`renderer/project-order.ts`). */
+  afterProjectId?: string;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -437,13 +469,15 @@ export interface ProjectRecord {
   defaultProvider?: ProviderId;
   /** Default profile applied to new sessions in this project (overridden per-session). */
   defaultProfileId?: string;
+  /**
+   * Default team persona for new sessions in this project (team member id).
+   * Absent = off. Only honored while the member matches the project's coding
+   * tool; a dangling or incompatible id resolves to no default.
+   */
+  defaultPersonaId?: string;
   defaultEnv?: string;
   terminalPanelOpen?: boolean;
   terminalPanelHeight?: number;
-  readiness?: ReadinessResult;
-  readinessHistory?: ReadinessSnapshot[];
-  overviewLayout?: OverviewLayout;
-  githubLastSeen?: Record<string, string>;
   /** Hover-to-group tab clusters; absent on projects that never grouped anything (no migration needed). */
   tabGroups?: TabGroupRecord[];
   /** Sidebar favorite: sorts above non-favorited projects. Absent = not
@@ -467,66 +501,6 @@ export interface ImportableLegacyProject {
   sessions: number;
 }
 
-// --- Overview Widgets ---
-
-export type OverviewWidgetType =
-  | 'readiness'
-  | 'provider-tools'
-  | 'github-prs'
-  | 'github-issues'
-  | 'team'
-  | 'kanban'
-  | 'sessions'
-  | 'favorite-sessions'
-  | 'usage-stats'
-  | 'top-files-by-tokens';
-
-export interface OverviewWidget {
-  id: string;
-  type: OverviewWidgetType;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  config?: Record<string, unknown>;
-}
-
-export interface OverviewLayout {
-  gridVersion: 1;
-  widgets: OverviewWidget[];
-}
-
-// --- GitHub ---
-
-export interface GithubItem {
-  number: number;
-  title: string;
-  state: 'open' | 'closed';
-  user: { login: string; avatar_url: string } | null;
-  html_url: string;
-  created_at: string;
-  updated_at: string;
-  closed_at: string | null;
-  /** Present on issues that are PRs (Issues API includes PRs); absent on real issues. */
-  pull_request?: { url: string };
-  /** Optional PR-only fields populated when fetching from /pulls. */
-  draft?: boolean;
-  merged_at?: string | null;
-  comments?: number;
-  labels?: { name: string; color: string }[];
-}
-
-export interface GithubFetchResult {
-  ok: boolean;
-  items?: GithubItem[];
-  error?: string;
-}
-
-export interface GithubRepo {
-  owner: string;
-  repo: string;
-}
-
 /** Which sidebar sections the user has enabled in the Appearance preferences. */
 export interface SidebarViews {
   gitPanel: boolean;
@@ -547,7 +521,7 @@ export interface ActiveSessionStatuses {
   waiting: boolean;
   input: boolean;
   completed: boolean;
-  idle: boolean;
+  ready: boolean;
   stopped: boolean;
 }
 
@@ -615,7 +589,6 @@ export interface Preferences {
   showUsageLimits?: boolean;
   keybindings?: Record<string, string>;
   theme?: 'dark' | 'light';
-  readinessExcludedProviders?: ProviderId[];
   sidebarViews?: SidebarViews;
   activeSessionStatuses?: ActiveSessionStatuses;
   boardCardMetrics?: boolean;
@@ -724,6 +697,11 @@ export interface WindowBounds {
 export interface PersistedState {
   version: 1;
   projects: ProjectRecord[];
+  /** Sidebar project folders; optional at the persistence boundary like
+   * `preferences` (a file predating the field loads unchanged, and
+   * `hydrateLoadedState` prunes dangling ids, duplicates and empty folders).
+   * Absent = no folders, so an empty list is deleted rather than saved. */
+  projectFolders?: ProjectFolder[];
   activeProjectId: string | null;
   /** Optional at the persistence boundary: a `version: 1` file predating
    * this field (peer share, hand-edit, downgrade) parses verbatim, so every
@@ -745,53 +723,6 @@ export interface PersistedState {
   team?: TeamData;
   /** Global, provider-scoped CLI profiles (e.g. Claude work/personal config dirs). */
   profiles?: Profile[];
-}
-
-// --- AI Readiness ---
-
-export type ReadinessCheckStatus = 'pass' | 'fail' | 'warning';
-
-export type ReadinessEffort = 'low' | 'medium' | 'high';
-
-export interface ReadinessCheck {
-  id: string;
-  name: string;
-  status: ReadinessCheckStatus;
-  description: string;
-  score: number;
-  maxScore: number;
-  fixPrompt?: string;
-  providerIds?: ProviderId[];
-  effort?: ReadinessEffort;
-  impact?: number;
-  rationale?: string;
-  /**
-   * Advisory row: shown and filterable like any other check, but excluded from the category
-   * score and from quick-win ranking. Used where a single project can produce an unbounded
-   * number of rows (one per nested instruction file), which would otherwise let file count
-   * dominate a weighted category.
-   */
-  informational?: boolean;
-}
-
-export interface ReadinessCategory {
-  id: string;
-  name: string;
-  weight: number;
-  score: number;
-  checks: ReadinessCheck[];
-}
-
-export interface ReadinessResult {
-  overallScore: number;
-  categories: ReadinessCategory[];
-  scannedAt: string;
-}
-
-export interface ReadinessSnapshot {
-  timestamp: string;
-  overallScore: number;
-  categoryScores: Record<string, number>;
 }
 
 // --- Cost / Context ---
@@ -941,36 +872,6 @@ export interface McpResult {
   error?: string;
 }
 
-// --- Usage Stats ---
-
-interface StatsDailyActivity {
-  date: string;
-  messageCount: number;
-  sessionCount: number;
-  toolCallCount: number;
-}
-
-interface StatsModelUsage {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadInputTokens: number;
-  cacheCreationInputTokens: number;
-  webSearchRequests: number;
-}
-
-export interface StatsCache {
-  version: number;
-  lastComputedDate: string;
-  dailyActivity: StatsDailyActivity[];
-  dailyModelTokens: { date: string; tokensByModel: Record<string, number> }[];
-  modelUsage: Record<string, StatsModelUsage>;
-  totalSessions: number;
-  totalMessages: number;
-  longestSession: { sessionId: string; duration: number; messageCount: number; timestamp: string };
-  firstSessionDate: string;
-  hourCounts: Record<string, number>;
-}
-
 // --- Filesystem IPC ---
 
 /** A single filesystem change emitted by the directory watcher (chokidar-backed). */
@@ -990,16 +891,6 @@ export type ReadFileResult =
 
 export type FileStatResult =
   | { ok: true; size: number; mtimeMs: number }
-  | { ok: false };
-
-export interface TopFile {
-  path: string;
-  tokens: number;
-  size: number;
-}
-
-export type TopFilesResult =
-  | { ok: true; files: TopFile[]; scanned: number; skipped: number }
   | { ok: false };
 
 /**

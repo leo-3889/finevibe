@@ -212,12 +212,8 @@ export function showPreferencesModal(initialSection: Section = 'general'): void 
     for (const section of SECTIONS) {
       menuItems.get(section.id)!.textContent = t(section.labelKey);
     }
-    // Re-render the active section content into a fresh container so all
-    // textContent / placeholder strings pick up the new locale. Section
-    // controllers persist (so user-typed input would survive a section
-    // switch but NOT a full locale change — acceptable for v1).
-    controllers.get(currentSection)?.destroy?.();
-    controllers.delete(currentSection);
+    // Re-render the active section so its strings pick up the new locale. The
+    // controller stays: it carries the edits that are not saved yet.
     renderSection(currentSection);
   };
 }

@@ -65,14 +65,6 @@ import {
   getBrowserTabInstance,
 } from './browser-tab-pane.js';
 import {
-  createProjectTabPane,
-  destroyProjectTabPane,
-  showProjectTabPane,
-  hideAllProjectTabPanes,
-  attachProjectTabToContainer,
-  getProjectTabInstance,
-} from './project-tab/pane.js';
-import {
   createKanbanPane,
   destroyKanbanPane,
   showKanbanPane,
@@ -108,7 +100,6 @@ const paneInstanceFor: Record<string, (id: string) => { element: HTMLElement } |
   'mcp-inspector': getInspectorInstance,
   'remote-terminal': getRemoteTerminalInstance,
   'browser-tab': getBrowserTabInstance,
-  'project-tab': getProjectTabInstance,
   kanban: getKanbanInstance,
   team: getTeamInstance,
 };
@@ -234,9 +225,6 @@ function onSessionAdded(data: unknown): void {
   } else if (session.type === 'browser-tab') {
     createBrowserTabPane(session.id, session.browserTabUrl);
     renderLayout();
-  } else if (session.type === 'project-tab') {
-    createProjectTabPane(session.id, projectId);
-    renderLayout();
   } else if (session.type === 'kanban') {
     createKanbanPane(session.id, projectId);
     renderLayout();
@@ -279,8 +267,6 @@ function onSessionRemoved(data: unknown): void {
     destroyRemoteTerminal(sessionId);
   } else if (getBrowserTabInstance(sessionId)) {
     destroyBrowserTabPane(sessionId);
-  } else if (getProjectTabInstance(sessionId)) {
-    destroyProjectTabPane(sessionId);
   } else if (getKanbanInstance(sessionId)) {
     destroyKanbanPane(sessionId);
   } else if (getTeamInstance(sessionId)) {
@@ -303,7 +289,6 @@ export function renderLayout(): void {
     hideAllFileReaderPanes();
     hideAllRemotePanes();
     hideAllBrowserTabPanes();
-    hideAllProjectTabPanes();
     hideAllKanbanPanes();
     hideAllTeamPanes();
     setContainerClass('');
@@ -337,10 +322,6 @@ export function renderLayout(): void {
       if (!getBrowserTabInstance(session.id)) {
         createBrowserTabPane(session.id, session.browserTabUrl);
       }
-    } else if (session.type === 'project-tab') {
-      if (!getProjectTabInstance(session.id)) {
-        createProjectTabPane(session.id, project.id);
-      }
     } else if (session.type === 'kanban') {
       if (!getKanbanInstance(session.id)) {
         createKanbanPane(session.id, project.id);
@@ -364,7 +345,6 @@ export function renderLayout(): void {
   hideAllFileReaderPanes();
   hideAllRemotePanes();
   hideAllBrowserTabPanes();
-  hideAllProjectTabPanes();
   hideAllKanbanPanes();
   hideAllTeamPanes();
 
@@ -402,9 +382,6 @@ function attachNonCliPane(session: { id: string; type?: string; fileReaderLine?:
   } else if (session.type === 'browser-tab') {
     attachBrowserTabToContainer(session.id, target);
     showBrowserTabPane(session.id, inSplit);
-  } else if (session.type === 'project-tab') {
-    attachProjectTabToContainer(session.id, target);
-    showProjectTabPane(session.id, inSplit);
   } else if (session.type === 'kanban') {
     attachKanbanToContainer(session.id, target);
     showKanbanPane(session.id, inSplit);

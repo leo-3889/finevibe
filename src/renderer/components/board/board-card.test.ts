@@ -10,19 +10,27 @@ vi.stubGlobal('crypto', { randomUUID: () => `uuid-${++uuidCounter}` });
 const mockGetCost = vi.fn().mockReturnValue(null);
 const mockGetContext = vi.fn().mockReturnValue(null);
 
-vi.mock('../../session-cost.js', () => ({
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}m`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(n);
+}
+
+vi.mock('../../session-cost.js', async (importOriginal) => ({
+  // Real formatUsd: the card's cost text must not drift from the list format.
+  formatUsd: (await importOriginal<typeof import('../../session-cost.js')>()).formatUsd,
   getCost: (...args: unknown[]) => mockGetCost(...args),
   restoreCost: vi.fn(),
-  formatTokens: (n: number) => {
-    if (n >= 1_000_000) return (n / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'm';
-    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
-    return String(n);
-  },
+  formatTokens: (n: number) => formatTokens(n),
 }));
 vi.mock('../../session-context.js', () => ({
   getContext: (...args: unknown[]) => mockGetContext(...args),
   restoreContext: vi.fn(),
-  getContextSeverity: (pct: number) => (pct >= 90 ? 'critical' : pct >= 70 ? 'warning' : ''),
+  getContextSeverity: (pct: number) => {
+    if (pct >= 90) return 'critical';
+    if (pct >= 70) return 'warning';
+    return '';
+  },
 }));
 vi.mock('../../session-activity.js', () => ({
   getStatus: vi.fn().mockReturnValue(null),
@@ -31,6 +39,7 @@ vi.mock('../../session-activity.js', () => ({
 vi.mock('../../provider-availability.js', () => ({
   getProviderCapabilities: vi.fn(),
   hasMultipleAvailableProviders: vi.fn(() => false),
+  getTeamCapableProviderIds: vi.fn(() => new Set(['claude'])),
 }));
 vi.mock('../terminal-pane.js', () => ({ setPendingPrompt: vi.fn() }));
 vi.mock('./board-task-modal.js', () => ({ showTaskModal: vi.fn() }));
@@ -92,7 +101,7 @@ import {
 } from './board-card';
 import { hasMultipleAvailableProviders } from '../../provider-availability.js';
 import { showTaskModal } from './board-task-modal.js';
-import type { CostInfo, ContextWindowInfo } from '../../../shared/types.js';
+import type { CostInfo, ContextWindowInfo, ProviderId } from '../../../shared/types.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -170,7 +179,7 @@ describe('updateMetricsRow', () => {
     updateMetricsRow(row, null, null, archived);
     const stub = row as unknown as StubEl;
     expect(stub.children).toHaveLength(2);
-    expect(stub.children[0].textContent).toBe('$0.0500');
+    expect(stub.children[0].textContent).toBe('$0.05');
     expect(stub.children[1].textContent).toBe('1k');
   });
 
@@ -226,7 +235,7 @@ describe('createCardElement metrics row', () => {
     const row = card.children.find((c) => c.className === 'board-card-metrics');
     expect(row).toBeTruthy();
     expect(row!.dataset.cliSessionId).toBe('cli-archived-1');
-    expect(row!.children[0].textContent).toBe('$0.1230');
+    expect(row!.children[0].textContent).toBe('$0.12');
     expect(row!.children[1].textContent).toBe('7k');
   });
 
@@ -362,7 +371,7 @@ describe('createCardElement assignee badge', () => {
   }
 
   it('renders the member name when the task is assigned', () => {
-    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' });
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' })!;
     const task = addTask({ title: 'T', prompt: 'p', columnId: 'col-backlog', assigneeId: member.id });
     const badge = assigneeEl(task);
     expect(badge).toBeTruthy();
@@ -402,13 +411,13 @@ describe('createCardElement keyboard activation', () => {
   it('Enter opens the edit modal, same as a body click', () => {
     const task = newTask();
     fireKey(createCardElement(task) as unknown as StubEl, 'Enter');
-    expect(showTaskModal).toHaveBeenCalledWith('edit', task);
+    expect(showTaskModal).toHaveBeenCalledWith('edit', task, undefined, undefined, undefined);
   });
 
   it('Space opens the edit modal and suppresses scrolling', () => {
     const task = newTask();
     const ev = fireKey(createCardElement(task) as unknown as StubEl, ' ');
-    expect(showTaskModal).toHaveBeenCalledWith('edit', task);
+    expect(showTaskModal).toHaveBeenCalledWith('edit', task, undefined, undefined, undefined);
     expect(ev.preventDefault).toHaveBeenCalled();
   });
 
@@ -427,7 +436,7 @@ describe('runTask assignee', () => {
   it('starts a team-chat session for the assigned member', async () => {
     const chatSpy = vi.spyOn(appState, 'startTeamChat').mockReturnValue({ id: 'team-sess' } as never);
     const addSpy = vi.spyOn(appState, 'addSession');
-    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' });
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' })!;
     const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog', providerId: 'claude', assigneeId: member.id })!;
 
     await runTask(task);
@@ -451,13 +460,121 @@ describe('runTask assignee', () => {
   it('falls back to a plain session when no team-capable provider is available', async () => {
     const chatSpy = vi.spyOn(appState, 'startTeamChat').mockReturnValue(undefined);
     const addSpy = vi.spyOn(appState, 'addSession').mockReturnValue({ id: 'new-sess' } as never);
-    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' });
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' })!;
     const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog', providerId: 'claude', assigneeId: member.id })!;
 
     await runTask(task);
 
     expect(chatSpy).toHaveBeenCalled();
     expect(addSpy).toHaveBeenCalled();
+  });
+
+  it('runs an unassigned task as the project default persona', async () => {
+    const chatSpy = vi.spyOn(appState, 'startTeamChat').mockReturnValue({ id: 'team-sess' } as never);
+    const addSpy = vi.spyOn(appState, 'addSession');
+    const member = appState.addTeamMember({ name: 'CMO', role: 'Marketing', systemPrompt: 'x', source: 'custom' })!;
+    appState.setProjectDefaultPersona(appState.activeProject!.id, member.id);
+    const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog', providerId: 'claude' })!;
+
+    await runTask(task);
+
+    expect(chatSpy).toHaveBeenCalledWith(appState.activeProject!.id, member, 'claude');
+    expect(addSpy).not.toHaveBeenCalled();
+  });
+});
+
+// OPEN-86: the same CLI session id can exist under two providers/profiles,
+// so a card must resolve its history row by provider + profile + cliSessionId.
+describe('runTask identity-keyed history match', () => {
+  const historyRow = (id: string, providerId: ProviderId, cliSessionId = 'shared-cli-id', profileId?: string) => ({
+    id,
+    name: id,
+    providerId,
+    cliSessionId,
+    createdAt: '2024-01-01',
+    cost: null,
+    ...(profileId ? { profileId } : {}),
+  });
+
+  it('resumes the history row matching the card provider, not the same-id row of another provider', async () => {
+    const resumeSpy = vi.spyOn(appState, 'resumeFromHistorySafe').mockResolvedValue({ id: 'resumed' } as never);
+    const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog', providerId: 'codex' })!;
+    task.cliSessionId = 'shared-cli-id';
+    appState.activeProject!.sessionHistory = [
+      historyRow('arch-claude', 'claude'),
+      historyRow('arch-codex', 'codex'),
+    ];
+
+    await runTask(task);
+
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+    expect(resumeSpy).toHaveBeenCalledWith(appState.activeProject!.id, 'arch-codex');
+  });
+
+  it('resumes the history row matching the card profile, not the same-id row of another profile', async () => {
+    const resumeSpy = vi.spyOn(appState, 'resumeFromHistorySafe').mockResolvedValue({ id: 'resumed' } as never);
+    const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog', providerId: 'claude', profileId: 'prof-b' })!;
+    task.cliSessionId = 'shared-cli-id';
+    appState.activeProject!.sessionHistory = [
+      historyRow('arch-a', 'claude', 'shared-cli-id', 'prof-a'),
+      historyRow('arch-b', 'claude', 'shared-cli-id', 'prof-b'),
+    ];
+
+    await runTask(task);
+
+    expect(resumeSpy).toHaveBeenCalledWith(appState.activeProject!.id, 'arch-b');
+  });
+
+  it('ignores an active session with the same bare id under another provider', async () => {
+    const setActiveSpy = vi.spyOn(appState, 'setActiveSession');
+    const resumeSpy = vi.spyOn(appState, 'resumeFromHistorySafe').mockResolvedValue(undefined);
+    const addSpy = vi.spyOn(appState, 'addSession').mockReturnValue({ id: 'fresh' } as never);
+    const project = appState.activeProject!;
+    project.sessions.push({
+      id: 'sess-claude',
+      name: 's',
+      providerId: 'claude',
+      cliSessionId: 'shared-cli-id',
+      createdAt: '2024-01-01',
+    } as unknown as typeof project.sessions[number]);
+    const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog', providerId: 'codex' })!;
+    task.cliSessionId = 'shared-cli-id';
+
+    await runTask(task);
+
+    expect(setActiveSpy).not.toHaveBeenCalledWith(project.id, 'sess-claude');
+    expect(resumeSpy).not.toHaveBeenCalled();
+    expect(addSpy).toHaveBeenCalled();
+  });
+
+  it('a card with no providerId still matches the legacy claude history row (OPEN-55 default)', async () => {
+    const resumeSpy = vi.spyOn(appState, 'resumeFromHistorySafe').mockResolvedValue({ id: 'resumed' } as never);
+    const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog' })!;
+    task.cliSessionId = 'legacy-id';
+    appState.activeProject!.sessionHistory = [historyRow('arch-legacy', 'claude', 'legacy-id')];
+
+    await runTask(task);
+
+    expect(resumeSpy).toHaveBeenCalledWith(appState.activeProject!.id, 'arch-legacy');
+  });
+
+  it('keys a providerless card by the project default provider, the same resolver the spawn uses', async () => {
+    const resumeSpy = vi.spyOn(appState, 'resumeFromHistorySafe').mockResolvedValue({ id: 'resumed' } as never);
+    const project = appState.activeProject!;
+    project.defaultProvider = 'codex';
+    const task = addTask({ title: 'T', prompt: 'do it', columnId: 'col-backlog' })!;
+    task.cliSessionId = 'shared-cli-id';
+    project.sessionHistory = [
+      historyRow('arch-claude', 'claude'),
+      historyRow('arch-codex', 'codex'),
+    ];
+
+    await runTask(task);
+
+    // A providerless card in a codex-default project spawns codex, so its own
+    // closed row is the codex one - not the same-id claude row.
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+    expect(resumeSpy).toHaveBeenCalledWith(project.id, 'arch-codex');
   });
 });
 

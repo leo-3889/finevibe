@@ -106,8 +106,6 @@ vi.mock('../../../main/file-watcher', autoStub);
 vi.mock('../../../main/mcp-ipc-handlers', autoStub);
 vi.mock('../../../main/auto-updater', autoStub);
 vi.mock('../../../main/menu', autoStub);
-vi.mock('../../../main/readiness/analyzer', autoStub);
-vi.mock('../../../main/github-cli', autoStub);
 vi.mock('../../../main/legacy-import', autoStub);
 vi.mock('../../../main/session-export', autoStub);
 vi.mock('../../../main/fs-utils', async (importOriginal) => ({
@@ -125,7 +123,6 @@ vi.mock('../../../main/platform', async () => ({
 vi.mock('../../../main/chrome-import/importer', autoStub);
 vi.mock('../../../main/chrome-import/copy', () => ({ sweepImportTempDirs: mockSweepImportTempDirs }));
 vi.mock('../../../main/settings-guard', autoStub);
-vi.mock('../../../main/finevibeignore', autoStub);
 vi.mock('../../../main/close-state', autoStub);
 vi.mock('../../../main/profiles', autoStub);
 vi.mock('../../../main/claude-keychain', autoStub);
@@ -139,6 +136,7 @@ import {
   removeIsoPartitionDirs,
   clearSafeCaches,
 } from '../../../main/ipc-handlers';
+import { dirSizeBytes } from '../../../main/launch-session-dir';
 
 let tmp: string;
 
@@ -164,7 +162,7 @@ afterEach(() => {
 
 // ---- 1. storage:scan — bounded walk, descending, truncated on caps --------
 describe('storage:scan (bounded userData scan)', () => {
-  it('sizes each subtree through the shared dirSizeBytes idiom, sorted desc', () => {
+  it('sizes each subtree through the shared dirSizeBytes idiom, sorted desc', async () => {
     file('pi-sessions/a.json', 1000);
     file('pi-sessions/nested/deep/b.json', 500);
     file('omp-sessions/c.json', 250);
@@ -173,10 +171,10 @@ describe('storage:scan (bounded userData scan)', () => {
     file('Cache/data_1', 99);
     file('legacy-retirement.json', 42);
     registerIpcHandlers();
-    const scan = (handlers.get('storage:scan') as () => {
+    const scan = await (handlers.get('storage:scan') as () => Promise<{
       entries: Array<{ name: string; bytes: number }>;
       truncated: boolean;
-    })();
+    }>)();
     expect(scan.truncated).toBe(false);
     const byName = Object.fromEntries(scan.entries.map((e) => [e.name, e.bytes]));
     expect(byName['pi-sessions']).toBe(1500);
@@ -190,20 +188,38 @@ describe('storage:scan (bounded userData scan)', () => {
     expect([...bytes].sort((a, b) => b - a)).toEqual(bytes);
   });
 
-  it('marks truncated once a directory exceeds the child cap, sizes the kept slice', () => {
+  it('marks truncated once a directory exceeds the child cap, sizes the kept slice', async () => {
     // STORAGE_SCAN_MAX_CHILDREN = 1000 in ipc-handlers.ts: 1001 one-byte
     // files in Cache cross it; the scan must bound, not hang, and say so.
     const dir = path.join(tmp, 'Cache');
     fs.mkdirSync(dir);
     for (let i = 0; i < 1001; i++) fs.writeFileSync(path.join(dir, `f${i}`), 'x');
-    const scan = scanUserDataUsage(tmp);
+    const scan = await scanUserDataUsage(tmp);
     expect(scan.truncated).toBe(true);
     const cache = scan.entries.find((e) => e.name === 'Cache')!;
     expect(cache.bytes).toBe(1000); // 1000 kept entries × 1 byte
   });
 
-  it('a missing userData dir is an all-zero report, never a throw', () => {
-    const scan = scanUserDataUsage(path.join(tmp, 'nope'));
+  it('counts files at every depth', async () => {
+    file('Cache/a/b/c/d/e/f/deep', 7);
+    const scan = await scanUserDataUsage(tmp);
+    expect(scan.entries.find((e) => e.name === 'Cache')!.bytes).toBe(7);
+  });
+
+  it('nested files draw on the entry budget', async () => {
+    file('sub/one', 1);
+    file('sub/deeper/two', 1);
+    file('sub/deeper/three', 1);
+    const budget = { entries: 3, truncated: false };
+    await dirSizeBytes(path.join(tmp, 'sub'), 1, budget);
+    expect(budget.truncated).toBe(true);
+    const enough = { entries: 4, truncated: false };
+    expect(await dirSizeBytes(path.join(tmp, 'sub'), 1, enough)).toBe(3);
+    expect(enough.truncated).toBe(false);
+  });
+
+  it('a missing userData dir is an all-zero report, never a throw', async () => {
+    const scan = await scanUserDataUsage(path.join(tmp, 'nope'));
     expect(scan.truncated).toBe(false);
     expect(scan.entries.every((e) => e.bytes === 0)).toBe(true);
   });
@@ -225,7 +241,7 @@ describe('storage:clear (path allowlist)', () => {
     expect(mockClearStorageData).toHaveBeenCalledTimes(1);
     // Scoped storages only: the unscoped clearStorageData() would wipe the
     // default session's cookies/Local Storage (the imported Chrome jar).
-    const arg = mockClearStorageData.mock.calls[0]![0] as { storages: string[] };
+    const arg = (mockClearStorageData.mock.calls[0] as unknown[])[0] as { storages: string[] };
     expect(arg.storages).toEqual(expect.arrayContaining(['appcache', 'shadercache', 'serviceworkers', 'cachestorage']));
     for (const forbidden of ['cookies', 'localstorage', 'indexeddb', 'filesystem']) {
       expect(arg.storages).not.toContain(forbidden);
@@ -357,8 +373,8 @@ describe('storage section UI', () => {
 // ---- 5. locale parity for every key A5 adds --------------------------------
 describe('locale parity (A5 keys)', () => {
   it('en.json and zh-CN.json carry identical storage key sets', async () => {
-    const en = (await import('../../locales/en.json')).default as Record<string, Record<string, string>>;
-    const zh = (await import('../../locales/zh-CN.json')).default as Record<string, Record<string, string>>;
+    const en = (await import('../../locales/en.json')).default as unknown as Record<string, Record<string, string>>;
+    const zh = (await import('../../locales/zh-CN.json')).default as unknown as Record<string, Record<string, string>>;
     expect(Object.keys(en['storage']!)).toEqual(Object.keys(zh['storage']!));
     expect(zh['preferencesNav']!['storage']).toBeTruthy();
     expect(zh['preferencesNav']!['storage']).not.toBe(en['preferencesNav']!['storage']);

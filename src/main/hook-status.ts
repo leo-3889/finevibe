@@ -5,7 +5,8 @@ import * as path from 'path';
 import * as os from 'os';
 import { BrowserWindow } from 'electron';
 import { isWin, pythonBin } from './platform';
-import { STDIN_UTF8_GUARD } from '../shared/python';
+import { claimPrivateDir } from './fs-utils';
+import { STDIN_UTF8_GUARD, pythonCommand } from '../shared/python';
 import type { CliSessionStatus } from '../shared/types';
 
 /**
@@ -23,10 +24,25 @@ import type { CliSessionStatus } from '../shared/types';
  * Every producer/consumer (watcher, mkdirs, cleanup, and the Python
  * generators that embed the path at generation time) routes through this
  * helper via `STATUS_DIR` — one definition, no drift.
+ *
+ * The directory is created here, at load, so no other user can take the name
+ * afterwards (`/tmp` is sticky). When one already has, the status files go to
+ * the home folder instead.
  */
 export function getStatusDir(): string {
   const uid = !isWin && typeof process.getuid === 'function' ? process.getuid() : undefined;
-  return path.join(os.tmpdir(), uid === undefined ? 'finevibe' : `finevibe-${uid}`);
+  if (uid === undefined) return path.join(os.tmpdir(), 'finevibe');
+  const dir = path.join(os.tmpdir(), `finevibe-${uid}`);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!claimPrivateDir(dir)) {
+      console.warn(`[hook-status] ${dir} belongs to another user; using the home folder for status files`);
+      return path.join(os.homedir(), '.finevibe', 'status');
+    }
+  } catch {
+    // Not creatable right now: the writers below try again and report it.
+  }
+  return dir;
 }
 export const STATUS_DIR = getStatusDir();
 export const SCRIPT_DIR = path.join(os.homedir(), '.finevibe', 'run');
@@ -245,8 +261,8 @@ export function installStatusLineScript(): void {
   // interfere with cmd.exe's >> redirection parsing on some Windows versions.
   const logPath = `${STATUS_DIR.replace(/\\/g, '/')}/statusline.log`;
   const script = isWin
-    ? `@echo off\r\n${pythonBin} -X utf8 "${pyPath}" 2>>"${logPath}"\r\n`
-    : `#!/bin/sh\n${pythonBin} "${pyPath}" 2>>"${logPath}"\n`;
+    ? `@echo off\r\n${pythonCommand(pythonBin, true)} "${pyPath}" 2>>"${logPath}"\r\n`
+    : `#!/bin/sh\n${pythonCommand(pythonBin, false)} "${pyPath}" 2>>"${logPath}"\n`;
 
   fs.writeFileSync(STATUSLINE_SCRIPT, script, { mode: 0o755 });
 }
@@ -282,7 +298,7 @@ function handleFileChange(win: BrowserWindow, filename: string): void {
       const colonIdx = raw.indexOf(':');
       const hookName = colonIdx === -1 ? '' : raw.slice(0, colonIdx);
       const content = colonIdx === -1 ? raw : raw.slice(colonIdx + 1);
-      if (content === 'working' || content === 'waiting' || content === 'completed' || content === 'input') {
+      if (content === 'ready' || content === 'working' || content === 'waiting' || content === 'completed' || content === 'input') {
         if (!win.isDestroyed()) {
           win.webContents.send('session:hookStatus', sessionId, content, hookName);
         }
@@ -408,8 +424,8 @@ let pollInFlight = false;
  * 30 s is the DOCUMENTED worst-case staleness on those paths, never the normal
  * path. It costs 15x less than the 2 s sweep it replaces and sits far inside
  * the only latency number the status contract pins: the renderer's 10 min
- * `STOP_FALLBACK_MS` completion backstop (HOOKS.md), keyed on renderer silence
- * rather than on file freshness.
+ * `STOP_FALLBACK_MS` completion backstop (HOOKS.md), keyed on hook events and
+ * PTY output rather than on file freshness.
  *
  * `WATCHER_DOWN_POLL_MS` — PA-09 fallback: with NO watcher there is no push
  * lane, so the sweep goes back to the fast 2 s cadence until the restart lands.
@@ -431,10 +447,6 @@ async function pollForChanges(win: BrowserWindow): Promise<void> {
   // docs/performance.md already claimed every poller "is a no-op while its
   // registry is empty"; for this one the claim was false.
   if (knownSessionIds.size === 0) return;
-  // (Row 18 review a922ffa0: the sidecar kick moved OUT of this tick — it
-  // rides REMOTE_SIDECAR_POLL_MS on its own timer so the 30 s safety net does
-  // not halve the remote cadence. It never shared work with this sweep beyond
-  // the tick, and still runs on its own in-flight flag (audit T2 #2).)
   pollInFlight = true;
 
   try {
@@ -551,15 +563,14 @@ function flushPush(): void {
   const names = [...pendingPushes];
   pendingPushes.clear();
   for (const filename of names) {
+    // Record what the push delivers (a922ffa0): without this the sweep's mtime
+    // gate sees a stale prev and re-delivers the same content. Taken before the
+    // read: a write that lands later has a newer mtime, so the sweep still
+    // delivers it when its watch event is lost.
+    try {
+      lastMtimes.set(filename, fs.statSync(path.join(STATUS_DIR, filename)).mtimeMs);
+    } catch { /* already gone */ }
     handleFileChange(win, filename);
-    // Record what the push delivered (a922ffa0): without this the sweep's
-    // mtime gate sees a stale prev and re-delivers the same content. A write
-    // landing between delivery and this stat is push-delivered by its own
-    // event, so recording the post-delivery stat cannot strand a change.
-    void fs.promises
-      .stat(path.join(STATUS_DIR, filename))
-      .then((st) => { lastMtimes.set(filename, st.mtimeMs); })
-      .catch(() => { /* vanished between delivery and stat: PA-23 sweep drops it */ });
   }
 }
 
@@ -600,14 +611,18 @@ function scheduleRearm(win: BrowserWindow): void {
   rearmTimer = setTimeout(() => {
     rearmTimer = null;
     if (watcher || win.isDestroyed()) return;
-    try {
-      restartWatcher(win);
-    } catch (err) {
-      console.warn(`hook-status: status watcher restart failed, retrying in ${WATCHER_REARM_MS} ms:`, err);
-      scheduleRearm(win);
-    }
+    restartOrRearm(win);
   }, WATCHER_REARM_MS);
   rearmTimer.unref?.();
+}
+
+function restartOrRearm(win: BrowserWindow): void {
+  try {
+    restartWatcher(win);
+  } catch (err) {
+    console.warn(`hook-status: status watcher restart failed, retrying in ${WATCHER_REARM_MS} ms:`, err);
+    scheduleRearm(win);
+  }
 }
 
 function restartWatcher(win: BrowserWindow): void {
@@ -661,8 +676,9 @@ export function resyncAllSessions(win: BrowserWindow): void {
   }
 }
 
+/** Called from bare app events (wake from sleep, dock click): must not throw either. */
 export function restartAndResync(win: BrowserWindow): void {
-  restartWatcher(win);
+  restartOrRearm(win);
   resyncAllSessions(win);
 }
 

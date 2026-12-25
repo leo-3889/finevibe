@@ -48,6 +48,10 @@ export function registerAppScheme(): void {
         supportFetchAPI: true, // renderer fetch('./CHANGELOG.md')
         stream: true,
         corsEnabled: true,
+        // Reuse compiled bytecode across launches. V8 validates an entry by URL and
+        // source length only, so every script URL must change with its content:
+        // chunks are hash-named, the entry carries `?v=<hash>` (build-renderer.mjs).
+        codeCache: true,
       },
     },
   ]);
@@ -84,11 +88,11 @@ export function installAppScheme(rendererRoot: string): void {
     if (!target || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
       return new Response('Not found', { status: 404 });
     }
-    const file = await net.fetch(pathToFileURL(target).toString());
     const type = MIME[path.extname(target).toLowerCase()];
     // The app document gets the early-crash inline script + the serving CSP
     // header. New nonce per response, so the document is never cache-reused
-    // with a stale nonce.
+    // with a stale nonce. HTML is read from disk directly, so the net.fetch
+    // body would be discarded - fetch it only for non-HTML.
     if (type?.startsWith('text/html')) {
       const { html, csp } = injectEarlyCrashCapture(
         fs.readFileSync(target, 'utf8'),
@@ -97,6 +101,7 @@ export function installAppScheme(rendererRoot: string): void {
       );
       return new Response(html, { status: 200, headers: { 'content-type': type, 'content-security-policy': csp } });
     }
+    const file = await net.fetch(pathToFileURL(target).toString());
     return new Response(file.body, {
       status: 200,
       headers: type ? { 'content-type': type } : {},
@@ -132,7 +137,7 @@ const SCRIPT_TOKEN = '__FV' + '_CRASH_SCRIPT__';
 // thing HTML ends a script element at is `</script`), and the unit test can
 // hash the shipped bytes. Records into window.__fvEarlyCrash (cap 5);
 // src/renderer/early-crash.ts + index.ts drain it into the normal
-// console.error → finevibe.log + debug-ring path once the bundle is alive.
+// rlog → finevibe.log + debug-ring path once the bundle is alive.
 export const EARLY_CRASH_SCRIPT_SRC =
   "window.__fvEarlyCrash=window.__fvEarlyCrash||[];"
   + "window.addEventListener('error',function(e){if(window.__fvEarlyCrash.length<5){window.__fvEarlyCrash.push('error: '+(e.message||'uncaught error (no detail)')+' @ '+(e.filename||'')+':'+(e.lineno||0)+':'+(e.colno||0));}},true);"
@@ -145,7 +150,7 @@ const EARLY_CRASH_HASH = `sha256-${crypto.createHash('sha256').update(EARLY_CRAS
 export const CSP_TEMPLATE =
   "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'nonce-__FV" + "_CRASH_NONCE__' '__FV" + "_CRASH_HASH__'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' https:; frame-src *;";
 
-/** 122-bit base64url token; the alphabet contains no CSP delimiter characters. */
+/** 128-bit base64url token; the alphabet contains no CSP delimiter characters. */
 export function newCrashNonce(): string {
   return crypto.randomBytes(16).toString('base64url');
 }

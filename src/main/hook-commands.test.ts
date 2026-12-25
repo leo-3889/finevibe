@@ -309,13 +309,18 @@ describe('stopStatusCmd', () => {
     expect(cmd).toContain('stop_status_writer.py');
     expect(cmd).toContain('CLAUDE_IDE_SESSION_ID');
     expect(cmd).toContain('finevibe'); // STATUS_DIR path segment
-    expect(cmd).toContain(String(STOP_STALE_MS));
+    // The staleness window rides in the script body, not in argv: the script
+    // channel cannot diverge from the command shape and survives a skipped or
+    // failed settings.json rewrite (probe-failure early return before
+    // installHookScripts, EACCES). Boot-time installHooksOnly refreshes both
+    // the command and the script.
+    expect(cmd).not.toContain(String(STOP_STALE_MS));
     // Marker is passed as the last quoted argv so isIdeHook recognizes it.
     expect(cmd.trimEnd().endsWith(`"${HOOK_MARKER}"`)).toBe(true);
   });
 
-  it('defaults the staleness window to 10 minutes', () => {
-    expect(STOP_STALE_MS).toBe(600000);
+  it('defaults the staleness window to 60 minutes (OPEN-STATUS-4)', () => {
+    expect(STOP_STALE_MS).toBe(3600000);
   });
 
   // The resolvePython() probe above (and the behaviour suite below) only skips
@@ -334,24 +339,48 @@ describe('stopStatusCmd', () => {
   it('quotes every argv field in the positional order the writer parses', () => {
     const cmd = stopStatusCmd('CLAUDE_IDE_SESSION_ID', HOOK_MARKER);
     const esc = pythonBin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // The generator quotes EVERY field, including the numeric one — the
-    // writer reads argv[3] as a string and int()s it, so shell-quoting the
-    // digits is required for the "every field quoted" contract. The anchored
-    // ^...$ pins argv to exactly five quoted fields (script, sid var, dir,
-    // stale ms, marker) in the writer's parse order; a sixth token fails.
-    const m = cmd.match(new RegExp(`^${esc} ${isWin ? '-X utf8 ' : ''}"([^"]+)" "([^"]+)" "([^"]+)" "(\\d+)" "([^"]*)"$`));
+    // The generator quotes EVERY field. The anchored ^...$ pins argv to
+    // exactly four quoted fields (script, sid var, dir, marker) in the
+    // writer's parse order; a fifth token fails. The staleness window is
+    // baked into the script body, never passed as a numeric argv.
+    const m = cmd.match(new RegExp(`^${esc} ${isWin ? '-X utf8 ' : ''}"([^"]+)" "([^"]+)" "([^"]+)" "([^"]*)"$`));
     expect(m, `unparsable command shape: ${cmd}`).not.toBeNull();
     // Script resolved under SCRIPT_DIR, slashes normalized for sh/python.
     expect(m![1].endsWith('/stop_status_writer.py')).toBe(true);
     expect(m![2]).toBe('CLAUDE_IDE_SESSION_ID');
     expect(m![3]).toBe(m![3].replace(/\\/g, '/')); // status dir normalized
     expect(m![3]).toContain('finevibe');
-    expect(m![4]).toBe(String(STOP_STALE_MS));
-    expect(m![5]).toBe(HOOK_MARKER);
+    expect(m![4]).toBe(HOOK_MARKER);
+  });
+
+  it('embeds the staleness window in the installed script body', () => {
+    // installHookScripts() rewrites SCRIPT_DIR/stop_status_writer.py on every
+    // launch, so a window change reaches existing installs even when a
+    // settings.json rewrite was skipped (probe-failure early return or
+    // EACCES); boot-time installHooksOnly refreshes the command too.
+    expect(installedScript('stop_status_writer.py')).toContain('stale_ms=3600000');
   });
 });
 
 describe('installHookScripts', () => {
+  it('status_writer.py creates the status dir before its first write (OPEN-155)', () => {
+    const body = installedScript('status_writer.py');
+    const makedirs = body.indexOf('os.makedirs(status_dir,exist_ok=True)');
+    const open = body.indexOf("open(os.path.join(status_dir");
+    expect(makedirs, body).toBeGreaterThan(-1);
+    expect(open, body).toBeGreaterThan(makedirs);
+  });
+
+  it('stop_status_writer.py coerces registry timestamps per entry (OPEN-156)', () => {
+    const body = installedScript('stop_status_writer.py');
+    // One malformed or null timestamp must not sink the whole scan into the
+    // except branch (which reads idle and could fire a false completion):
+    // bad entries are skipped, valid ones still count.
+    expect(body).toContain('try: ms=int(v)');
+    expect(body).toContain('except: continue');
+    expect(body).not.toContain('any(now-int(v)');
+  });
+
   it('installs a background-task-aware stop_status_writer.py', () => {
     const body = installedScript('stop_status_writer.py');
 
@@ -395,7 +424,7 @@ describe('UTF-8 stdin layers', () => {
         m.stopStatusCmd('SID', HOOK_MARKER),
         m.captureSessionIdCmd('SID', HOOK_MARKER),
         m.captureToolFailureCmd('SID', HOOK_MARKER),
-        m.wrapPythonHookCmd('claude_event_Stop.py', '', HOOK_MARKER),
+        m.wrapPythonHookCmd('claude_event_Stop.py', HOOK_MARKER),
       ];
     } finally {
       vi.doUnmock('./platform');
@@ -421,7 +450,7 @@ describe('UTF-8 stdin layers', () => {
         m.stopStatusCmd('SID', HOOK_MARKER),
         m.captureSessionIdCmd('SID', HOOK_MARKER),
         m.captureToolFailureCmd('SID', HOOK_MARKER),
-        m.wrapPythonHookCmd('claude_event_Stop.py', '', HOOK_MARKER),
+        m.wrapPythonHookCmd('claude_event_Stop.py', HOOK_MARKER),
       ]) {
         expect(cmd, cmd).not.toContain('-X utf8');
       }
@@ -478,7 +507,7 @@ describe.runIf(python !== null)('stop_status_writer.py behaviour', () => {
     const statusPath = path.join(dir, `${SID}.status`);
     realFs.rmSync(statusPath, { force: true });
 
-    const res = spawnSync(py.cmd, [...py.args, script, 'CLAUDE_IDE_SESSION_ID', dir, String(STOP_STALE_MS)], {
+    const res = spawnSync(py.cmd, [...py.args, script, 'CLAUDE_IDE_SESSION_ID', dir], {
       input: JSON.stringify(payload),
       env: { ...process.env, CLAUDE_IDE_SESSION_ID: SID },
       encoding: 'utf8',
@@ -529,6 +558,14 @@ describe.runIf(python !== null)('stop_status_writer.py behaviour', () => {
     expect(run(base, { ids: { a1: Date.now() - STOP_STALE_MS - 1000 } })).toBe('Stop:completed');
     // ...but it cannot hide a fresh one beside it.
     expect(run(base, { ids: { a1: Date.now() - STOP_STALE_MS - 1000, a2: Date.now() } })).toBe('Stop:working');
+  });
+
+  // A subagent registry entry refreshes only on the child's own PostToolUse,
+  // so one long tool call ages an entry out under a short window and the Stop
+  // writer then reports completed while the child still runs (OPEN-STATUS-4).
+  it('holds working for an 11-minute-old entry but completes past 60 minutes', () => {
+    expect(run(base, { ids: { a1: Date.now() - 11 * 60 * 1000 } })).toBe('Stop:working');
+    expect(run(base, { ids: { a1: Date.now() - 61 * 60 * 1000 } })).toBe('Stop:completed');
   });
 
   // A pre-registry {n,t} file left by the previous version must still hold the
@@ -618,11 +655,23 @@ describe.runIf(python !== null)('stop_status_writer.py behaviour', () => {
     });
   });
 
+  // OPEN-112: the .status write is atomic (tmp + os.replace) like the
+  // .background write above it: a coarse-mtime reader must never sample a
+  // truncated intermediate, and the temp must not survive.
+  it('writes .status atomically and leaves no .tmp behind', () => {
+    const statusPath = path.join(dir, `${SID}.status`);
+    const tmpPath = `${statusPath}.tmp`;
+    realFs.rmSync(tmpPath, { force: true });
+    expect(run({ ...base, background_tasks: [] }, { ids: {} })).toBe('Stop:completed');
+    expect(realFs.existsSync(tmpPath)).toBe(false);
+    expect(realFs.readFileSync(statusPath, 'utf8')).toBe('Stop:completed');
+  });
+
   it('completes on a malformed payload rather than hanging', () => {
     const statusPath = path.join(dir, `${SID}.status`);
     realFs.rmSync(statusPath, { force: true });
     realFs.rmSync(path.join(dir, `${SID}.subagents`), { force: true });
-    const res = spawnSync(py.cmd, [...py.args, script, 'CLAUDE_IDE_SESSION_ID', dir, String(STOP_STALE_MS)], {
+    const res = spawnSync(py.cmd, [...py.args, script, 'CLAUDE_IDE_SESSION_ID', dir], {
       input: 'not json at all',
       env: { ...process.env, CLAUDE_IDE_SESSION_ID: SID },
       encoding: 'utf8',

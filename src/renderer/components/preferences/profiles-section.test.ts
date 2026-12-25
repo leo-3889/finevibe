@@ -161,6 +161,7 @@ const ctx = {
   isActiveSection: () => true,
   rerenderSection: vi.fn(),
   setSetupBadge: vi.fn(),
+  getActiveProject: () => null,
   beginRecorder: vi.fn(),
   endRecorder: vi.fn(),
   originalTheme: 'dark' as const,
@@ -189,7 +190,7 @@ describe('createProfilesSection', () => {
   async function render() {
     const { createProfilesSection } = await import('./profiles-section.js');
     const container = makeElement('div');
-    createProfilesSection(ctx).render(container);
+    createProfilesSection(ctx).render(container as unknown as HTMLElement);
     return container;
   }
 
@@ -204,7 +205,7 @@ describe('createProfilesSection', () => {
     const { createProfilesSection } = await import('./profiles-section.js');
     const container = makeElement('div');
     const controller = createProfilesSection(ctx);
-    controller.render(container);
+    controller.render(container as unknown as HTMLElement);
     const defaultSelects = [...selectState.instances.keys()].filter((id) => id.startsWith('pref-default-profile-'));
     expect(defaultSelects.length).toBeGreaterThan(0);
     expect(() => controller.destroy!()).not.toThrow();
@@ -301,7 +302,7 @@ describe('createProfilesSection', () => {
     const onConfirm = modalState.showModal.mock.calls[0][2];
     await onConfirm({ 'profile-name': 'Work', 'profile-provider': 'claude', 'profile-path': '' });
 
-    expect(modalState.setModalError).toHaveBeenCalledWith('profile-name', expect.stringContaining('Claude Code'));
+    expect(modalState.setModalError).toHaveBeenCalledWith('profile-provider', expect.stringContaining('Claude Code'));
     expect(mockState.addProfile).not.toHaveBeenCalled();
   });
 
@@ -317,5 +318,29 @@ describe('createProfilesSection', () => {
 
     expect(mockState.addProfile).toHaveBeenCalledWith({ name: 'PiWork', providerId: 'pi', customPath: undefined });
     expect(modalState.setModalError).not.toHaveBeenCalled();
+  });
+
+  it('ignores a keychain probe that resolves for an older render (OPEN-224)', async () => {
+    const probes: Array<(value: unknown) => void> = [];
+    mockKeychainStatus.mockImplementation(() => new Promise((resolve) => { probes.push(resolve); }));
+    const { createProfilesSection } = await import('./profiles-section.js');
+    const controller = createProfilesSection(ctx);
+    const first = makeElement('div');
+    const second = makeElement('div');
+    controller.render(first as unknown as HTMLElement);
+    controller.render(second as unknown as HTMLElement);
+    probes[1]({ status: 'supported' });
+    await flush();
+    probes[0]({ status: 'unsupported', version: '2.1.19' });
+    await flush();
+
+    const isWarning = (n: any) => String(n.className).startsWith('profiles-keychain-warning');
+    expect(findInTree(first, isWarning)).toBeFalsy();
+    click(findInTree(second, (n) => n.className === 'btn-primary')!);
+    await flush();
+    const onConfirm = modalState.showModal.mock.calls[0][2];
+    await onConfirm({ 'profile-name': 'Work', 'profile-provider': 'claude', 'profile-path': '' });
+    expect(modalState.setModalError).not.toHaveBeenCalled();
+    expect(mockState.addProfile).toHaveBeenCalledTimes(1);
   });
 });

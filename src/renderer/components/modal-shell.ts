@@ -81,8 +81,11 @@ export function createModalShell({ id, title, wide }: ModalShellOptions): ModalS
   if (existing) {
     // A node created by an earlier call (or present in the static markup) has
     // no observer yet; attach at most one per node.
-    if (!focusOwners.has(existing)) {
-      trackFocus(existing, existing.querySelector('.modal-box') as HTMLElement);
+    // OPEN-173: a static-markup modal may lack .modal-box; the cached path
+    // must not feed null into firstFocusable.
+    const cachedBox = existing.querySelector('.modal-box');
+    if (!focusOwners.has(existing) && cachedBox) {
+      trackFocus(existing, cachedBox as HTMLElement);
     }
     // OPEN-64: one id can serve several callers (GitHub PRs / Issues
     // settings), so the cached node must show THIS caller's title.

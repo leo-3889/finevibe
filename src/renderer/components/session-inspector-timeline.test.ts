@@ -182,8 +182,8 @@ describe('session-inspector timeline event descriptions', () => {
   });
 
   /** Render one event and return its description text. */
-  function descFor(event: InspectorEvent): string | undefined {
-    vi.mocked(getEvents).mockReturnValue([event]);
+  function descFor(event: Record<string, unknown>): string | undefined {
+    vi.mocked(getEvents).mockReturnValue([event as unknown as InspectorEvent]);
     const container = new FakeElement('div') as unknown as HTMLElement;
     renderTimeline(container);
     return (container as unknown as FakeElement).querySelector('.inspector-desc')?.textContent;

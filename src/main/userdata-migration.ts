@@ -115,17 +115,19 @@ function isStalePartitionRel(rel: string): boolean {
   return STALE_PARTITION_PREFIXES.some((p) => parts[1].startsWith(p));
 }
 
-function walkFiles(root: string, rel: string, out: string[]): void {
+/** `unreadable` collects the folders whose content the walk could not see. */
+function walkFiles(root: string, rel: string, out: string[], unreadable: string[] = []): void {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true });
   } catch {
+    unreadable.push(rel || '.');
     return;
   }
   for (const entry of entries) {
     const entryRel = rel ? path.join(rel, entry.name) : entry.name;
     if (entry.isSymbolicLink()) continue; // never follow symlinks across trees
-    if (entry.isDirectory()) walkFiles(root, entryRel, out);
+    if (entry.isDirectory()) walkFiles(root, entryRel, out, unreadable);
     else if (entry.isFile()) out.push(entryRel);
   }
 }
@@ -150,7 +152,9 @@ function walkFiles(root: string, rel: string, out: string[]): void {
 function copyFileAtomically(src: string, dst: string): void {
   const payload = fs.readFileSync(src);
   const tmp = `${dst}.migrating.tmp`;
-  const fd = fs.openSync(tmp, 'w');
+  // Private like its source: these are cookies, logins and state.json.
+  const mode = fs.statSync(src).mode & 0o700;
+  const fd = fs.openSync(tmp, 'w', 0o600);
   try {
     // fs.writeSync may stop short of the full payload; renaming a partial
     // tmp is exactly the truncation this exists to prevent, so keep writing
@@ -161,6 +165,7 @@ function copyFileAtomically(src: string, dst: string): void {
       if (written <= 0) throw new Error(`copy stalled at ${offset}/${payload.length} bytes`);
       offset += written;
     }
+    fs.fchmodSync(fd, mode | 0o600);
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -174,7 +179,10 @@ function copyFileAtomically(src: string, dst: string): void {
 function copyMissingTree(srcRoot: string, dstRoot: string): TreeMigrationResult {
   const result = emptyResult(srcRoot);
   const files: string[] = [];
-  walkFiles(srcRoot, '', files);
+  const unreadable: string[] = [];
+  walkFiles(srcRoot, '', files, unreadable);
+  // Same outcome as a file that failed: no marker, so the next launch retries.
+  for (const dir of unreadable) result.errors.push(`${dir}: folder could not be read`);
   for (const rel of files) {
     if (isStalePartitionRel(rel)) {
       result.purged += 1;
@@ -187,7 +195,7 @@ function copyMissingTree(srcRoot: string, dstRoot: string): TreeMigrationResult 
         result.skipped += 1;
         continue;
       }
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
       copyFileAtomically(src, dst);
       result.copied += 1;
       try {
@@ -218,7 +226,7 @@ function migrateTree(srcRoot: string, dstRoot: string): TreeMigrationResult {
   } catch {
     /* unreadable marker path -> fall through and attempt the merge copy */
   }
-  fs.mkdirSync(dstRoot, { recursive: true });
+  fs.mkdirSync(dstRoot, { recursive: true, mode: 0o700 });
   const result = copyMissingTree(srcRoot, dstRoot);
   if (result.errors.length === 0) {
     try {
@@ -258,7 +266,7 @@ function recordMigration(userDataDir: string, record: MigrationLedgerRecord): vo
     const i = records.findIndex((r) => r.id === record.id);
     if (i >= 0) records[i] = record;
     else records.push(record);
-    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(
       path.join(userDataDir, LEDGER_FILE),
       JSON.stringify({ migrations: records }, null, 2) + '\n',
@@ -315,18 +323,26 @@ function pathUnder(root: string, p: string): boolean {
   return pathKey(p).startsWith(pathKey(root) + path.sep);
 }
 
-function treeSizeBytes(root: string): number {
+/** Size of the tree, and why it must not be deleted: a file written after the
+ * copy exists only there, and so may anything that cannot be read. */
+function inspectSource(root: string, copiedAt: number): { bytes: number; keep: string | null } {
   const files: string[] = [];
-  walkFiles(root, '', files);
+  const unreadable: string[] = [];
+  walkFiles(root, '', files, unreadable);
   let bytes = 0;
+  let newer: string | null = null;
   for (const rel of files) {
     try {
-      bytes += fs.statSync(path.join(root, rel)).size;
+      const stat = fs.statSync(path.join(root, rel));
+      bytes += stat.size;
+      if (stat.mtimeMs > copiedAt) newer ??= rel;
     } catch {
-      // Vanished mid-walk; the deletion below does not depend on the total.
+      unreadable.push(rel);
     }
   }
-  return bytes;
+  if (newer) return { bytes, keep: `used since the copy: ${newer} is newer` };
+  if (unreadable.length) return { bytes, keep: `could not be read: ${unreadable[0]}` };
+  return { bytes, keep: null };
 }
 
 /**
@@ -402,7 +418,8 @@ function retireRecord(
       `integrity: destination holds ${payload.length} files, migration recorded ${record.fileCount}`,
     );
   }
-  const bytesFreed = treeSizeBytes(record.from);
+  const { bytes: bytesFreed, keep } = inspectSource(record.from, completedAt);
+  if (keep) return kept(keep);
   try {
     fs.rmSync(record.from, { recursive: true, force: true });
     return { id: record.id, from: record.from, at, outcome: 'removed', bytesFreed };
@@ -421,7 +438,8 @@ function retireRecord(
  * A3: retire the legacy userData trees the migration ledger says were
  * copied, once every gate passes per record: 30-day grace from
  * `completedAt`, destination integrity (dest subtree file count >= the
- * recorded count), no `retire-legacy-user-data.off` opt-out in userData,
+ * recorded count), a source untouched since the copy and readable in full,
+ * no `retire-legacy-user-data.off` opt-out in userData,
  * the source strictly under appData, and a verified record (a pre-ledger
  * copy with `fileCount: -1` is only reported 'unverified', never deleted).
  * Removal is `fs.rmSync` recursive; every outcome lands in
@@ -466,7 +484,7 @@ function appendRetirementLog(userDataDir: string, entries: LegacyRetirementEntry
       /* first write / corrupt log -> start over */
     }
     log = log.concat(entries).slice(-MAX_RETIREMENT_LOG_ENTRIES);
-    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(userDataDir, RETIREMENT_LOG), JSON.stringify(log, null, 2) + '\n');
   } catch {
     /* audit-log failure never costs the deletion */

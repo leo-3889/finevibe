@@ -127,6 +127,9 @@ function exitDrawMode(): void {
     drawCanvas.removeEventListener('pointercancel', onDrawPointerUp, true);
     if (drawCtx) drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
     strokes = [];
+    // It covers the whole page and takes pointer events: left in place it
+    // swallows every click after draw mode.
+    drawCanvas.remove();
     drawCanvas = null;
     drawCtx = null;
   }

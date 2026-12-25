@@ -36,7 +36,6 @@ describe('resolveAppPath', () => {
     expect(rel(resolveAppPath('app://finevibe/index.js', ROOT))).toBe('index.js');
     expect(rel(resolveAppPath('app://finevibe/chunk-7QF2PLPK.js', ROOT))).toBe('chunk-7QF2PLPK.js');
     expect(rel(resolveAppPath('app://finevibe/styles.css', ROOT))).toBe('styles.css');
-    expect(rel(resolveAppPath('app://finevibe/vendor/gridstack.min.css', ROOT))).toBe('vendor/gridstack.min.css');
     expect(rel(resolveAppPath('app://finevibe/CHANGELOG.md', ROOT))).toBe('CHANGELOG.md');
   });
 

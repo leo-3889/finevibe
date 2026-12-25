@@ -21,7 +21,9 @@ vi.mock('./statusline-conflict-modal.js', () => ({
 type WarningCb = (data: SettingsWarningData) => void;
 
 const reinstall = vi.fn(async () => ({ success: true }));
+const respondConflictDialog = vi.fn();
 let warningCb: WarningCb;
+let conflictCb: (data: { foreignCommand: string }) => void;
 
 beforeEach(() => {
   vi.resetModules();
@@ -36,8 +38,8 @@ beforeEach(() => {
     },
     settings: {
       onWarning: (cb: WarningCb) => { warningCb = cb; return () => {}; },
-      onConflictDialog: () => () => {},
-      respondConflictDialog: vi.fn(),
+      onConflictDialog: (cb: typeof conflictCb) => { conflictCb = cb; return () => {}; },
+      respondConflictDialog,
       reinstall,
       validate: vi.fn(),
       declineConflict: vi.fn(),
@@ -97,5 +99,18 @@ describe('settings-guard-ui banner (SA-P1-2)', () => {
     expect(banner.message).toContain('Codex CLI');
     expect(banner.message).toContain('会话跟踪钩子');
     expect(banner.cta.label).toBe('修复设置');
+  });
+
+  it('sends the live answer only: a superseded prompt stays silent (OPEN-231)', async () => {
+    const { showStatusLineConflictModal } = await import('./statusline-conflict-modal.js');
+    vi.mocked(showStatusLineConflictModal)
+      .mockResolvedValueOnce('dismissed')
+      .mockResolvedValueOnce('keep');
+    const { initSettingsGuard } = await import('./settings-guard-ui.js');
+    initSettingsGuard();
+    conflictCb({ foreignCommand: 'a' });
+    conflictCb({ foreignCommand: 'b' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(respondConflictDialog.mock.calls).toEqual([['keep']]);
   });
 });

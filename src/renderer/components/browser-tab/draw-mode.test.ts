@@ -23,7 +23,7 @@ vi.mock('../../state/specialized-sessions.js', () => ({
 
 function makeStubInstance(overrides: Partial<Record<string, unknown>> = {}): BrowserTabInstance {
   return {
-    drawInstructionInput: { value: 'Fix the button', dispatchEvent: () => {}, focus: () => {} } as HTMLTextAreaElement,
+    drawInstructionInput: { value: 'Fix the button', dispatchEvent: () => {}, focus: () => {} } as unknown as HTMLTextAreaElement,
     urlInput: { value: 'https://example.com' } as HTMLInputElement,
     drawAttachDimsCheckbox: { checked: false } as HTMLInputElement,
     ...overrides,
@@ -108,6 +108,32 @@ describe('draw error auto-hide timer (OPEN-64)', () => {
       expect(instance.drawErrorTimer).toBeUndefined();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('sendDrawToCustomSession', () => {
+  it('opens the session in the project the capture started in', async () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    vi.stubGlobal('window', { finevibe: { browser: { saveScreenshot: async () => '/tmp/shot.png' } } });
+    const { sendDrawToCustomSession } = await import('./draw-mode.js');
+    const { promptNewSession } = await import('../tab-bar/session-menu.js');
+    const instance = makeStubInstance({
+      sessionId: 's1',
+      webview: {
+        capturePage: async () => {
+          mockState.activeProject = { id: 'proj-2', sessions: [] }; // the user switches meanwhile
+          return { toDataURL: () => 'data:image/png;base64,x' };
+        },
+      },
+      drawErrorEl: { style: {}, textContent: '' },
+    });
+    try {
+      await sendDrawToCustomSession(instance);
+      expect(promptNewSession).toHaveBeenCalledWith(expect.any(Function), expect.objectContaining({ projectId: 'proj-1' }));
+    } finally {
+      mockState.activeProject = { id: 'proj-1', sessions: [] };
+      vi.unstubAllGlobals();
     }
   });
 });

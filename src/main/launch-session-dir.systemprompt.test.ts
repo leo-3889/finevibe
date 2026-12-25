@@ -83,10 +83,12 @@ describe('systemPromptArg (audit 108 path-spelling guard)', () => {
     expect(systemPromptArg(sub, path.join(dir, 'guard'))).toBe(sub);
   });
 
-  it('leaves a multi-line prompt byte-identical (newline already means text)', () => {
+  it('routes a multi-line prompt through the file too (cmd.exe ends its command at a line break)', () => {
     const multi = `You are the CMO.
 Reply in 3 lines.`;
-    expect(systemPromptArg(multi, path.join(dir, 'guard'))).toBe(multi);
+    const written = systemPromptArg(multi, path.join(dir, 'guard'));
+    expect(written).toBe(path.join(dir, 'guard', 'system-prompt.md'));
+    expect(fs.readFileSync(written, 'utf8')).toBe(multi);
   });
 
   it('writes the Windows file branch verbatim — file contents are never re-resolved', () => {

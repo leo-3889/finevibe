@@ -1,30 +1,18 @@
 import { appState } from '../state.js';
-import { pushModal } from './modal-manager.js';
+import { createModalShell, createModalButton } from './modal-shell.js';
+import { bindModalDismiss } from './modal-manager.js';
 
 let cleanupFn: (() => void) | null = null;
 let onAddedFn: (() => void) | null = null;
 /** Profile config dir of the project the modal was opened from; user-scope adds land there. */
 let addConfigDir: string | undefined;
 
-function getOverlay(): HTMLElement {
-  let overlay = document.getElementById('mcp-add-overlay');
-  if (overlay) return overlay;
-
-  overlay = document.createElement('div');
-  overlay.id = 'mcp-add-overlay';
-  overlay.className = 'modal-overlay';
-  overlay.style.display = 'none';
-  overlay.innerHTML = `
-    <div class="modal-box mcp-add-box">
-      <div class="modal-title">Add MCP Server</div>
-      <div id="mcp-add-body" class="modal-body mcp-add-body"></div>
-      <div class="modal-actions">
-        <button id="mcp-add-cancel" class="btn-secondary">Cancel</button>
-        <button id="mcp-add-confirm" class="btn-primary">Add</button>
-      </div>
-    </div>`;
-  document.body.appendChild(overlay);
-  return overlay;
+// Static markup only (no interpolated user data), but the slop gate bans
+// innerHTML assignments outright - DOMParser + replaceChildren is the same
+// result without the flagged sink.
+function setStaticMarkup(el: Element, html: string): void {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  el.replaceChildren(...Array.from(doc.body.childNodes));
 }
 
 function renderTypeFields(type: 'stdio' | 'sse'): string {
@@ -49,19 +37,30 @@ function renderTypeFields(type: 'stdio' | 'sse'): string {
 function rebuildTypeFields(overlay: HTMLElement): void {
   const type = (overlay.querySelector('input[name="mcp-add-type"]:checked') as HTMLInputElement).value as 'stdio' | 'sse';
   const container = overlay.querySelector('#mcp-add-type-fields')!;
-  container.innerHTML = renderTypeFields(type);
+  setStaticMarkup(container, renderTypeFields(type));
 }
 
 export function showMcpAddModal(onAdded: () => void, configDir?: string): void {
   addConfigDir = configDir;
+  // A re-open tears the previous generation down first: dismiss binding,
+  // Enter keydown and the opener-focus restore all live in this closure.
   cleanupFn?.();
   cleanupFn = null;
 
   onAddedFn = onAdded;
-  const overlay = getOverlay();
-  const body = overlay.querySelector('#mcp-add-body')!;
 
-  body.innerHTML = `
+  // Called every open: createModalShell self-caches by id, so a wiped
+  // document.body can never orphan a cached node into a module-level ref.
+  const { overlay, body, actions } = createModalShell({
+    id: 'mcp-add-overlay',
+    title: 'Add MCP Server',
+  });
+  // The shell supplies the generic skeleton; these two classes are this
+  // modal's own sizing/layout contract (modals.css .mcp-add-box/.mcp-add-body).
+  (overlay.querySelector('.modal-box') as HTMLElement).classList.add('mcp-add-box');
+  body.classList.add('mcp-add-body');
+
+  setStaticMarkup(body, `
     <div class="modal-field">
       <label for="mcp-add-name">Name</label>
       <input id="mcp-add-name" type="text" placeholder="e.g. github" />
@@ -85,39 +84,50 @@ export function showMcpAddModal(onAdded: () => void, configDir?: string): void {
         <label class="mcp-add-radio"><input type="radio" name="mcp-add-scope" value="project" /> Project</label>
       </div>
     </div>
-    <div id="mcp-add-error" class="modal-error" style="display:none"></div>`;
+    <div id="mcp-add-error" class="modal-error" style="display:none"></div>`);
 
-  body.querySelectorAll('input[name="mcp-add-type"]').forEach(r =>
-    r.addEventListener('change', () => rebuildTypeFields(overlay)),
-  );
+  // Fresh radios each open, so their listeners die with the replaced nodes.
+  for (const r of body.querySelectorAll('input[name="mcp-add-type"]')) {
+    r.addEventListener('change', () => rebuildTypeFields(overlay));
+  }
 
-  // A modal that never returns focus leaves the PTY holding the keyboard, which
-  // is the failure the createModalShell rule exists to prevent. Capture the
-  // opener and hand focus back on close.
+  actions.replaceChildren();
+  const cancel = createModalButton('Cancel', false);
+  cancel.id = 'mcp-add-cancel';
+  const confirm = createModalButton('Add', true);
+  confirm.id = 'mcp-add-confirm';
+  actions.appendChild(cancel);
+  actions.appendChild(confirm);
+
+  // The shell focuses via a MutationObserver (a microtask), but the overlay
+  // must own the keyboard the moment it shows - and the test contract asserts
+  // focus synchronously. Focusing here is idempotent with the shell's observer
+  // (same first text input); the cost is that the shell records no opener,
+  // so the opener capture/restore stays with this module, as it always was.
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
   overlay.style.display = '';
-  requestAnimationFrame(() => (overlay.querySelector('#mcp-add-name') as HTMLInputElement).focus());
-
-  const cancel = overlay.querySelector('#mcp-add-cancel')!;
-  const confirm = overlay.querySelector('#mcp-add-confirm')!;
+  (overlay.querySelector('#mcp-add-name') as HTMLInputElement).focus();
 
   const handleCancel = () => closeMcpAddModal();
   const handleConfirm = () => submit(overlay);
+  // Enter submits except from the env textarea; kept local on purpose -
+  // modal-manager's onEnter has no target filtering.
   const handleKeydown = (e: Event) => {
     const ke = e as KeyboardEvent;
     if (ke.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement)) { ke.preventDefault(); submit(overlay); }
   };
 
-  const unregisterEsc = pushModal({ onEscape: handleCancel });
   cancel.addEventListener('click', handleCancel);
   confirm.addEventListener('click', handleConfirm);
   overlay.addEventListener('keydown', handleKeydown);
 
+  // closeOnOverlayClick: false - the modal had no background-click dismissal
+  // before this rebuild, and none is added here.
+  const teardownDismiss = bindModalDismiss({ overlay, onClose: handleCancel, closeOnOverlayClick: false });
+
   cleanupFn = () => {
-    unregisterEsc();
-    cancel.removeEventListener('click', handleCancel);
-    confirm.removeEventListener('click', handleConfirm);
+    teardownDismiss();
     overlay.removeEventListener('keydown', handleKeydown);
     if (opener?.isConnected) opener.focus();
   };

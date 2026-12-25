@@ -7,6 +7,12 @@ vi.mock('../../main/session-report-extension', () => ({
   sessionReportPath: (dir: string) => `${dir}/session-report.ndjson`,
   SESSION_REPORT_ENV: 'FINEVIBE_SESSION_REPORT',
 }));
+// On Windows a prompt of several lines goes to a file and argv names it
+// (launch-session-dir.test.ts covers that); this suite reads the text itself.
+vi.mock('../../main/launch-session-dir', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../main/launch-session-dir')>(),
+  systemPromptArg: (prompt: string) => prompt,
+}));
 import { LEAD_CHARTER_MAX_BYTES, type ProjectLead, type ProjectRecord, type ProviderId } from '../../shared/types';
 import type { CliProvider } from '../../main/providers/provider';
 import { ClaudeProvider } from '../../main/providers/claude-provider';

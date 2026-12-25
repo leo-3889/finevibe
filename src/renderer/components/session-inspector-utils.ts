@@ -5,6 +5,7 @@ import { getTerminalInstance } from './terminal-pane.js';
 import { inspectorState } from './session-inspector-state-ui.js';
 import { isCliSession } from '../session-utils.js';
 import { escapeHtml } from './escape-html.js';
+import { hasKey, t } from '../i18n.js';
 
 // Re-exported for the existing importers of this module (row 24 dedupe: the
 // body moved to escape-html.ts, the documented PA-34 home).
@@ -41,19 +42,26 @@ export function renderUnsupportedGuard(
     // completely.
     const empty = document.createElement('div');
     empty.className = 'inspector-empty';
-    empty.textContent = `${label} is not supported for ${name} sessions`;
+    empty.textContent = t('sessionInspector.unsupportedFor', { label, name });
     container.replaceChildren(empty);
     return true;
   }
   return false;
 }
 
-export function emptyMessage(fallback: string): string {
+export type InspectorEmptyKind = 'events' | 'toolCalls' | 'contextData';
+
+export function emptyMessage(kind: InspectorEmptyKind): string {
+  const fallback = kind === 'events' ? t('sessionInspector.noEventsYet')
+    : kind === 'toolCalls' ? t('sessionInspector.noToolCallsYet')
+    : t('sessionInspector.noContextDataYet');
   if (!inspectorState.inspectedSessionId) return fallback;
   const instance = getTerminalInstance(inspectorState.inspectedSessionId);
   if (!instance?.wasResumed) return fallback;
-  const label = fallback.toLowerCase().includes('tool') ? 'tools' : fallback.toLowerCase().includes('context') ? 'context' : 'history';
-  return `Session resumed — ${label} not available`;
+  const label = kind === 'toolCalls' ? t('sessionInspector.resumedTools')
+    : kind === 'contextData' ? t('sessionInspector.resumedContext')
+    : t('sessionInspector.resumedHistory');
+  return t('sessionInspector.sessionResumedNotAvailable', { label });
 }
 
 export function createToolInputEl(toolInput: unknown): HTMLPreElement {
@@ -117,7 +125,7 @@ export function createToolDetailEl(toolInput: unknown, rawToolName?: string): HT
 
     const labelEl = document.createElement('span');
     labelEl.className = 'inspector-tool-detail-label';
-    labelEl.textContent = 'Raw Tool';
+    labelEl.textContent = t('sessionInspector.rawTool');
 
     const valueEl = document.createElement('span');
     valueEl.className = 'inspector-tool-detail-value';
@@ -150,7 +158,7 @@ export function makeExpandable(row: HTMLElement, key: string, selector: string, 
 }
 
 export function agentLabel(ev: InspectorEvent): string {
-  return ev.agent_type || ev.agent_id || 'Subagent';
+  return ev.agent_type || ev.agent_id || t('sessionInspector.subagent');
 }
 
 export function isAgentEvent(ev: InspectorEvent): boolean {
@@ -174,22 +182,22 @@ export function createAgentDetailEl(ev: InspectorEvent, duration: number | null)
   el.addEventListener('click', (e) => e.stopPropagation());
 
   const entries: [string, string][] = [];
-  if (ev.agent_type) entries.push(['Type', ev.agent_type]);
-  if (ev.agent_id) entries.push(['ID', ev.agent_id]);
+  if (ev.agent_type) entries.push([t('sessionInspector.agentDetailType'), ev.agent_type]);
+  if (ev.agent_id) entries.push([t('sessionInspector.agentDetailId'), ev.agent_id]);
 
   if (ev.type === 'subagent_stop') {
-    if (duration !== null) entries.push(['Duration', formatDuration(duration)]);
-    if (ev.agent_transcript_path) entries.push(['Transcript', ev.agent_transcript_path]);
+    if (duration !== null) entries.push([t('sessionInspector.agentDetailDuration'), formatDuration(duration)]);
+    if (ev.agent_transcript_path) entries.push([t('sessionInspector.agentDetailTranscript'), ev.agent_transcript_path]);
     if (ev.last_assistant_message) {
       const msg = ev.last_assistant_message.length > 500
         ? ev.last_assistant_message.slice(0, 500) + '...'
         : ev.last_assistant_message;
-      entries.push(['Result', msg]);
+      entries.push([t('sessionInspector.agentDetailResult'), msg]);
     }
   }
 
   if (entries.length === 0) {
-    el.textContent = 'No additional details';
+    el.textContent = t('sessionInspector.noAdditionalDetails');
     return el;
   }
 
@@ -212,9 +220,12 @@ export function createAgentDetailEl(ev: InspectorEvent, duration: number | null)
 
 export function formatRelativeTime(ms: number): string {
   const totalSec = Math.floor(ms / 1000);
-  const min = Math.floor(totalSec / 60);
+  const hr = Math.floor(totalSec / 3600);
+  const min = Math.floor((totalSec % 3600) / 60);
   const sec = totalSec % 60;
-  return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  const mm = String(min).padStart(2, '0');
+  const ss = String(sec).padStart(2, '0');
+  return hr > 0 ? `${hr}:${mm}:${ss}` : `${String(min).padStart(2, '0')}:${ss}`;
 }
 
 export function formatDuration(ms: number): string {
@@ -247,33 +258,8 @@ export function badgeClass(type: string): string {
 }
 
 export function badgeLabel(type: string): string {
-  switch (type) {
-    case 'user_prompt': return 'Prompt';
-    case 'tool_use': return 'Tool';
-    case 'pre_tool_use': return 'Pre-Tool';
-    case 'tool_failure': return 'Failure';
-    case 'stop': return 'Done';
-    case 'stop_failure': return 'Error';
-    case 'session_start': return 'Start';
-    case 'session_end': return 'End';
-    case 'permission_request': return 'Input';
-    case 'permission_denied': return 'Denied';
-    case 'subagent_start': return 'Agent';
-    case 'subagent_stop': return 'Agent';
-    case 'notification': return 'Notify';
-    case 'pre_compact': return 'Compact';
-    case 'post_compact': return 'Compact';
-    case 'task_created': return 'Task+';
-    case 'task_completed': return 'Task OK';
-    case 'worktree_remove': return 'Worktree-';
-    case 'cwd_changed': return 'CWD';
-    case 'file_changed': return 'File';
-    case 'config_change': return 'Config';
-    case 'elicitation': return 'Ask';
-    case 'elicitation_result': return 'Answer';
-    case 'instructions_loaded': return 'Instr';
-    case 'teammate_idle': return 'Idle';
-    case 'status_update': return 'Status';
-    default: return escapeHtml(type);
-  }
+  // OPEN-152: labels live in the locale files under `badgeLabels`, keyed by the
+  // exact event type. Unknown types fall through to the raw type (OPEN-123).
+  const key = `sessionInspector.badgeLabels.${type}`;
+  return hasKey(key) ? t(key) : type;
 }

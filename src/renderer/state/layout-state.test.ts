@@ -201,6 +201,16 @@ describe('batch removals', () => {
   });
 });
 
+describe('batch removals from a tab that is already gone', () => {
+  it('remove nothing', () => {
+    const { project } = addProjectWithSessions(3);
+    appState.removeOtherSessions(project.id, 'gone');
+    appState.removeSessionsFromRight(project.id, 'gone');
+    appState.removeSessionsFromLeft(project.id, 'gone');
+    expect(appState.activeProject!.sessions).toHaveLength(3);
+  });
+});
+
 describe('reorderSession()', () => {
   it('moves session to a different index', () => {
     const { project, sessions } = addProjectWithSessions(3);
@@ -245,3 +255,25 @@ describe('toggleSwarm() sync new CLI sessions', () => {
   });
 });
 
+
+describe('pinned project tools lead the strip', () => {
+  it('kanban and team are the first two tabs whatever order they were opened in', () => {
+    const project = addProject();
+    appState.openTeamTab(project.id);
+    appState.openKanbanTab(project.id);
+    const s1 = appState.addSession(project.id, 'Session 1')!;
+    const types = appState.activeProject!.sessions.map((s) => s.type ?? 'cli');
+    expect(types).toEqual(['kanban', 'team', 'cli']);
+    expect(appState.activeProject!.sessions[2].id).toBe(s1.id);
+  });
+
+  it('a reorder cannot push another tab ahead of them', () => {
+    const project = addProject();
+    appState.openKanbanTab(project.id);
+    appState.openTeamTab(project.id);
+    const s1 = appState.addSession(project.id, 'Session 1')!;
+    appState.reorderSession(project.id, s1.id, 0);
+    const types = appState.activeProject!.sessions.map((s) => s.type ?? 'cli');
+    expect(types).toEqual(['kanban', 'team', 'cli']);
+  });
+});

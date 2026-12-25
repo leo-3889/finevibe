@@ -141,7 +141,7 @@ describe('updateTabStatus tooltips (P3-9)', () => {
     const fileTab = { id: 'fr', name: 'notes.md', type: 'file-reader', fileReaderPath: '/repo/notes.md' };
     activeProject = project('p1', [cliSession('s1', 'alpha'), fileTab as never]);
     render();
-    const el = tabListEl.querySelector('.tab-item[data-session-id="fr"]')!;
+    const el = tabListEl.querySelector<HTMLElement>('.tab-item[data-session-id="fr"]')!;
     const pathTooltip = el.title;
     expect(pathTooltip).toContain('/repo/notes.md');
 
@@ -149,7 +149,7 @@ describe('updateTabStatus tooltips (P3-9)', () => {
     expect(el.title).toBe(pathTooltip);
 
     // The CLI tab next to it does take the status tooltip.
-    const cliEl = tabListEl.querySelector('.tab-item[data-session-id="s1"]')!;
+    const cliEl = tabListEl.querySelector<HTMLElement>('.tab-item[data-session-id="s1"]')!;
     updateTabStatus('s1', 'working');
     expect(cliEl.title).toContain('working');
     expect(cliEl.title).not.toBe(pathTooltip);
@@ -157,38 +157,38 @@ describe('updateTabStatus tooltips (P3-9)', () => {
 });
 
 describe('lead badge on the project tab (team-lead-persona-plan M1)', () => {
-  const overview = { id: 'pt', name: 'Overview', type: 'project-tab' };
+  const kanban = { id: 'pt', name: 'Project p1 - Kanban', type: 'kanban' };
   function tabNameHtml() {
     return tabListEl.querySelector('.tab-item[data-session-id="pt"] .tab-name')!.innerHTML;
   }
 
   it('renders no badge for a project that has no lead (the pre-feature byte-identical tab)', () => {
-    activeProject = project('p1', [overview as never]);
+    activeProject = project('p1', [kanban as never]);
     render();
     expect(tabListEl.querySelector('.tab-lead-badge')).toBeNull();
   });
 
   it('renders no badge when the stored lead is disabled', () => {
-    const p = project('p1', [overview as never]);
+    const p = project('p1', [kanban as never]);
     (p as { lead?: unknown }).lead = { name: 'Tech Lead', charter: '', enabled: false };
     activeProject = p;
     render();
     expect(tabListEl.querySelector('.tab-lead-badge')).toBeNull();
   });
 
-  it('badges the overview tab, and only it, when the lead is enabled', () => {
-    const p = project('p1', [overview as never, cliSession('s1', 'alpha')]);
+  it('badges the kanban tab, and only it, when the lead is enabled', () => {
+    const p = project('p1', [kanban as never, cliSession('s1', 'alpha')]);
     (p as { lead?: unknown }).lead = { name: 'Tech Lead', charter: '', enabled: true };
     activeProject = p;
     render();
     const badge = tabListEl.querySelector('.tab-lead-badge')!;
     expect(badge.textContent).toBe('LEAD');
-    expect(tabNameHtml()).toContain('Project p1 - Overview');
+    expect(tabNameHtml()).toContain('Project p1 - Kanban');
     expect(tabListEl.querySelector('.tab-item[data-session-id="s1"] .tab-lead-badge')).toBeNull();
   });
 
   it('keeps the badge through a metadata patch (the surgical patch path)', () => {
-    const p = project('p1', [overview as never]);
+    const p = project('p1', [kanban as never]);
     (p as { lead?: unknown }).lead = { name: 'Tech Lead', charter: '', enabled: true };
     activeProject = p;
     render();

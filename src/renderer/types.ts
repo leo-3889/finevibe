@@ -1,5 +1,5 @@
-export type { McpServer, Agent, Skill, Command, ProviderConfig, ClaudeConfig, GitWorktree, GitFileEntry, CostData, McpResult, ProviderId, CliProviderMeta, CliProviderCapabilities, StatsCache, ReadinessResult, ReadinessCategory, ReadinessCheck, ReadinessCheckStatus, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload } from '../shared/types.js';
-import type { BackgroundTask, CostData, ProviderConfig, GitWorktree, McpResult, CliSessionStatus, ProviderId, CliProviderMeta, StatsCache, ReadinessResult, TopFilesResult, FsChange, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, InspectorEvent, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, ReadFileResult, FileStatResult, DeepSearchResult, DeepSearchScope, GithubFetchResult, GithubRepo, StartupPrefs, ArchivedSession, LeadReviewNote } from '../shared/types.js';
+export type { McpServer, Agent, Skill, Command, ProviderConfig, ProviderConfigSection, ClaudeConfig, GitWorktree, GitFileEntry, CostData, McpResult, ProviderId, CliProviderMeta, CliProviderCapabilities, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload } from '../shared/types.js';
+import type { BackgroundTask, CostData, ProviderConfig, GitWorktree, McpResult, CliSessionStatus, ProviderId, CliProviderMeta, FsChange, ChromeProfile, ChromeImportOptions, ChromeImportProgress, ChromeImportResult, ClipboardSource, ClipboardPastePayload, InspectorEvent, ToolFailureData, SettingsWarningData, SettingsValidationResult, StatusLineConflictData, ReadFileResult, FileStatResult, DeepSearchResult, DeepSearchScope, StartupPrefs, ArchivedSession, LeadReviewNote } from '../shared/types.js';
 import type { ImportableLegacyProject } from '../shared/types.js';
 import type { DiskHealth, PerfStats } from '../shared/types.js';
 
@@ -44,7 +44,6 @@ export interface FinevibeApi {
     cloneRepo(url: string, destPath: string): Promise<{ ok: boolean; error?: string }>;
     ensureDirectory(dirPath: string): Promise<{ ok: boolean; path?: string; error?: string }>;
     listFiles(cwd: string, query: string): Promise<string[]>;
-    topFilesByTokens(cwd: string, limit: number): Promise<TopFilesResult>;
     exists(filePath: string): Promise<boolean>;
     readFile(filePath: string): Promise<ReadFileResult>;
     stat(filePath: string): Promise<FileStatResult>;
@@ -115,6 +114,8 @@ export interface FinevibeApi {
   };
   perf: {
     reportBoot(ms: number): void;
+    /** OPEN-28 prereq: the renderer's PerformanceObserver FCP time (ms). */
+    reportPaint(ms: number): void;
     onStats(callback: (sample: PerfStats) => void): () => void;
   };
   app: {
@@ -151,16 +152,6 @@ export interface FinevibeApi {
     // copy of the interface had drifted and omitted them, so the widget's
     // calls type-errored.
     addServer(name: string, config: unknown, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<McpResult>;
-    removeServer(name: string, filePath: string, scope: 'user' | 'project', projectPath?: string, configDir?: string): Promise<McpResult>;
-  };
-  readiness: {
-    analyze(projectPath: string, excludedProviders?: string[]): Promise<ReadinessResult>;
-  };
-  github: {
-    isAvailable(): Promise<boolean>;
-    detectRepo(projectPath: string): Promise<GithubRepo | null>;
-    listPRs(repo: string, state: 'open' | 'closed' | 'all', max: number): Promise<GithubFetchResult>;
-    listIssues(repo: string, state: 'open' | 'closed' | 'all', max: number): Promise<GithubFetchResult>;
   };
   settings: {
     onWarning(callback: (data: SettingsWarningData) => void): () => void;
@@ -169,9 +160,6 @@ export interface FinevibeApi {
     reinstall(providerId?: ProviderId, configDir?: string, projectPath?: string): Promise<{ success: boolean; error?: string }>;
     validate(providerId?: ProviderId, projectPath?: string, configDir?: string): Promise<SettingsValidationResult>;
     declineConflict(configDir?: string, foreignCommand?: string | null): void;
-  };
-  stats: {
-    getCache(): Promise<StatsCache | null>;
   };
   clipboard: {
     write(text: string, source?: ClipboardSource): void;

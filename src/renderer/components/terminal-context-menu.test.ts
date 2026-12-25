@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { showTerminalContextMenu, hideTerminalContextMenu } from './terminal-context-menu.js';
 
 function makeMockTerminal(hasSelection = false, selection = '') {
@@ -15,10 +15,10 @@ function makeMockTerminal(hasSelection = false, selection = '') {
 }
 
 describe('terminal-context-menu', () => {
-  let writeToPty: ReturnType<typeof vi.fn>;
+  let writeToPty: Mock<(data: string) => void>;
 
   beforeEach(() => {
-    writeToPty = vi.fn();
+    writeToPty = vi.fn<(data: string) => void>();
   });
 
   afterEach(() => {

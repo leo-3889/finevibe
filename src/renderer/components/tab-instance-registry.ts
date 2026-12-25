@@ -1,7 +1,7 @@
 /**
  * Row 28: the shared tab-pane instance registry.
  *
- * project-tab, team and kanban each kept a verbatim copy of the same
+ * team and kanban each kept a verbatim copy of the same
  * singleton (interface + `Map<sessionId, instance>` + getter) - a 0.60-0.62
  * mirror family from the code-cleanup audit. One generic registry; each
  * feature's `instance.ts` stays as the typed 3-line re-export so every

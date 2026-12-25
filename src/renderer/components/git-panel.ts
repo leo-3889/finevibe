@@ -1,5 +1,5 @@
 import { appState, ProjectRecord } from '../state.js';
-import { onChange as onGitStatusChange, gitChangeCount, gitStatusErrored, getActiveGitPath, getWorktrees, setActiveWorktree, onWorktreeChange } from '../git-status.js';
+import { onChange as onGitStatusChange, gitChangeCount, gitMissing, gitStatusErrored, getActiveGitPath, getWorktrees, setActiveWorktree, onWorktreeChange } from '../git-status.js';
 import { onChange as onStatusChange } from '../session-activity.js';
 import { showFileViewer } from './file-viewer.js';
 import { areaLabel } from '../dom-utils.js';
@@ -261,26 +261,26 @@ function refreshMounted(): void {
     gitPanelEl.appendChild(body);
   }
 
-  if (gitStatusErrored(project.id)) {
-    // C5G-05: an oversized `git status` (ENOBUFS) yields no counts — showing
-    // "No uncommitted changes" hides real changes behind a clean-tree lie.
-    loadGeneration++;
-    body.innerHTML = '<div class="config-empty">Too many changes to list — open a terminal to inspect</div>';
-    lastFilesKey = '';
-    displayedGitPath = null;
-    return;
-  }
-
-  const total = gitChangeCount(project.id);
-  if (total === null || total === 0) {
-    loadGeneration++;
-    body.innerHTML = '<div class="config-empty">No uncommitted changes</div>';
-    lastFilesKey = '';
-    displayedGitPath = null;
-    return;
-  }
+  // C5G-05: a cut-off `git status` or a missing git yields no counts — showing
+  // "No uncommitted changes" hides real changes behind a clean-tree lie.
+  if (gitStatusErrored(project.id)) return showMessage(body, LIST_UNAVAILABLE);
+  if (gitMissing(project.id)) return showMessage(body, 'Git was not found — install it, then restart FineVibe');
+  if (!gitChangeCount(project.id)) return showMessage(body, 'No uncommitted changes');
 
   loadFiles(body, getActiveGitPath(project.id));
+}
+
+const LIST_UNAVAILABLE = 'Could not list the changes (too many, or git took too long) — open a terminal to inspect';
+
+/** Replace the file list with one line of text, dropping any load in flight. */
+function showMessage(body: HTMLElement, message: string): void {
+  loadGeneration++;
+  const el = document.createElement('div');
+  el.className = 'config-empty';
+  el.textContent = message;
+  body.replaceChildren(el);
+  lastFilesKey = '';
+  displayedGitPath = null;
 }
 
 async function loadFiles(body: HTMLElement, gitPath: string): Promise<void> {
@@ -298,9 +298,7 @@ async function loadFiles(body: HTMLElement, gitPath: string): Promise<void> {
     files = await window.finevibe.git.getFiles(gitPath) as GitFileEntry[];
   } catch {
     if (gen !== loadGeneration) return;
-    body.innerHTML = '';
-    lastFilesKey = '';
-    displayedGitPath = null;
+    showMessage(body, LIST_UNAVAILABLE);
     return;
   }
 
@@ -411,7 +409,8 @@ export function initGitPanel(): void {
   // Refresh when git status counts change
   onGitStatusChange((projectId, status) => {
     if (projectId !== appState.activeProjectId) return;
-    const key = `${status.staged}:${status.modified}:${status.untracked}:${status.conflicted}`;
+    // The flags too: "git was not found" and "cut off" both carry zero counts.
+    const key = JSON.stringify([status.staged, status.modified, status.untracked, status.conflicted, status.errored, status.gitNotFound]);
     if (key !== lastCountKey) {
       lastCountKey = key;
       lastFilesKey = '';
@@ -419,10 +418,10 @@ export function initGitPanel(): void {
     }
   });
 
-  // Refresh on session working → waiting transition (don't clear lastFilesKey —
+  // Refresh on session start and on working → waiting/completed (don't clear lastFilesKey —
   // poll() in git-status.ts handles that when status actually changes)
   onStatusChange((_sessionId, status) => {
-    if (status === 'waiting' || status === 'completed') {
+    if (status === 'ready' || status === 'waiting' || status === 'completed') {
       scheduleRefresh();
     }
   });

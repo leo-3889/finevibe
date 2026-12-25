@@ -17,11 +17,19 @@ type ToolAlertCallback = (alert: ToolAlert) => void;
 const alertedPerSession = new Map<string, Set<string>>();
 const alertListeners: ToolAlertCallback[] = [];
 
-export function onToolAlert(callback: ToolAlertCallback): void {
+export function onToolAlert(callback: ToolAlertCallback): () => void {
   alertListeners.push(callback);
+  return () => {
+    const i = alertListeners.indexOf(callback);
+    if (i >= 0) alertListeners.splice(i, 1);
+  };
 }
 
 function extractCommand(cmd: string): string {
+  // OPEN-227 (documented ceiling): returns the first non-env token only —
+  // `cd /tmp && gh ...`, pipelines, redirects and quoted paths yield that
+  // first token, not the real tool. Stripping shell operators is deferred
+  // until a real miss is reported.
   const parts = cmd.trim().split(/\s+/);
   for (const part of parts) {
     if (part.includes('=') || part === 'sudo' || part === 'env') continue;
@@ -78,7 +86,15 @@ export function handleToolFailure(sessionId: string, data: ToolFailureData): voi
 
   alerted.add(dedupKey);
 
-  for (const cb of alertListeners) cb({ sessionId, projectId: project.id, tool, reason });
+  // OPEN-227: one throwing listener must not skip the others — the dedup entry
+  // is already recorded, so a skipped alert would be suppressed permanently.
+  for (const cb of alertListeners) {
+    try {
+      cb({ sessionId, projectId: project.id, tool, reason });
+    } catch (err) {
+      console.warn('tool alert listener failed', err);
+    }
+  }
 }
 
 export function initToolDetector(): void {

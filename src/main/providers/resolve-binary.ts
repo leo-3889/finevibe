@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
-import { execSync, execFile } from 'child_process';
+import { execSync, execFileSync, execFile } from 'child_process';
 import { promisify } from 'util';
 import { getFullPath, getFullPathAsync } from '../pty-manager';
 import { isWin, whichCmd } from '../platform';
@@ -44,10 +44,14 @@ function findBinaryInDir(dir: string, binaryName: string): string | null {
 
 function whichBinary(binaryName: string, envPath: string): string | null {
   try {
-    const resolved = execSync(`${whichCmd} "${binaryName}"`, {
+    // `where`/`which` are .exe-level binaries; the name goes as a plain argv
+    // entry, never through a shell string (a resolved path with a space or `$`
+    // must not be re-parsed by the shell).
+    const resolved = execFileSync(whichCmd, [binaryName], {
       env: { ...process.env, PATH: envPath },
       encoding: 'utf-8',
       timeout: 3000,
+      windowsHide: true,
     }).trim();
     // 'where' on Windows may return multiple lines — take the first
     const firstLine = resolved.split(/\r?\n/)[0];
@@ -59,11 +63,13 @@ function whichBinary(binaryName: string, envPath: string): string | null {
 
 // Cached result of `npm prefix -g` (Windows only, avoids repeated subprocess spawns)
 let cachedNpmPrefix: string | null | undefined;
+let pendingNpmPrefix: Promise<string | null> | null = null;
 
 /** @internal Test-only: drop the `npm prefix -g` memo (order-independence
  * audit - the memo is process state; test suites must own a clean probe). */
 export function _resetNpmPrefixMemoForTesting(): void {
   cachedNpmPrefix = undefined;
+  pendingNpmPrefix = null;
 }
 
 function getNpmGlobalPrefix(fullPath: string): string | null {
@@ -116,7 +122,7 @@ async function fileExistsAsync(filePath: string): Promise<boolean> {
 /**
  * Row 17: async twin of {@link resolveBinary} for the PTY spawn lane.
  *
- * The sync one spawns `which`/`where` (`execSync`, 3 s cap) and, on Windows,
+ * The sync one spawns `which`/`where` (`execFileSync` argv, 3 s cap) and, on Windows,
  * `npm prefix -g` (`execSync`, 5 s cap) and stat-walks the common bin dirs.
  * The per-provider `BinaryCache` is cold on the FIRST launch of each provider
  * per app run — the PA-01 boot fan-out warms the AVAILABILITY cache
@@ -183,9 +189,9 @@ function resolveBinaryUncached(binaryName: string, fullPath: string): string {
 }
 
 // Availability probe cache (audit P3-5): the probe below walks every common
-// bin dir, scans nvm, and spawns `which`/`npm prefix -g` — on every
-// `provider.validatePrerequisites()` call (startup, readiness analysis, the
-// provider IPC). Positive results are cached for the process, matching
+// bin dir, scans nvm, and spawns `which`/`npm prefix -g` - on every
+// `provider.validatePrerequisites()` call (startup, the provider IPC). Positive
+// results are cached for the process, matching
 // resolveBinary's resolved-path cache; negative results expire after
 // NEGATIVE_PROBE_TTL_MS so a CLI installed after app start is picked up
 // without a restart. invalidateBinaryCache() clears both on provider
@@ -357,20 +363,41 @@ async function whichBinaryAsync(binaryName: string, envPath: string): Promise<st
   }
 }
 
-async function getNpmGlobalPrefixAsync(fullPath: string): Promise<string | null> {
-  if (!isWin) return null;
-  if (cachedNpmPrefix !== undefined) return cachedNpmPrefix;
+/** Disk-tier key of the npm prefix. Binary names never contain a space. */
+const NPM_PREFIX_ENTRY = 'npm prefix -g';
+/** npm takes seconds to answer and the prefix practically never changes; a day bounds a stale one. */
+const NPM_PREFIX_TTL_MS = 24 * 60 * 60 * 1000;
+
+function getNpmGlobalPrefixAsync(fullPath: string): Promise<string | null> {
+  if (!isWin) return Promise.resolve(null);
+  if (cachedNpmPrefix !== undefined) return Promise.resolve(cachedNpmPrefix);
+  // Shared while in flight: the boot fan-out asks once per missing CLI.
+  return pendingNpmPrefix ??= readNpmGlobalPrefix(fullPath).then((prefix) => {
+    pendingNpmPrefix = null;
+    return cachedNpmPrefix = prefix;
+  });
+}
+
+/** The disk tier's answer while it is fresh, else npm's own. A failed or timed-out npm is not persisted. */
+async function readNpmGlobalPrefix(fullPath: string): Promise<string | null> {
+  const disk = probeCacheDir ? await loadDiskCache() : null;
+  const entry = disk?.get(NPM_PREFIX_ENTRY);
+  if (entry?.path && entry.pathEnv === fullPath && Date.now() - entry.checkedAt < NPM_PREFIX_TTL_MS) return entry.path;
   try {
     const { stdout } = await execFileAsync('npm', ['prefix', '-g'], {
       encoding: 'utf-8', timeout: 5000, windowsHide: true,
       env: { ...process.env, PATH: fullPath },
       shell: true,
     });
-    cachedNpmPrefix = String(stdout).trim() || null;
+    const prefix = String(stdout).trim() || null;
+    if (prefix && disk) {
+      disk.set(NPM_PREFIX_ENTRY, { exists: true, path: prefix, mtimeMs: null, pathEnv: fullPath, checkedAt: Date.now() });
+      scheduleDiskCacheWrite();
+    }
+    return prefix;
   } catch {
-    cachedNpmPrefix = null;
+    return null;
   }
-  return cachedNpmPrefix;
 }
 
 async function findBinaryInDirAsync(dir: string, binaryName: string): Promise<string | null> {

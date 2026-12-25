@@ -1,6 +1,6 @@
 import { STOP_INFLIGHT_TRUST_MS } from '../shared/constants';
 import type { BackgroundTask, CliSessionStatus, InspectorEvent } from '../shared/types';
-export type SessionStatus = 'working' | 'waiting' | 'idle' | 'completed' | 'input' | 'stopped';
+export type SessionStatus = CliSessionStatus | 'stopped';
 
 /**
  * The typographic glyph shown for each status (replaces the colored dot).
@@ -13,7 +13,8 @@ export const STATUS_GLYPH: Record<SessionStatus, string> = {
   waiting: '?',
   input: '??',
   completed: '✓',
-  idle: '·',
+  // The CLI is up and nothing has been asked of it yet (a new or restored tab).
+  ready: '·',
   // Never started in this app run: a session restored from state whose pane was
   // never opened. Not what PTY exit shows: that removes the session record
   // entirely, so an exited session renders no glyph here at all.
@@ -46,17 +47,45 @@ const backgroundListeners: ((sessionId: string) => void)[] = [];
 //   - `background_tasks` (preferred): a subagent/teammate/workflow entry that
 //     hangs around in the task registry holds the session indefinitely, and the
 //     payload carries no per-task timestamp to age it out — so this backstop is
-//     the *only* escape hatch on that path.
+//     the *only* escape hatch on that path. (PTY output now defers even this:
+//     a session whose PTY never goes silent for 10 min is never backstopped by
+//     design - output = alive. A printing-but-hung CLI keeps 'working' until
+//     its PTY goes quiet.)
 //   - the legacy <sid>.subagents counter (fallback, older CLIs): a lost
 //     SubagentStop, a race between concurrent subagent hooks, or an
 //     auto-compact SessionStart reset can leave the count too high.
 //
-// So: arm a fallback whenever a Stop resolves to 'working'; if the session then
-// goes silent, complete it. Any later hook event counts as activity and cancels
-// the pending fallback. The window matches the hook-side staleness guard
-// (STOP_STALE_MS).
+// So: arm a fallback whenever a Stop resolves to 'working'; the fallback fires
+// only after a full STOP_FALLBACK_MS with NO activity from either of the two
+// sources that prove a turn is alive:
+//   - hook events: any later hook event cancels the pending fallback outright.
+//   - PTY output (noteSessionActivity): a long single tool call emits no hook
+//     event for its whole run, while the CLI keeps redrawing its spinner into
+//     the PTY. Counting only hook events flipped live sessions to 'completed'
+//     mid-turn, so PTY output defers the firing instead: the defer branch
+//     re-arms a FULL STOP_FALLBACK_MS window, so the backstop fires at the
+//     first 10-min checkpoint that is >= 10 min after the last PTY chunk
+//     (worst case ~20 min after the Stop). A truly silent/dead session still
+//     completes.
 const STOP_FALLBACK_MS = STOP_INFLIGHT_TRUST_MS;
 const stopFallbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+// Last PTY-output timestamp per session (ms). Bounded: keys are session ids
+// gated by sessions.has and dropped in removeSession/_resetForTesting -
+// the renderer-side teardown convention (module-map-governance.test.ts scans
+// src/main only and does not cover this file).
+const lastPtyActivity = new Map<string, number>();
+
+/**
+ * Record that a session's PTY produced output. Called per chunk from the
+ * pty.onData wiring, so it must stay O(1): one Map write, no timers. Only an
+ * armed fallback timer defers itself with this; an unarmed session costs
+ * nothing beyond the write.
+ */
+export function noteSessionActivity(sessionId: string): void {
+  if (!sessions.has(sessionId)) return;
+  lastPtyActivity.set(sessionId, Date.now());
+}
 
 function clearStopFallback(sessionId: string): void {
   const timer = stopFallbackTimers.get(sessionId);
@@ -68,6 +97,18 @@ function clearStopFallback(sessionId: string): void {
 
 function armStopFallback(sessionId: string): void {
   stopFallbackTimers.set(sessionId, setTimeout(() => {
+    const since = Date.now() - (lastPtyActivity.get(sessionId) ?? 0);
+    if (since < STOP_FALLBACK_MS) {
+      // Live PTY output since the last check: defer by re-arming a FULL
+      // window, so the backstop fires at the first 10-min checkpoint that is
+      // >= 10 min after the last PTY chunk. Re-arm only while still
+      // 'working': the in-flight release (noteInspectorEvents) does not clear
+      // this timer, so a completed session with a printing PTY must not keep
+      // cycling it.
+      stopFallbackTimers.delete(sessionId);
+      if (sessions.get(sessionId)?.status === 'working') armStopFallback(sessionId);
+      return;
+    }
     stopFallbackTimers.delete(sessionId);
     const st = sessions.get(sessionId);
     if (st && st.status === 'working') {
@@ -95,6 +136,7 @@ function armStopFallback(sessionId: string): void {
  */
 const inFlight = new Map<string, Set<string>>();
 const pendingCompleted = new Set<string>();
+let idlessStarts = 0;
 
 function clearInFlight(sessionId: string): void {
   inFlight.delete(sessionId);
@@ -108,12 +150,14 @@ export function noteInspectorEvents(sessionId: string, events: readonly Inspecto
     if (ev.type === 'subagent_start') {
       const set = inFlight.get(sessionId) ?? new Set<string>();
       // ponytail: id-less starts are a legacy-payload edge case; one key each.
-      set.add(ev.agent_id || `#${set.size}`);
+      set.add(ev.agent_id || `#${idlessStarts++}`);
       inFlight.set(sessionId, set);
     } else if (ev.type === 'subagent_stop') {
       const set = inFlight.get(sessionId);
       if (!set) continue;
-      set.delete(ev.agent_id || '');
+      // An id-less stop ends one id-less start: nothing tells them apart.
+      const ended = ev.agent_id || [...set].find((id) => id.startsWith('#'));
+      if (ended) set.delete(ended);
       if (!set.size) inFlight.delete(sessionId);
     } else if (ev.type === 'stop' || ev.type === 'stop_failure'
       || ev.type === 'session_end' || ev.type === 'user_prompt') {
@@ -133,9 +177,6 @@ function setStatus(sessionId: string, status: SessionStatus): void {
   for (const cb of listeners) cb(sessionId, status);
 }
 
-/**
- * Called when a hook-based status event is received from the main process.
- */
 /** A real session's state entry, seeded on first sight (see setHookStatus). */
 function ensureState(sessionId: string): SessionState | undefined {
   const existing = sessions.get(sessionId);
@@ -144,12 +185,13 @@ function ensureState(sessionId: string): SessionState | undefined {
   return sessions.get(sessionId);
 }
 
+/** Called when a hook-based status event is received from the main process. */
 export function setHookStatus(sessionId: string, status: CliSessionStatus, hookName?: string): void {
   // The caller gates on `appState.hasSession` (renderer/index.ts onHookStatus), so a
   // missing entry means "real session, not registered yet" - not "unknown session".
   // Dropping it lost the FIRST status of any session whose PTY had not started (a
   // restored tab, or a spawn still in flight). Seed, then apply: the seed's own
-  // 'waiting' notification is corrected by the status below in the same tick.
+  // 'ready' notification is corrected by the status below in the same tick.
   const state = ensureState(sessionId);
   if (!state) return;
 
@@ -157,14 +199,14 @@ export function setHookStatus(sessionId: string, status: CliSessionStatus, hookN
   // re-armed below only if this event is itself a Stop that resolved to 'working'.
   clearStopFallback(sessionId);
 
-  // Don't let a hook Stop/StopFailure ('waiting') overwrite a just-set
-  // 'completed' status. Completed is sticky until a new prompt ('working'), or
-  // until the session is removed - PTY exit deletes the record rather than
-  // setting `idle`. NOT applied to polled (Transcript) status: there
+  // Don't let a hook StopFailure ('waiting') or a mid-session SessionStart
+  // ('ready': /clear, compaction) overwrite a just-set 'completed' status.
+  // Completed is sticky until a new prompt ('working'), or until the session is
+  // removed (PTY exit deletes the record). NOT applied to polled (Transcript) status: there
   // the transcript tail is authoritative, and a `waiting` after `completed`
   // is a real error the poller caught (the guard would otherwise mask it —
   // the poll can miss the intermediate `working` on a fast user→error).
-  if (status === 'waiting' && state.status === 'completed' && hookName !== 'Transcript') return;
+  if ((status === 'waiting' || status === 'ready') && state.status === 'completed' && hookName !== 'Transcript') return;
 
   // UserPromptSubmit is a deliberate new user action — always clears the interrupt flag.
   if (hookName === 'UserPromptSubmit') state.interrupted = false;
@@ -248,9 +290,9 @@ export function onBackgroundChange(callback: (sessionId: string) => void): () =>
 
 export function initSession(sessionId: string): void {
   clearInFlight(sessionId);
-  sessions.set(sessionId, { status: 'waiting', interrupted: false });
+  sessions.set(sessionId, { status: 'ready', interrupted: false });
   setBackgroundTasks(sessionId, []);
-  for (const cb of listeners) cb(sessionId, 'waiting');
+  for (const cb of listeners) cb(sessionId, 'ready');
 }
 
 export function notifyInterrupt(sessionId: string): void {
@@ -263,27 +305,17 @@ export function notifyInterrupt(sessionId: string): void {
   setStatus(sessionId, 'waiting');
 }
 
-export function setIdle(sessionId: string): void {
-  const state = sessions.get(sessionId);
-  if (!state) return;
-  clearStopFallback(sessionId);
-  clearInFlight(sessionId);
-  setStatus(sessionId, 'idle');
-  setBackgroundTasks(sessionId, []);
-}
-
 export function removeSession(sessionId: string): void {
   clearStopFallback(sessionId);
   clearInFlight(sessionId);
+  lastPtyActivity.delete(sessionId);
   sessions.delete(sessionId);
   backgroundTasks.delete(sessionId);
 }
 
 export function getStatus(sessionId: string): SessionStatus {
   // No entry means "never started in this run" (a restored session whose pane was
-  // never opened, or one already closed) - not "idle", which `setIdle` reserves for
-  // a PTY that exited. Rendering both as '·' made a dead tab indistinguishable
-  // from a session that simply never ran.
+  // never opened, or one already closed) - not `ready`, whose CLI is running.
   return sessions.get(sessionId)?.status ?? 'stopped';
 }
 
@@ -295,6 +327,7 @@ export function onChange(callback: StatusChangeCallback): () => void {
 export function _resetForTesting(): void {
   for (const timer of stopFallbackTimers.values()) clearTimeout(timer);
   stopFallbackTimers.clear();
+  lastPtyActivity.clear();
   inFlight.clear();
   pendingCompleted.clear();
   sessions.clear();

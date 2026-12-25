@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createGeneralSection } from './preferences/general-section.js';
 import { shouldActivateAskAiSession } from '../ask-ai-focus.js';
 
 describe('shouldActivateAskAiSession', () => {
@@ -79,10 +78,6 @@ function makeElement(tagName = 'div'): Record<string, any> {
 }
 
 vi.mock('../state.js', () => ({ appState: mockState }));
-vi.mock('../provider-availability.js', () => ({
-  loadProviderAvailability: vi.fn(async () => {}),
-  getProviderAvailabilitySnapshot: vi.fn(() => ({ providers: [], availability: new Map() })),
-}));
 vi.mock('./custom-select.js', () => ({
   createCustomSelect: vi.fn((id: string, options: Array<{ value: string; label: string }>, initialValue?: string) => {
     let value = initialValue ?? options[0]?.value ?? '';
@@ -114,9 +109,9 @@ describe('general section — Ask AI focus preference', () => {
   });
 
   function renderGeneralSection() {
-    const section = createGeneralSection({ isActiveSection: () => true } as never);
+    const section = createGeneralSection();
     const container = makeElement('div');
-    section.render!(container);
+    section.render!(container as unknown as HTMLElement);
     return { section, container };
   }
 

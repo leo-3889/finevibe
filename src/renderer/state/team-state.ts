@@ -125,6 +125,22 @@ export function resolvePinnedTeamProfile(
 }
 
 /**
+ * True when `member` can run as a team persona in coding tool `tool`: a member
+ * pinned to a team-capable Profile matches only that Profile's provider; an
+ * unpinned member matches any team-capable provider. Used by the project default
+ * persona setting and the Team card/modal eligibility.
+ */
+export function memberMatchesProjectTool(
+  member: TeamMember,
+  tool: ProviderId,
+  profiles: Profile[],
+): boolean {
+  const pinned = resolvePinnedTeamProfile(member, profiles);
+  if (pinned) return pinned.providerId === tool;
+  return getTeamCapableProviderIds().has(tool);
+}
+
+/**
  * Resolve the backend (provider + profile) a team chat session runs on.
  *
  * A pinned member profile wins outright: the provider comes *from* the profile, so
@@ -149,11 +165,16 @@ export function resolveTeamChatBackend(
   return { providerId, profileId: profile?.id };
 }
 
-/** New-session-modal fields forwarded onto a team-chat session record. */
+/** New-session-modal fields forwarded onto a team-chat session record.
+ * `activate` controls whether the new session becomes active; `profileId` is an
+ * explicit profile pick (honored when it names a profile matching the backend
+ * provider, otherwise the backend-resolved profile wins). */
 export interface TeamChatOpts {
   name?: string;
   args?: string;
   envVars?: string;
+  activate?: boolean;
+  profileId?: string;
 }
 
 /**

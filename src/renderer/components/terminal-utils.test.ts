@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockMatchesAnyShortcut, mockMatchEvent, mockPlatform, mockPreferences, mockActiveSession, webglState } = vi.hoisted(() => ({
-  mockMatchesAnyShortcut: vi.fn(() => false),
-  mockMatchEvent: vi.fn(() => false),
+  mockMatchesAnyShortcut: vi.fn((..._args: unknown[]) => false),
+  mockMatchEvent: vi.fn((..._args: unknown[]) => false),
   mockPlatform: { isMac: false, isWin: false, isLinux: true },
   mockPreferences: { copyOnSelect: false, bidiTextEnabled: false } as { copyOnSelect: boolean; bidiTextEnabled: boolean },
   // The pane-alert banner attaches to the active session's mounted pane
@@ -56,7 +56,7 @@ vi.mock('@xterm/addon-webgl', () => ({
 }));
 
 import { Terminal } from '@xterm/xterm';
-import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, collapseArmedTextareaOnContextMenu, copySelection, copyText, createResizeCoalescer, initTerminalRenderer, releaseTerminalRenderer, syncTerminalRenderers, pasteIntoTerminal, quoteShellPath, RESIZE_COALESCE_MS, _resetClipboardCopyStateForTesting, _resetForTesting as resetRendererRegistry } from './terminal-utils.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, attachFileDropHandler, attachImagePasteHandler, attachMouseForwardingGate, cleanTerminalSelection, collapseArmedTextareaOnContextMenu, copySelection, copyText, createResizeCoalescer, initTerminalRenderer, MAX_WEBGL_TERMINALS, releaseTerminalRenderer, SCROLLBAR_REVEAL_MS, showTerminalRenderer, syncTerminalRenderers, throttleScrollbarReveal, pasteIntoTerminal, quoteShellPath, RESIZE_COALESCE_MS, _resetClipboardCopyStateForTesting, _resetForTesting as resetRendererRegistry } from './terminal-utils.js';
 
 const mockClipboardWrite = vi.fn().mockResolvedValue(undefined);
 // P3: clipboard writes are fire-and-forget `ipcRenderer.send` — void, no
@@ -779,12 +779,12 @@ describe('copyText / copySelection (P3)', () => {
   it('writes once per selection and zero when the selection text is unchanged', () => {
     const terminal = new FakeTerminal();
     terminal.setSelection('first');
-    copySelection(terminal, 'selection');
-    copySelection(terminal, 'selection');
+    copySelection(terminal as unknown as Terminal, 'selection');
+    copySelection(terminal as unknown as Terminal, 'selection');
     expect(mockFineVibeClipboardWrite).toHaveBeenCalledTimes(1);
 
     terminal.setSelection('second');
-    copySelection(terminal, 'selection');
+    copySelection(terminal as unknown as Terminal, 'selection');
     expect(mockFineVibeClipboardWrite).toHaveBeenCalledTimes(2);
     expect(mockFineVibeClipboardWrite).toHaveBeenLastCalledWith('second', 'selection');
   });
@@ -809,6 +809,93 @@ describe('copyText / copySelection (P3)', () => {
   it('a selection copy just inside the budget writes', () => {
     copyText('y'.repeat(256 * 1024), 'selection');
     expect(mockFineVibeClipboardWrite).toHaveBeenCalledTimes(1);
+  });
+});
+
+// TUI box pollution: a full-width TUI draws box borders around the pane and
+// xterm's getSelection() reproduces every line's right padding plus its
+// closing border glyph, so a copy of prose comes back polluted. The cleanup
+// runs at the top of the copyText funnel (see terminal-utils.ts).
+describe('cleanTerminalSelection (TUI box pollution)', () => {
+  beforeEach(() => {
+    _resetClipboardCopyStateForTesting();
+  });
+
+  // A realistic polluted sample: prose + ~padding + closing │, a blank row of
+  // spaces + │, a row ending ┃ (pi-bolt mixes border glyphs), one row with
+  // leading-space content.
+  const polluted = [
+    `Hello world${' '.repeat(50)}\u2502`,
+    ` ${' '.repeat(50)}\u2502`,
+    `Some note\u2503`,
+    `  indented content`,
+  ].join('\n');
+
+  it('strips right padding and closing border glyphs, keeps blank content rows', () => {
+    expect(cleanTerminalSelection(polluted)).toBe('Hello world\n\nSome note\n  indented content');
+  });
+
+  it('drops pure frame lines; a boxed table row keeps its cell content', () => {
+    const framed = `\u256D${'\u2500'.repeat(8)}\u256E\n\u2502 foo \u2502 bar \u2502\n\u2570${'\u2500'.repeat(8)}\u256F`;
+    expect(cleanTerminalSelection(framed)).toBe('foo \u2502 bar');
+    expect(cleanTerminalSelection(`\u251C\u2500\u2500\u253C\u2500\u2500\u2524`)).toBe('');
+  });
+
+  it('does not strip tree connector rows', () => {
+    expect(cleanTerminalSelection('\u2502   \u251C\u2500\u2500 src/')).toBe('\u2502   \u251C\u2500\u2500 src/');
+  });
+
+  it('leaves plain text unchanged and trims trailing spaces', () => {
+    expect(cleanTerminalSelection('line one\nline two')).toBe('line one\nline two');
+    expect(cleanTerminalSelection('trailing   ')).toBe('trailing');
+  });
+
+  it('strips a boxed selection left border', () => {
+    expect(cleanTerminalSelection('\u2502 text')).toBe('text');
+  });
+
+  it('copyText applies the cleanup before writing', () => {
+    copyText(polluted, 'explicit');
+    expect(mockFineVibeClipboardWrite).toHaveBeenCalledTimes(1);
+    expect(mockFineVibeClipboardWrite).toHaveBeenCalledWith('Hello world\n\nSome note\n  indented content', 'explicit');
+  });
+
+  it('unchanged-skip compares cleaned text: polluted then clean copy writes once', () => {
+    const terminal = new FakeTerminal();
+    terminal.setSelection(polluted);
+    copySelection(terminal as unknown as Terminal, 'selection');
+    terminal.setSelection('Hello world\n\nSome note\n  indented content');
+    copySelection(terminal as unknown as Terminal, 'selection');
+    expect(mockFineVibeClipboardWrite).toHaveBeenCalledTimes(1);
+    expect(mockFineVibeClipboardWrite).toHaveBeenCalledWith('Hello world\n\nSome note\n  indented content', 'selection');
+  });
+
+  it('leaves ASCII pipe tables untouched (markdown, not box drawing)', () => {
+    const table = '| a | b |\n| --- | --- |\n| 1 | 2 |';
+    expect(cleanTerminalSelection(table)).toBe(table);
+  });
+
+  it('is idempotent and normalizes CRLF/CR', () => {
+    const cleaned = cleanTerminalSelection(polluted);
+    expect(cleanTerminalSelection(cleaned)).toBe(cleaned);
+    expect(cleanTerminalSelection('line one\r\n\r\nline two\r\n')).toBe('line one\n\nline two');
+    expect(cleanTerminalSelection('a\rb')).toBe('a\nb');
+  });
+
+  it('strips the heavy ║ border and leaves nested tree rows alone', () => {
+    expect(cleanTerminalSelection(`note${' '.repeat(30)}\u2551`)).toBe('note');
+    expect(cleanTerminalSelection('\u2502 \u2502 text')).toBe('\u2502 \u2502 text');
+  });
+
+  it('budget compares cleaned text: a polluted selection over 256Ki that cleans under is written', () => {
+    // 300 rows of `x` + 900 padding spaces + `│` (~270 KB raw) clean to 300
+    // short lines (~600 chars): over the budget raw, under it cleaned, so the
+    // write must happen — moving the budget check before cleaning breaks this.
+    const raw = Array.from({ length: 300 }, () => `x${' '.repeat(900)}\u2502`).join('\n');
+    expect(raw.length).toBeGreaterThan(256 * 1024);
+    copyText(raw, 'selection');
+    expect(mockFineVibeClipboardWrite).toHaveBeenCalledTimes(1);
+    expect(mockFineVibeClipboardWrite).toHaveBeenCalledWith(Array.from({ length: 300 }, () => 'x').join('\n'), 'selection');
   });
 });
 describe('initTerminalRenderer', () => {
@@ -916,6 +1003,65 @@ describe('initTerminalRenderer', () => {
     syncTerminalRenderers();
     expect(addon.dispose).toHaveBeenCalledTimes(1);
     expect(terminal.loadAddon).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WebGL renderer cap', () => {
+  const pane = () => {
+    const wrap = document.createElement('div');
+    const element = wrap.appendChild(document.createElement('div'));
+    return { loadAddon: vi.fn(), element, wrap };
+  };
+  const open = (n: number) => Array.from({ length: n }, () => {
+    const p = pane();
+    initTerminalRenderer(p as any);
+    return { ...p, addon: webglState.lastInstance!, terminal: p as any };
+  });
+
+  beforeEach(() => {
+    webglState.shouldThrow = false;
+    mockPreferences.bidiTextEnabled = false;
+    resetRendererRegistry();
+  });
+
+  it('takes the renderer of the longest-unshown hidden terminal and gives it back when shown', () => {
+    const panes = open(MAX_WEBGL_TERMINALS);
+    for (const p of panes) p.wrap.classList.add('hidden');
+    showTerminalRenderer(panes[0].terminal);
+
+    const [extra] = open(1);
+    expect(extra.loadAddon).toHaveBeenCalledTimes(1);
+    expect(panes[0].addon.dispose).not.toHaveBeenCalled();
+    expect(panes[1].addon.dispose).toHaveBeenCalledTimes(1);
+
+    // A preference sweep must not hand hidden terminals their renderer back.
+    syncTerminalRenderers();
+    expect(panes[1].loadAddon).toHaveBeenCalledTimes(1);
+
+    showTerminalRenderer(panes[1].terminal);
+    expect(panes[1].loadAddon).toHaveBeenCalledTimes(2);
+    expect(panes[2].addon.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts a project shell hidden by inline display as hidden', () => {
+    const panes = open(MAX_WEBGL_TERMINALS);
+    panes[5].wrap.style.display = 'none';
+    open(1);
+    expect(panes[5].addon.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('never takes a renderer from a terminal on screen', () => {
+    const panes = open(MAX_WEBGL_TERMINALS + 2);
+    for (const p of panes) expect(p.addon.dispose).not.toHaveBeenCalled();
+  });
+
+  it('a late context-loss event from a dropped renderer does not disable WebGL', () => {
+    const panes = open(MAX_WEBGL_TERMINALS);
+    panes[0].wrap.classList.add('hidden');
+    open(1);
+    panes[0].addon.fireContextLoss();
+    showTerminalRenderer(panes[0].terminal);
+    expect(panes[0].loadAddon).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1337,6 +1483,22 @@ describe('attachFileDropHandler', () => {
     expect(preventDefault).not.toHaveBeenCalled();
   });
 
+  // OPEN-128: a drop with no extractable path must still suppress Chromium's
+  // default (navigate-to-file), or dropping stray text opens it as a URL/file.
+  it('prevents the browser default on a drop that carries no path', () => {
+    const terminal = new FakeTerminal();
+    const element = new FakeElement();
+    const writeToPty = vi.fn();
+    mockGetDroppedFilePath.mockReturnValue('');
+    attachFileDropHandler(terminal as any, element as any, writeToPty, () => true);
+    const preventDefault = vi.fn();
+
+    element.fire('drop', { dataTransfer: fakeDataTransfer([], 'some text'), preventDefault });
+
+    expect(preventDefault).toHaveBeenCalled();
+    expect(writeToPty).not.toHaveBeenCalled();
+  });
+
   it('refuses a dropped Windows path carrying a double quote, surfacing the rejection (P1-20)', () => {
     const pane = mountPaneForBanner();
     const terminal = new FakeTerminal();
@@ -1415,6 +1577,29 @@ describe('quoteShellPath', () => {
     expect(quoteShellPath('x"y & calc.exe')).toBeNull();
   });
 });
+describe('throttleScrollbarReveal', () => {
+  it('reveals once per window however many lines scroll, then again', () => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    const scrollable = { shown: 0, _reveal() { this.shown++; } };
+    throttleScrollbarReveal({ _core: { _viewport: { _scrollableElement: scrollable } } } as any);
+    for (let i = 0; i < 50; i++) scrollable._reveal();
+    expect(scrollable.shown).toBe(1);
+    now.mockReturnValue(1000 + SCROLLBAR_REVEAL_MS);
+    scrollable._reveal();
+    expect(scrollable.shown).toBe(2);
+    now.mockRestore();
+  });
+
+  it('leaves a terminal without the internal alone', () => {
+    expect(() => throttleScrollbarReveal({} as any)).not.toThrow();
+  });
+
+  it('xterm still has the internal it hooks', () => {
+    const src = readFileSync('node_modules/@xterm/xterm/lib/xterm.mjs', 'utf8');
+    for (const name of ['_viewport', '_scrollableElement', '_reveal()']) expect(src).toContain(name);
+  });
+});
+
 describe('attachMouseForwardingGate', () => {
   function makeFakeTerminal() {
     const forwarded: unknown[] = [];
@@ -1680,4 +1865,11 @@ describe('renderer registry release order', () => {
       expect(seen).toBeGreaterThan(0);
     },
   );
+});
+describe('cleanXtermPaste', () => {
+  it('removes paste codes inside a paste xterm wrapped, and touches nothing else', async () => {
+    const { cleanXtermPaste } = await import('./terminal-utils.js');
+    expect(cleanXtermPaste('\x1b[200~a\x1b[201~b\x1b[201~')).toBe('\x1b[200~ab\x1b[201~');
+    for (const data of ['a', '\x1b[A', '\x1b[200~plain\x1b[201~', '\x1b[201~']) expect(cleanXtermPaste(data)).toBe(data);
+  });
 });

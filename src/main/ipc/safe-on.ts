@@ -6,9 +6,10 @@
  */
 /**
  * An `ipcMain.on` body runs on Electron's main-process dispatch path, and
- * src/main installs no uncaughtException handler — a throw escaping an `on`
- * body is a fatal main-process exception that kills every live PTY and
- * window (P2-108; the P2-84 sendSync class). `ipcMain.handle` bodies are
+ * src/main's only last-resort net is a logging-only `unhandledRejection`
+ * handler (`installUnhandledRejectionGuard` in log-file.ts); a throw escaping
+ * an `on` body is still a fatal `uncaughtException` that kills every live PTY
+ * and window (P2-108; the P2-84 sendSync class). `ipcMain.handle` bodies are
  * safe (invoke rejects the promise), so only `on` bodies need this wrap:
  * log in the channels' console.warn convention and swallow. A sendSync
  * channel must always answer, and passes `syncFallback` — the benign shape

@@ -537,6 +537,27 @@ describe('Add-project clone busy guard (SR2-b)', () => {
     expect(addProject).toHaveBeenCalledTimes(1);
   });
 
+  it('cancelling during the clone adds nothing and leaves the next dialog alone', async () => {
+    const { promptNewProject, addProject } = await setup('/home/u/projects');
+    let resolveClone: (v: { ok: boolean }) => void = () => {};
+    fsStub.cloneRepo.mockImplementationOnce(() => new Promise((r) => { resolveClone = r; }));
+    promptNewProject();
+    const running = modalMock.onConfirm!(values(URL_HTTPS));
+    await vi.waitFor(() => expect(fsStub.cloneRepo).toHaveBeenCalled());
+    expect(confirmBtn().disabled).toBe(true);
+
+    modalMock.closeModal(); // Cancel
+    expect(confirmBtn().disabled).toBe(false);
+    confirmBtn().textContent = 'Next dialog';
+    modalMock.closeModal.mockClear();
+    resolveClone({ ok: true });
+    await running;
+
+    expect(addProject).not.toHaveBeenCalled();
+    expect(modalMock.closeModal).not.toHaveBeenCalled();
+    expect(confirmBtn().textContent).toBe('Next dialog');
+  });
+
   it('disarms after a failed clone so a retry can start', async () => {
     const { promptNewProject } = await setup('/home/u/projects');
     fsStub.cloneRepo.mockResolvedValueOnce({ ok: false, error: 'boom' });

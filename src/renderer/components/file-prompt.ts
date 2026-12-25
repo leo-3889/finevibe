@@ -6,6 +6,7 @@ import { getFileReaderInstance } from './file-reader.js';
 import { shouldActivateAskAiSession } from '../ask-ai-focus.js';
 import { promptNewSession } from './tab-bar/session-menu.js';
 import { wireSubmitDisabled } from './submit-disabled.js';
+import { t } from '../i18n.js';
 
 type PaneKind = 'file-viewer' | 'file-reader';
 
@@ -134,7 +135,7 @@ function ensureBubble(): HTMLButtonElement {
   const b = document.createElement('button');
   b.className = 'file-prompt-bubble';
   b.type = 'button';
-  b.textContent = 'Ask AI';
+  b.textContent = t('filePrompt.askAi');
   b.style.display = 'none';
   b.addEventListener('mousedown', (e) => {
     e.preventDefault();
@@ -165,7 +166,7 @@ function ensureComposer(): HTMLDivElement {
   const textarea = document.createElement('textarea');
   textarea.className = 'inspect-instruction-input';
   textarea.rows = 3;
-  textarea.placeholder = 'Describe what you want to do…';
+  textarea.placeholder = t('filePrompt.describePlaceholder');
   inputRow.appendChild(textarea);
   p.appendChild(inputRow);
 
@@ -174,12 +175,12 @@ function ensureComposer(): HTMLDivElement {
   const submitBtn = document.createElement('button');
   submitBtn.className = 'inspect-submit-btn';
   submitBtn.type = 'button';
-  submitBtn.textContent = 'Send to AI';
+  submitBtn.textContent = t('filePrompt.sendToAi');
   const customBtn = document.createElement('button');
   customBtn.className = 'inspect-dropdown-btn';
   customBtn.type = 'button';
   customBtn.textContent = '▼';
-  customBtn.title = 'Send to custom session';
+  customBtn.title = t('filePrompt.sendToCustomSession');
   submitGroup.appendChild(submitBtn);
   submitGroup.appendChild(customBtn);
   p.appendChild(submitGroup);

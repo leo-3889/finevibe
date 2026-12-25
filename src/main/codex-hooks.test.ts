@@ -18,7 +18,7 @@ vi.mock('./hook-commands', () => ({
   statusCmd: vi.fn((e: string, s: string, _v: string, marker: string) => `echo ${e}:${s} > $FINEVIBE_SESSION_ID.status ${marker}`),
   captureSessionIdCmd: vi.fn((_v: string, marker: string) => `capture .sessionid $FINEVIBE_SESSION_ID ${marker}`),
   captureToolFailureCmd: vi.fn((_v: string, marker: string) => `capture-toolfailure ${marker}`),
-  wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event $FINEVIBE_SESSION_ID .events ${marker}`),
+  wrapPythonHookCmd: vi.fn((_name: string, marker: string) => `capture-event $FINEVIBE_SESSION_ID .events ${marker}`),
 }));
 
 import * as fs from 'fs';
@@ -28,7 +28,6 @@ import { installEventScript } from './hook-commands';
 
 const mockReadFileSync = vi.mocked(fs.readFileSync);
 const mockWriteFileSync = vi.mocked(fs.writeFileSync);
-const mockMkdirSync = vi.mocked(fs.mkdirSync);
 
 const n = (p: string) => p.replace(/\\/g, '/');
 
@@ -204,7 +203,7 @@ describe('installCodexHooks', () => {
       hooks[event].find((m: any) => m.hooks.some((h: any) => h.command.includes('.status')))
         ?.hooks.find((h: any) => h.command.includes('.status'))?.command;
 
-    expect(getStatusCmd('SessionStart')).toContain('SessionStart:waiting');
+    expect(getStatusCmd('SessionStart')).toContain('SessionStart:ready');
     expect(getStatusCmd('UserPromptSubmit')).toContain('UserPromptSubmit:working');
     expect(getStatusCmd('PostToolUse')).toContain('PostToolUse:working');
     expect(getStatusCmd('Stop')).toContain('Stop:completed');
@@ -552,5 +551,40 @@ describe('UTF-8 stdin guard (codex capture script)', () => {
     expect(guard, 'no UTF-8 guard in the codex event body').not.toBe(-1);
     expect(guard).toBeLessThan(read);
     expect(body.startsWith('import sys'), 'guard precedes the sys import').toBe(true);
+  });
+});
+
+describe('a [features] header with a trailing comment', () => {
+  const written = () => mockWriteFileSync.mock.calls.filter((c) => n(String(c[0])) === n(CONFIG_TOML)).map((c) => String(c[1]));
+
+  it('is reused: a second [features] table would make config.toml invalid', () => {
+    mockFiles({ [CONFIG_TOML]: '[features] # mine\ncodex_hooks = false\n\n[other]\nx = 1\n' });
+    installCodexHooks();
+    expect(written()).toHaveLength(1);
+    expect(written()[0].match(/\[features\]/g)).toHaveLength(1);
+    expect(written()[0]).toMatch(/^\[features\] # mine\ncodex_hooks = true /);
+  });
+
+  it('is found again by cleanup', () => {
+    mockFiles({ [CONFIG_TOML]: `[features] # mine\nother = 1\ncodex_hooks = true ${CODEX_HOOK_MARKER}\n` });
+    cleanupCodexHooks();
+    expect(written()).toEqual(['[features] # mine\nother = 1\n']);
+  });
+});
+
+describe('a hooks.json with the wrong shapes', () => {
+  it('never throws, and install replaces only the unusable events', () => {
+    const user = { matcher: '', hooks: [{ type: 'command', command: 'echo user' }] };
+    mockFiles({
+      [CONFIG_TOML]: '[features]\ncodex_hooks = true\n',
+      [HOOKS_JSON]: JSON.stringify({ hooks: { SessionStart: 'bad', Stop: [null, { hooks: 'bad' }, user] } }),
+    });
+    expect(validateCodexHooks().hooks).toBe('missing');
+    expect(() => cleanupCodexHooks()).not.toThrow();
+    mockWriteFileSync.mockClear();
+    installCodexHooks();
+    const out = JSON.parse(String(mockWriteFileSync.mock.calls.find((c) => n(String(c[0])) === n(HOOKS_JSON))![1]));
+    expect(out.hooks.Stop[0]).toEqual(user);
+    expect(out.hooks.SessionStart).toHaveLength(1);
   });
 });

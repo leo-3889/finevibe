@@ -25,8 +25,13 @@ export function showTaskModal(
   task?: BoardTask,
   defaultColumnId?: string,
   prefill?: TaskModalPrefill,
+  // OPEN-208: the project whose board this modal writes. Triggers are per-pane
+  // DOM (a background kanban pane's "+" / card menu), so the projectId rides
+  // along from the pane instead of resolving the active project at write time.
+  // Omitted = active project (legacy callers: board-card, Kanban pane).
+  projectId?: string,
 ): void {
-  const board = getBoard();
+  const board = getBoard(projectId);
   if (!board) return;
 
   const columnOptions = [...board.columns]
@@ -74,6 +79,11 @@ export function showTaskModal(
   const confirmLabel = mode === 'create' ? t('board.taskModal.confirmCreate') : t('board.taskModal.confirmEdit');
 
   const currentTags: string[] = [...(task?.tags ?? prefill?.tags ?? [])];
+  /** Give every tag of the card a palette entry; one a full palette refuses is not saved. */
+  const registerTags = (): void => {
+    const kept = currentTags.filter((tag) => addTag(tag, undefined, projectId));
+    currentTags.splice(0, currentTags.length, ...kept);
+  };
 
   let currentProviderId: ProviderId =
     task?.providerId
@@ -106,7 +116,7 @@ export function showTaskModal(
     const notes = values.notes?.trim() ?? '';
 
     // Ensure all tags are in the palette (assigns colors)
-    for (const t of currentTags) addTag(t);
+    registerTags();
 
     const planMode = planModeCheckbox.checked;
 
@@ -122,7 +132,7 @@ export function showTaskModal(
         profileId: currentProfileId || undefined,
         assigneeId: currentAssigneeId || undefined,
         planMode,
-      });
+      }, projectId);
     } else if (task) {
       updateTask(task.id, {
         title: taskTitle,
@@ -134,7 +144,7 @@ export function showTaskModal(
         assigneeId: currentAssigneeId || undefined,
         planMode,
         ...(values.columnId ? { columnId: values.columnId } : {}),
-      });
+      }, projectId);
     }
 
     closeModal();
@@ -160,7 +170,7 @@ export function showTaskModal(
     for (const tagName of currentTags) {
       const pill = document.createElement('span');
       pill.className = 'tag-pill modal-tag-pill';
-      pill.dataset.color = getTagColor(tagName);
+      pill.dataset.color = getTagColor(tagName, projectId);
       pill.textContent = tagName;
 
       const removeBtn = document.createElement('span');
@@ -224,7 +234,8 @@ export function showTaskModal(
       e.stopPropagation();
       const val = tagInput.value.toLowerCase().trim();
       if (val && !currentTags.includes(val)) {
-        addTag(val); // Register in palette immediately so it gets a color
+        // Register in palette immediately so it gets a color. A full palette refuses: keep the text.
+        if (!addTag(val, undefined, projectId)) return;
         currentTags.push(val);
         tagInput.value = '';
         autocompleteList.style.display = 'none';
@@ -289,7 +300,8 @@ export function showTaskModal(
   const profileFieldDiv = document.createElement('div');
   profileFieldDiv.className = 'modal-field';
   const profileLabel = document.createElement('label');
-  profileLabel.textContent = 'Profile';
+  // OPEN-210: no hardcoded UI copy.
+  profileLabel.textContent = t('board.taskModal.profileLabel');
   profileFieldDiv.appendChild(profileLabel);
 
   let profileSelect: CustomSelectInstance | null = null;
@@ -325,7 +337,8 @@ export function showTaskModal(
     // default profile is never listed twice (once as "Default (X)", once as "X").
     if (defaultProfile && currentProfileId === defaultProfile.id) currentProfileId = '';
     const options = [
-      { value: '', label: defaultProfile ? `Default (${defaultProfile.name})` : 'Default' },
+      // OPEN-210: routed through i18n (EN strings byte-identical to the old literals).
+      { value: '', label: defaultProfile ? t('board.taskModal.defaultProfileWithName', { name: defaultProfile.name }) : t('board.taskModal.defaultProfile') },
       ...profiles
         .filter(p => p.id !== defaultProfile?.id)
         .map(p => ({ value: p.id, label: p.name })),
@@ -431,13 +444,21 @@ export function showTaskModal(
         // Save current edits before running
         const prompt = (document.getElementById('modal-prompt') as HTMLTextAreaElement)?.value?.trim() ?? '';
         const taskTitle = (document.getElementById('modal-taskTitle') as HTMLInputElement)?.value?.trim() ?? '';
+        // OPEN-220: Run honors the same title rule as Confirm — an emptied title
+        // is an error, not a silent fallback to the stored one.
+        if (!taskTitle) {
+          setModalError('taskTitle', t('board.taskModal.titleRequired'));
+          return;
+        }
         const notes = (document.getElementById('modal-notes') as HTMLTextAreaElement)?.value?.trim() ?? '';
         const columnId = (document.getElementById('modal-columnId') as HTMLInputElement)?.value;
 
-        for (const t of currentTags) addTag(t);
-        const planMode = planModeCheckbox.checked;
+        registerTags();
+        // OPEN-220: an assigned task runs as team-chat and never applies plan
+        // mode; the hidden checkbox must not persist a value the run discards.
+        const planMode = currentAssigneeId ? false : planModeCheckbox.checked;
         updateTask(task.id, {
-          title: taskTitle || task.title,
+          title: taskTitle,
           prompt: prompt || task.prompt,
           notes: notes || undefined,
           tags: currentTags.length > 0 ? currentTags : undefined,
@@ -446,10 +467,10 @@ export function showTaskModal(
           assigneeId: currentAssigneeId || undefined,
           planMode,
           ...(columnId ? { columnId } : {}),
-        });
+        }, projectId);
 
         closeModal();
-        runTask(task);
+        runTask(task, projectId);
       });
       footer.insertBefore(runBtn, footer.firstChild);
       registerModalCleanup(() => runBtn.remove());

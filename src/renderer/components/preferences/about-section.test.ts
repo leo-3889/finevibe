@@ -9,7 +9,7 @@ type ErrorHandler = () => void;
 
 // The real channel resolves to auto-updater's UpdateCheckResult (or undefined
 // from an older main); renderer/types.ts still declares Promise<void>.
-const checkNow = vi.fn<[], Promise<unknown>>();
+const checkNow = vi.fn<() => Promise<unknown>>();
 const availableHandlers: AvailableHandler[] = [];
 const errorHandlers: ErrorHandler[] = [];
 

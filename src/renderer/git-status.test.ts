@@ -54,6 +54,7 @@ vi.mock('./session-activity.js', () => ({
   onChange: vi.fn(),
 }));
 
+import { onChange as onStatusChange } from './session-activity.js';
 import { appState, _resetForTesting as resetState } from './state';
 import {
   startPolling,
@@ -68,7 +69,18 @@ import {
 
 const layout = { mode: 'tabs' as const, splitPanes: [], splitDirection: 'horizontal' as const };
 
-function project(id: string, path: string) {
+// Wide seed shape: tests spread this and swap in real sessions / active ids,
+// so the helper must not infer `never[]` / `null` literals.
+type ProjectSeed = {
+  id: string;
+  name: string;
+  path: string;
+  sessions: { id: string; name: string; providerId: string; cliSessionId: string | null }[];
+  activeSessionId: string | null;
+  layout: { mode: 'tabs'; splitPanes: never[]; splitDirection: 'horizontal' };
+};
+
+function project(id: string, path: string): ProjectSeed {
   return { id, name: id, path, sessions: [], activeSessionId: null, layout };
 }
 
@@ -103,6 +115,25 @@ beforeEach(() => {
 
 afterEach(() => {
   stopPolling();
+});
+
+describe('git-status session-status polling', () => {
+  it.each([['ready', 1], ['waiting', 1], ['completed', 1], ['working', 0], ['input', 0]] as const)(
+    'on %s runs %i poll(s)',
+    async (status, polls) => {
+      mockLoad.mockResolvedValue(persisted([project('p1', '/proj')], 'p1'));
+      startPolling();
+      await appState.load();
+      await vi.waitFor(() => expect(mockGetStatus).toHaveResolved());
+      await new Promise((r) => setTimeout(r, 0));
+      mockGetStatus.mockClear();
+
+      vi.mocked(onStatusChange).mock.calls[0][0]('s1', status);
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(mockGetStatus).toHaveBeenCalledTimes(polls);
+    },
+  );
 });
 
 describe('git-status state-loaded handling', () => {
@@ -255,7 +286,7 @@ describe('git-status session-changed debounce + key gate (PA-10)', () => {
 // C2R-03 / C2R-05 / C2R-06: the session-changed fan-out carries a kind
 // (state.ts SessionChangedPayload); the git panel must react to an actual
 // activation, not to every title/CLI-id adoption, must drop every cache key
-// of a removed project (plain + composite), and must detect the worktree once
+// of a removed project, and must detect the worktree once
 // per burst for the FINAL session.
 describe('git-status session-changed payload gating (C2R-03)', () => {
   function loadTwoSessions() {
@@ -306,10 +337,31 @@ describe('git-status project-removed cache prune (C2R-05)', () => {
     layout,
   });
 
-  it('drops the composite worktree cache keys, not just the plain one', async () => {
+  it('notifies when switching back to a worktree whose own status did not change', async () => {
+    // One cache entry per worktree used to compare A with A's older answer: nothing
+    // fired and the UI kept showing B's counts.
+    const statusB = { ...cleanStatus, branch: 'feature', modified: 9 };
+    mockGetStatus.mockImplementation(async (p: string) => (p === '/c2r/wt-b' ? statusB : cleanStatus));
+    mockGetWorktrees.mockResolvedValue([
+      { path: '/c2r/proj', branch: 'main', isMain: true },
+      { path: '/c2r/wt-b', branch: 'feature', isMain: false },
+    ]);
+    mockLoad.mockResolvedValue(persisted([projectP1()], 'p-c2r'));
+    startPolling();
+    await appState.load();
+    await vi.waitFor(() => expect(getGitStatus('p-c2r')).toEqual(cleanStatus));
+    const seen = vi.fn();
+    onChange(seen);
+
+    setActiveWorktree('p-c2r', '/c2r/wt-b');
+    await vi.waitFor(() => expect(seen).toHaveBeenLastCalledWith('p-c2r', statusB));
+    setActiveWorktree('p-c2r', '/c2r/proj');
+    await vi.waitFor(() => expect(seen).toHaveBeenLastCalledWith('p-c2r', cleanStatus));
+  });
+
+  it('drops the cached status of a removed project', async () => {
     // Two worktrees so the manual override survives refreshWorktrees' cleanup
-    // during the first phase and the poll runs under the composite `p1:/wt-b`
-    // key. Removal then prunes the override (C5G-02), so the re-open below
+    // during the first phase and the poll runs for `/wt-b`. Removal then prunes the override (C5G-02), so the re-open below
     // polls the project's default path, not `/wt-b`.
     // Delta window (order-independence audit): a shuffled predecessor's
     // trailing debounce poll can straddle the test boundary; only polls
@@ -325,7 +377,6 @@ describe('git-status project-removed cache prune (C2R-05)', () => {
     await appState.load();
     await vi.waitFor(() => expect(polls()).toContain('/c2r/proj'));
 
-    // Polls cache under BOTH keys: the plain projectId and `${projectId}:${gitPath}`.
     setActiveWorktree('p-c2r', '/c2r/wt-b');
     await vi.waitFor(() => expect(polls()).toContain('/c2r/wt-b'));
 
@@ -337,9 +388,8 @@ describe('git-status project-removed cache prune (C2R-05)', () => {
 
     // Re-open the SAME project id (persisted ids survive a reload) with an
     // identical status. The listeners must fire again: that only happens when
-    // no cache entry survived the removal. Pre-fix the composite `p1:/wt-b`
-    // entry leaked, its JSON compared equal, and the project came back with a
-    // silently dead git badge.
+    // no cache entry survived the removal; a leaked one compares equal and the
+    // project comes back with a silently dead git badge.
     mockLoad.mockResolvedValue(persisted([projectP1()], 'p-c2r'));
     await appState.load();
 

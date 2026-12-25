@@ -56,6 +56,37 @@ describe('renderer boot echo', () => {
   });
 });
 
+describe('renderer paint echo (OPEN-28 prereq)', () => {
+  beforeEach(() => vi.spyOn(console, 'log').mockImplementation(() => {}));
+  afterEach(() => vi.restoreAllMocks());
+
+  it('accepts a sane FCP ms and rejects junk, negatives and clock skew', async () => {
+    const { reportRendererPaint } = await fresh();
+    reportRendererPaint(812.4);
+    reportRendererPaint('812' as never);
+    reportRendererPaint(-1);
+    reportRendererPaint(10 * 60_000 + 1);
+    reportRendererPaint(Number.NaN);
+
+    const lines = (console.log as ReturnType<typeof vi.fn>).mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.startsWith('[boot] renderer'));
+    expect(lines).toEqual(['[boot] renderer first-contentful-paint=812ms']);
+  });
+
+  it('did-finish-load marker prints one dom-loaded line on the boot clock', async () => {
+    const { markRendererPageLoaded, bootElapsedMs } = await fresh();
+    markRendererPageLoaded();
+
+    const lines = (console.log as ReturnType<typeof vi.fn>).mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.startsWith('[boot] '));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^\[boot\] renderer dom-loaded total=\d+ms$/);
+    expect(bootElapsedMs()).toBeGreaterThanOrEqual(0);
+  });
+});
+
 describe('runtime sampler', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => {

@@ -18,7 +18,7 @@ vi.mock('./hook-commands', () => ({
   statusCmd: vi.fn((e: string, s: string, _v: string, marker: string) => `echo ${e}:${s} > $FINEVIBE_SESSION_ID.status ${marker}`),
   captureSessionIdCmd: vi.fn((_v: string, marker: string) => `capture .sessionid $FINEVIBE_SESSION_ID ${marker}`),
   captureToolFailureCmd: vi.fn((_v: string, marker: string) => `capture-toolfailure ${marker}`),
-  wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event $FINEVIBE_SESSION_ID .events ${marker}`),
+  wrapPythonHookCmd: vi.fn((_name: string, marker: string) => `capture-event $FINEVIBE_SESSION_ID .events ${marker}`),
 }));
 
 import * as fs from 'fs';
@@ -167,7 +167,7 @@ describe('installGeminiHooks', () => {
       hooks[event].find((m: any) => m.hooks.some((h: any) => h.command.includes('.status')))
         ?.hooks.find((h: any) => h.command.includes('.status'))?.command;
 
-    expect(getStatusCmd('SessionStart')).toContain('SessionStart:waiting');
+    expect(getStatusCmd('SessionStart')).toContain('SessionStart:ready');
     expect(getStatusCmd('BeforeAgent')).toContain('BeforeAgent:working');
     expect(getStatusCmd('AfterTool')).toContain('AfterTool:working');
     expect(getStatusCmd('AfterAgent')).toContain('AfterAgent:completed');

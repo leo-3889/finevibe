@@ -95,15 +95,6 @@ vi.mock('./browser-tab-pane.js', () => ({
   getBrowserTabInstance: undefinedInstance,
 }));
 
-vi.mock('./project-tab/pane.js', () => ({
-  createProjectTabPane: vi.fn(),
-  destroyProjectTabPane: vi.fn(),
-  showProjectTabPane: vi.fn(),
-  hideAllProjectTabPanes: vi.fn(),
-  attachProjectTabToContainer: vi.fn(),
-  getProjectTabInstance: undefinedInstance,
-}));
-
 vi.mock('./kanban/pane.js', () => ({
   createKanbanPane: vi.fn(),
   destroyKanbanPane: vi.fn(),

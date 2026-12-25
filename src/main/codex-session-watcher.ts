@@ -49,11 +49,12 @@ const MTIME_SKEW_MS = 60_000;
 const META_READ_BYTES = 64 * 1024;
 /** A `.zst` meta read touches at most this many compressed bytes: the frame
  * header plus the first blocks. `session_meta` is the FIRST line of the frame,
- * so this prefix covers it, and a cut mid-frame decodes to the blocks it
- * already holds (Node's sync zstd returns the partial output). The whole file
- * used to be read and decompressed to use 64 KB of it: a rollout near
- * `MAX_COMPRESSED_META_FILE_BYTES` was materialized twice, synchronously, on
- * the main process, per pairing. */
+ * so this prefix covers a complete frame; a rollout caught mid-frame decodes
+ * to NOTHING on Node 24 (verified: 0 bytes out), and the size-keyed cache
+ * invalidation plus the 2 s poll simply re-read once the writer finishes.
+ * The whole file used to be read and decompressed to use 64 KB of it: a
+ * rollout near `MAX_COMPRESSED_META_FILE_BYTES` was materialized twice,
+ * synchronously, on the main process, per pairing. */
 const META_PREFIX_BYTES = 256 * 1024;
 /** Compressed rollouts above this size are skipped for meta entirely. The
  * prefix read makes the sync path cheap; this gate bounds the async
@@ -227,7 +228,9 @@ function readSessionMeta(filePath: string): { id?: string; cwd?: string } | null
     if (fs.statSync(filePath).size > MAX_COMPRESSED_META_FILE_BYTES) return null;
     let text: Buffer;
     try {
-      // A rollout being appended to can end mid-frame; decode what we can.
+      // A rollout being appended to can end mid-frame; on Node 24 a truncated
+      // frame decodes to 0 bytes. The size-keyed cache invalidation and the
+      // 2 s poll re-read the file once the writer finishes.
       text = zlib.zstdDecompressSync(readHead(filePath, META_PREFIX_BYTES));
     } catch {
       text = Buffer.alloc(0);
@@ -246,8 +249,9 @@ function readSessionMeta(filePath: string): { id?: string; cwd?: string } | null
  * unclaimed, so the next scan retries.
  *
  * The write must never escape: this runs inside the 2 s poll interval and the
- * watch-debounce timer, and `src/main` has no `uncaughtException` handler, so
- * an EMFILE/ENOSPC/EACCES here would kill the main process and every live PTY
+ * watch-debounce timer, and src/main's last-resort net is a logging-only
+ * `unhandledRejection` handler (uncaughtException stays fatal), so an
+ * EMFILE/ENOSPC/EACCES here would kill the main process and every live PTY
  * in every provider with it. Same rule as the Pi/OMP watcher's `adopt()`.
  */
 function assign(uiSessionId: string, codexSessionId: string): boolean {
@@ -530,7 +534,9 @@ export function startCodexSessionWatcher(_win: BrowserWindow): void {
 
 export function stopCodexSessionWatcher(): void {
   if (watcher) {
-    watcher.close();
+    // chokidar close() can throw on an already-dead handle; tearing the
+    // watcher down must not abort the rest of the shutdown sequence.
+    try { watcher.close(); } catch { /* already closed */ }
     watcher = null;
   }
   for (const w of dateDirWatchers.values()) {

@@ -270,6 +270,30 @@ describe('hook-status push lane (row 18)', () => {
     expect(sendsFor('session:hookStatus')).toEqual([[sid, 'completed', 'Stop']]);
   });
 
+  it('safety net: a write during a push delivery is not taken for the delivered one', async () => {
+    // The next write lands while the first one is delivered; its watch event is lost.
+    const writingWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: (channel: string, ...args: unknown[]) => {
+          sent.push([channel, args]);
+          if (args[1] === 'working') write(`${sid}.status`, 'Stop:completed');
+        },
+      },
+    } as never;
+    startWatching(writingWin);
+    registerSession(sid);
+    write(`${sid}.status`, 'PostToolUse:working');
+    fs.utimesSync(statusFile(`${sid}.status`), 1000, 1000);
+    emit(`${sid}.status`);
+    flushPushWindow();
+    for (let i = 0; i < 20; i++) await realTurn();
+
+    await runSweep(SAFETY_NET_POLL_MS);
+    await settle(() => sent.length > 1);
+    expect(sendsFor('session:hookStatus').map((s) => s[1])).toEqual(['working', 'completed']);
+  });
+
   it('teardown on quit: watcher closed, queued push dropped, nothing fires later', async () => {
     startWatching(win);
     registerSession(sid);

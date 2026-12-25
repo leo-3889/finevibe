@@ -1,6 +1,6 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import type { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+import type { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { McpResult } from '../shared/types';
 
 export type { McpResult };
@@ -12,7 +12,6 @@ interface McpConnection {
 }
 
 interface McpEntry {
-  generation: number;
   state: 'connecting' | 'connected';
   conn: McpConnection | null;
 }
@@ -104,10 +103,22 @@ export function pinnedFetch(approvedHost: string): typeof fetch {
   };
 }
 
+/**
+ * Loaded on the first connect: main.ts pulls this module in before the window
+ * exists, and the SDK (with its schema library) takes half a second to load.
+ */
+async function loadSdk() {
+  const [{ Client }, { SSEClientTransport }, { StreamableHTTPClientTransport }] = await Promise.all([
+    import('@modelcontextprotocol/sdk/client/index.js'),
+    import('@modelcontextprotocol/sdk/client/sse.js'),
+    import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+  ]);
+  return { Client, SSEClientTransport, StreamableHTTPClientTransport };
+}
+
 export async function connect(id: string, url: string): Promise<McpResult> {
   const previous = connections.get(id);
   const entry: McpEntry = {
-    generation: (previous?.generation ?? 0) + 1,
     state: 'connecting',
     conn: null,
   };
@@ -122,10 +133,13 @@ export async function connect(id: string, url: string): Promise<McpResult> {
     // user's confirmation) was evaluated against.
     const approvedHost = new URL(url).host;
     const transportOptions = { fetch: pinnedFetch(approvedHost) };
+    const sdk = await loadSdk();
+    // Disconnected (or superseded) while the SDK loaded: open nothing.
+    if (connections.get(id) !== entry) return { success: false, error: 'Connection cancelled' };
     const transport = url.endsWith('/sse')
-      ? new SSEClientTransport(new URL(url), transportOptions)
-      : new StreamableHTTPClientTransport(new URL(url), transportOptions);
-    const client = new Client({ name: 'finevibe-mcp-inspector', version: '1.0.0' });
+      ? new sdk.SSEClientTransport(new URL(url), transportOptions)
+      : new sdk.StreamableHTTPClientTransport(new URL(url), transportOptions);
+    const client = new sdk.Client({ name: 'finevibe-mcp-inspector', version: '1.0.0' });
     conn = { client, transport, closed: false };
   } catch (err) {
     if (connections.get(id) === entry) connections.delete(id);

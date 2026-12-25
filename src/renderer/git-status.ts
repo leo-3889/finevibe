@@ -11,16 +11,20 @@ export interface GitStatus {
   modified: number;
   untracked: number;
   conflicted: number;
-  // C5G-05: `git status` output exceeded maxBuffer (ENOBUFS). The counts are
-  // unavailable, not zero — a huge repo, not a clean tree. The renderer must
-  // surface a message instead of the 'No changes' empty state / vanishing bar.
+  // C5G-05: `git status` was cut off (too much output, or too slow). The counts
+  // are unavailable, not zero. The renderer must surface a message instead of
+  // the 'No changes' empty state / vanishing bar.
   errored?: boolean;
+  // No git executable was found: nothing is known about the folder.
+  gitNotFound?: boolean;
 }
 
 type GitStatusCallback = (projectId: string, status: GitStatus) => void;
 type WorktreeChangeCallback = () => void;
 
-const cache = new Map<string, GitStatus>();
+// Last answer per project, with the worktree it describes. One entry per project:
+// a worktree switch replaces it.
+const cache = new Map<string, { gitPath: string; status: GitStatus }>();
 const listeners: GitStatusCallback[] = [];
 const worktreeChangeListeners: WorktreeChangeCallback[] = [];
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -37,10 +41,10 @@ const sessionWorktreeMap = new Map<string, string>();
 // Manual override: projectId → worktree path
 const manualOverride = new Map<string, string>();
 let worktreePollCounter = 0;
-let unwatchGitChanged: (() => void) | null = null;
+let watchingGitChanged = false;
 // PA-10: session-changed fires on every tab click / title / CLI-id adoption.
 // Trailing-debounce the session-driven poll and skip it when the
-// (project, worktree, session) key is unchanged from the last fetch — an
+// (project, worktree) key is unchanged from the last fetch — an
 // adoption touches no git state at all.
 const SESSION_POLL_DEBOUNCE_MS = 300;
 let sessionPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -143,7 +147,7 @@ async function poll(): Promise<void> {
       // git:getStatus for the active project is fetched on every poll here; the
       // old belt dropped every cached answer at this point instead.
 
-      // Refresh worktree list every 3rd poll (~30s)
+      // Refresh worktree list every 3rd poll (~3 min; watcher events poll sooner)
       worktreePollCounter++;
       if (worktreePollCounter % 3 === 1) {
         await refreshWorktrees(project.id, project.path);
@@ -164,13 +168,12 @@ async function poll(): Promise<void> {
       // clicks (the click changes the session, so old key != new key).
       lastFetchKey = `${project.id}|${gitPath}`;
       const status = await window.finevibe.git.getStatus(gitPath) as GitStatus;
-      const cacheKey = `${project.id}:${gitPath}`;
-      const prev = cache.get(cacheKey);
-      cache.set(cacheKey, status);
-      // Also set by projectId for backward compatibility
-      cache.set(project.id, status);
+      const prev = cache.get(project.id);
+      cache.set(project.id, { gitPath, status });
 
-      if (!prev || JSON.stringify(prev) !== JSON.stringify(status)) {
+      // Compare with what the listeners last showed, not with the last answer for
+      // this worktree: going A -> B -> A with A unchanged must replace B's counts.
+      if (!prev || prev.gitPath !== gitPath || JSON.stringify(prev.status) !== JSON.stringify(status)) {
         for (const cb of listeners) cb(project.id, status);
       }
     } while (repollRequested);
@@ -182,7 +185,7 @@ async function poll(): Promise<void> {
 }
 
 export function getGitStatus(projectId: string): GitStatus | null {
-  return cache.get(projectId) ?? null;
+  return cache.get(projectId)?.status ?? null;
 }
 
 /** Total uncommitted changes for a project, or null when it's not a git repo. */
@@ -192,11 +195,16 @@ export function gitChangeCount(projectId: string): number | null {
   return status.staged + status.modified + status.untracked + status.conflicted;
 }
 
-/** True when the last poll of this project died on an oversized `git status`
+/** True when the last poll of this project had its `git status` cut off
  *  (C5G-05): the counts are unknown, not zero. Lets the panel/bar show a
  *  message instead of a misleading empty state. */
 export function gitStatusErrored(projectId: string): boolean {
   return getGitStatus(projectId)?.errored === true;
+}
+
+/** True when the last poll of this project found no git executable. */
+export function gitMissing(projectId: string): boolean {
+  return getGitStatus(projectId)?.gitNotFound === true;
 }
 
 export function getWorktrees(projectId: string): GitWorktree[] | null {
@@ -258,8 +266,9 @@ export function startPolling(): void {
   startInterval();
 
   // Subscribe to main-process file system watcher push events (once)
-  if (!unwatchGitChanged) {
-    unwatchGitChanged = window.finevibe.git.onChanged(() => poll());
+  if (!watchingGitChanged) {
+    watchingGitChanged = true;
+    window.finevibe.git.onChanged(() => poll());
   }
 
   // Start watcher for current project.
@@ -304,12 +313,7 @@ export function startPolling(): void {
   appState.on('project-removed', (data) => {
     const projectId = typeof data === 'string' ? data : undefined;
     if (projectId) {
-      // C2R-05: poll() writes two keys — the plain projectId (the legacy
-      // accessor) and the composite `${projectId}:${gitPath}`. Deleting only
-      // the plain key leaked one composite entry per worktree ever polled.
-      for (const key of cache.keys()) {
-        if (key === projectId || key.startsWith(`${projectId}:`)) cache.delete(key);
-      }
+      cache.delete(projectId);
       worktreeCache.delete(projectId);
       // C5G-02: manualOverride is keyed by projectId (setActiveWorktree) and
       // used to survive removal — one stale entry per project ever opened, for
@@ -332,7 +336,7 @@ export function startPolling(): void {
     }
     // PA-10: every tab click / adoption used to fan out into 2–4 IPCs + git
     // spawns. Coalesce a burst into one trailing poll, and drop it when the
-    // (project, worktree, session) triple is what the last fetch already read.
+    // (project, worktree) pair is what the last fetch already read.
     // C2R-06: the worktree detection rides the same trailing edge, so a burst
     // of clicks detects once, for the FINAL active session.
     if (sessionPollTimer) clearTimeout(sessionPollTimer);
@@ -351,9 +355,9 @@ export function startPolling(): void {
       })();
     }, SESSION_POLL_DEBOUNCE_MS);
   });
-  // Poll when a session transitions from working → waiting/completed
+  // Poll when a session transitions from working → waiting/completed, or starts
   onStatusChange((_sessionId, status) => {
-    if (status === 'waiting' || status === 'completed') {
+    if (status === 'ready' || status === 'waiting' || status === 'completed') {
       // Also re-detect worktree on status transition
       detectSessionWorktree(_sessionId);
       poll();
@@ -372,7 +376,7 @@ export function _resetForTesting(): void {
   polling = false;
   repollRequested = false;
   worktreePollCounter = 0;
-  unwatchGitChanged = null;
+  watchingGitChanged = false;
   cache.clear();
   worktreeCache.clear();
   sessionWorktreeMap.clear();

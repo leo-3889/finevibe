@@ -112,6 +112,10 @@ describe.runIf(sqliteUsable)('runImport', () => {
     mockExec.mockImplementation(() => {
       throw Object.assign(new Error('spawn secret-tool ENOENT'), { code: 'ENOENT' });
     });
+    // Chrome on Linux tags keyring-encrypted rows `v11`.
+    const db = new Database(path.join(fixture.profileDir, 'Cookies'));
+    db.prepare('UPDATE cookies SET encrypted_value = ?').run(Buffer.concat([Buffer.from('v11'), Buffer.alloc(32, 7)]));
+    db.close();
   }
 
   it('Linux zero cookies: keyring + bad decrypt stays a hard error', async () => {
@@ -120,7 +124,7 @@ describe.runIf(sqliteUsable)('runImport', () => {
     expect(result.ok).toBe(false);
     expect(result.cookieCount).toBe(0);
     expect(result.errors.join(' ')).toMatch(/keyring/i);
-    expect(result.errors.join(' ')).toMatch(/bad decrypt/i);
+    expect(result.errors.join(' ')).toMatch(/bad.decrypt/i);
     expect(result.warnings ?? []).toEqual([]);
   });
 

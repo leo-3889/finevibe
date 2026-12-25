@@ -18,13 +18,15 @@ export function sgrWheel(col: number, row: number, down: boolean): string {
   return `\x1b[<${down ? 65 : 64};${col};${row}M`;
 }
 
-const DELTA_PIXEL = 2;
+/** `WheelEvent.DOM_DELTA_PIXEL` (1 = line, 2 = page). */
+const DELTA_PIXEL = 0;
 const DEFAULT_CELL_HEIGHT = 20;
 
 /**
  * Wheel notches for one event. Pixel deltas (trackpads) accumulate in `carry`
- * across events until they cover a text cell. At most one notch per event: the
- * app applies its own lines-per-event acceleration on top of each report.
+ * across events until they cover a text cell; a direction change starts over.
+ * At most one notch per event, and only the sub-cell rest is carried: the app
+ * applies its own lines-per-event acceleration on top of each report.
  */
 export function wheelNotches(
   deltaY: number,
@@ -35,9 +37,9 @@ export function wheelNotches(
   if (!deltaY) return { notches: 0, carry };
   if (deltaMode !== DELTA_PIXEL) return { notches: 1, carry: 0 };
   const height = cellHeight > 0 ? cellHeight : DEFAULT_CELL_HEIGHT;
-  const next = carry + deltaY;
+  const next = Math.sign(carry) === -Math.sign(deltaY) ? deltaY : carry + deltaY;
   if (Math.abs(next) < height) return { notches: 0, carry: next };
-  return { notches: 1, carry: next - Math.sign(next) * height };
+  return { notches: 1, carry: next % height };
 }
 
 /** Cell under the pointer in 1-based SGR coordinates, clamped to the grid. */
@@ -69,11 +71,13 @@ export function attachAltScreenWheelScroll(terminal: Terminal, write: (data: str
     if (event.ctrlKey || event.metaKey || event.shiftKey) return true;
     if (terminal.buffer.active.type !== 'alternate') return true;
     if (terminal.modes.mouseTrackingMode !== 'none') return true;
+    // Horizontal-only: nothing to report, and not ours to swallow.
+    if (!event.deltaY) return true;
     const rect = terminal.element?.getBoundingClientRect();
     const cellHeight = rect && terminal.rows > 0 ? rect.height / terminal.rows : 0;
     const plan = wheelNotches(event.deltaY, event.deltaMode, cellHeight, carry);
     carry = plan.carry;
-    if (!plan.notches) return event.deltaMode !== DELTA_PIXEL;
+    if (!plan.notches) return false;
     const grid = rect ?? { left: 0, top: 0, width: 0, height: 0 };
     const { col, row } = wheelCell(event.clientX, event.clientY, grid, terminal.cols, terminal.rows);
     write(sgrWheel(col, row, event.deltaY > 0));

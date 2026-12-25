@@ -14,6 +14,7 @@ vi.mock('../omp-session-watcher', () => ({
   stopOmpSessionWatcher: vi.fn(),
 }));
 vi.mock('./omp-transcripts', () => ({
+  ompAgentDir: vi.fn((configDir?: string) => configDir ?? '/mock/home/.omp/agent'),
   ompSessionsRoot: vi.fn((configDir?: string) => require('path').join(configDir ?? '/mock/home/.omp/agent', 'sessions')),
   readTranscriptTitleSync: vi.fn(),
 }));
@@ -74,7 +75,6 @@ describe('meta', () => {
     expect(caps.costTracking).toBe(false);
     expect(caps.contextWindow).toBe(false);
     expect(caps.hookStatus).toBe(false);
-    expect(caps.configReading).toBe(false);
     expect(caps.shiftEnterNewline).toBe(false);
     expect(caps.pendingPromptTrigger).toBe('startup-arg');
     expect(caps.systemPromptInjection).toBe(true);
@@ -199,7 +199,7 @@ describe('buildArgs', () => {
 
   it('keeps an initial prompt starting with option characters as one argument', () => {
     expect(provider.buildArgs({ sessionId: 'sess-1', cliSessionId: null, isResume: false, extraArgs: '', initialPrompt: '--foo' }))
-      .toEqual(['-e', EXT, '--foo']);
+      .toEqual(['-e', EXT, ' --foo']);
   });
 
   it('resumes the target established by onSessionResumed', () => {
@@ -319,9 +319,11 @@ describe('getTranscriptPath', () => {
 });
 
 describe('getConfig', () => {
-  it('returns an empty config (OMP config is YAML, not surfaced)', async () => {
+  it('reads the Pi-shaped config tree and leaves agents unread', async () => {
     await expect(provider.getConfig('/some/path')).resolves.toEqual({
       mcpServers: [], agents: [], skills: [], commands: [],
+      // OPEN-80: OMP has no on-disk agents dir, so only that section is unread.
+      unreadSections: ['agents'],
     });
   });
 });

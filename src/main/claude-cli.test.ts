@@ -53,8 +53,10 @@ vi.mock('./hook-commands', () => ({
   // dropped argument breaks the suite (the old stub baked in '.toolfailure'
   // and the assertions checked for that baked-in literal).
   captureToolFailureCmd: vi.fn((v: string, marker: string) => `capture-toolfailure ${v} ${marker}`),
-  wrapPythonHookCmd: vi.fn((_name: string, _code: string, marker: string) => `capture-event .events ${marker}`),
-  STOP_STALE_MS: 600000,
+  wrapPythonHookCmd: vi.fn((_name: string, marker: string) => `capture-event .events ${marker}`),
+  // Must match the real export (src/main/hook-commands.ts STOP_STALE_MS;
+  // hook-commands.test.ts asserts 3600000).
+  STOP_STALE_MS: 3600000,
   // installStatusLine shells the script path with the real shQuote; the
   // quoting test below asserts its exact output, so stub the real logic.
   shQuote: (word: string) => `'${word.replace(/'/g, `'\\''`)}'`,
@@ -76,7 +78,7 @@ vi.mock('./store', () => ({
 import * as fs from 'fs';
 import * as path from 'path';
 import { invalidateCanonicalPathCache } from './fs-utils';
-import { addMcpServer, getClaudeConfig, getSupportedHookEvents, installHooks, installHooksOnly, installStatusLine, removeMcpServer, USER_INTERACTION_TOOLS_MATCHER } from './claude-cli';
+import { addMcpServer, getClaudeConfig, getSupportedHookEvents, installHooks, installHooksOnly, installStatusLine, USER_INTERACTION_TOOLS_MATCHER } from './claude-cli';
 import { isFineVibeStatusLine } from './settings-guard';
 import { installEventScript, stopStatusCmd } from './hook-commands';
 import { getClaudeVersion } from './providers/claude-version';
@@ -355,6 +357,52 @@ describe('getClaudeConfig', () => {
     );
   });
 
+  // Claude Code writes `C:/work/app`; the app's own project paths have backslashes.
+  it.runIf(isWin)('finds a Windows project under the spelling Claude Code uses', async () => {
+    mockReadFileSync.mockImplementation((filePath) => {
+      if (n(String(filePath)) === '/mock/home/.claude.json') {
+        return JSON.stringify({ projects: { 'c:/Work/App': { mcpServers: { localServer: { command: 'npx local' } } } } });
+      }
+      throw enoent();
+    });
+    const config = await getClaudeConfig('C:\\work\\app');
+    expect(config.mcpServers).toContainEqual(expect.objectContaining({ name: 'localServer', scope: 'project' }));
+
+    addMcpServer('second', { url: 'http://x' }, 'project', 'C:\\work\\app');
+    const { projects } = JSON.parse(atomicWrites().get('/mock/home/.claude.json')!);
+    expect(Object.keys(projects)).toEqual(['c:/Work/App']);
+    expect(Object.keys(projects['c:/Work/App'].mcpServers)).toEqual(['localServer', 'second']);
+  });
+
+  it.runIf(isWin)('files a new Windows project with forward slashes', () => {
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
+    addMcpServer('first', { url: 'http://x' }, 'project', 'C:\\work\\new');
+    expect(Object.keys(JSON.parse(atomicWrites().get('/mock/home/.claude.json')!).projects)).toEqual(['C:/work/new']);
+  });
+
+  it('reads plugins of the profile, and lists only skill folders that have a SKILL.md', async () => {
+    const files: Record<string, string> = {
+      '/profile/plugins/installed_plugins.json': JSON.stringify({ plugins: { 'p@m': [{ installPath: '/plug' }], 'off@m': [{ installPath: '/off' }] } }),
+      '/profile/settings.json': JSON.stringify({ enabledPlugins: { 'p@m': true } }),
+      '/mock/home/.claude/plugins/installed_plugins.json': JSON.stringify({ plugins: { 'other@m': [{ installPath: '/other' }] } }),
+      '/mock/home/.claude/settings.json': JSON.stringify({ enabledPlugins: { 'other@m': true } }),
+      '/plug/skills/good/SKILL.md': '---\nname: good\n---\n',
+      '/other/skills/wrong/SKILL.md': '---\nname: wrong\n---\n',
+    };
+    mockReadFileSync.mockImplementation((filePath) => {
+      const content = files[n(String(filePath))];
+      if (content === undefined) throw enoent();
+      return content;
+    });
+    mockReaddirSync.mockImplementation(((dir: string) => {
+      if (n(dir) === '/plug/skills') return ['good', '.DS_Store'];
+      if (n(dir) === '/other/skills') return ['wrong'];
+      throw enoent();
+    }) as never);
+    const config = await getClaudeConfig('/project', '/profile');
+    expect(config.skills.map((s) => s.name)).toEqual(['good']);
+  });
+
   it('reads managed MCP servers from platform-specific path', async () => {
     mockReadFileSync.mockImplementation((filePath) => {
       // On macOS (test environment), the path is /Library/Application Support/ClaudeCode/managed-mcp.json
@@ -387,6 +435,34 @@ describe('getClaudeConfig', () => {
       expect.objectContaining({ name: 'managedServer', url: 'http://managed:3000', scope: 'user' })
     );
     expect(config.mcpServers.some((s) => s.name === 'broken')).toBe(false);
+  });
+
+  // OPEN-111: a null/non-object entry in ANY of the four MCP config sources
+  // used to throw at `cfg.url` and take the whole listing down with it.
+  it('skips null/non-object MCP entries in every source without dropping the rest', async () => {
+    mockReadFileSync.mockImplementation((filePath) => {
+      const p = n(String(filePath));
+      if (p === '/mock/home/.claude/settings.json') {
+        return JSON.stringify({ mcpServers: { brokenSettings: null, okSettings: { url: 'http://ok' } } });
+      }
+      if (p === '/project/.mcp.json') {
+        return JSON.stringify({ mcpServers: { brokenMcp: 'not-an-object', okMcp: { command: 'npx ok' } } });
+      }
+      if (p === '/mock/home/.claude.json') {
+        return JSON.stringify({
+          mcpServers: { brokenUser: 42, okUser: { url: 'http://ok2' } },
+          projects: { '/project': { mcpServers: { brokenProject: true, okProject: { command: 'npx ok2' } } } },
+        });
+      }
+      throw enoent();
+    });
+
+    const config = await getClaudeConfig('/project');
+    const names = config.mcpServers.map((s) => s.name);
+    expect(names).toEqual(expect.arrayContaining(['okSettings', 'okMcp', 'okUser', 'okProject']));
+    for (const broken of ['brokenSettings', 'brokenMcp', 'brokenUser', 'brokenProject']) {
+      expect(names).not.toContain(broken);
+    }
   });
 
   it('reads plugin agents when enabled', async () => {
@@ -875,6 +951,7 @@ describe('installHooks', () => {
 
     const written = JSON.parse(settingsWrites()[0]);
     expect(hookCommandsFor(written, 'Elicitation')).toEqual(expect.arrayContaining([expect.stringContaining('Elicitation:input')]));
+    expect(hookCommandsFor(written, 'SessionStart')).toEqual(expect.arrayContaining([expect.stringContaining('SessionStart:ready')]));
     expect(hookCommandsFor(written, 'ElicitationResult')).toEqual(expect.arrayContaining([expect.stringContaining('ElicitationResult:working')]));
   });
 
@@ -951,6 +1028,24 @@ describe('installHooks', () => {
     expect(body).toContain('len(v)>2000');
   });
 
+  // OPEN-113: tool_input used to be copied verbatim - a Write/Edit payload
+  // carries whole file contents, unbounded, into the .events log, over IPC
+  // and into renderer memory. The only consumer (the inspector's tool-detail
+  // expansion) truncates its rendered JSON to 2000 chars anyway, so one
+  // level of string values gets the same cap as every other copied field.
+  it('caps oversized string values inside tool_input (OPEN-113)', () => {
+    mockReadFileSync.mockImplementation(() => { throw enoent(); });
+
+    installHooks();
+
+    const body = eventScriptBody('PostToolUse');
+    expect(body).toContain(
+      'e["tool_input"]={k:(v[:2000]+"..." if isinstance(v,str) and len(v)>2000 else v) for k,v in ti.items()}',
+    );
+    // Non-dict payloads keep the old verbatim passthrough.
+    expect(body).toContain('elif ti:');
+  });
+
   // PostToolUse now fires only on SUCCESS, so treating any non-empty
   // tool_response as a failure produced a .toolfailure file for every
   // successful tool call. The only PostToolUse-derived signal left is a Read
@@ -985,50 +1080,14 @@ describe('installHooks', () => {
   });
 });
 
-describe('removeMcpServer writable-path allowlist', () => {
-  it('accepts a listed config file the renderer spelled with different casing', () => {
-    // The allowlist is built from homedir()/projectPath/configDir; the renderer
-    // echoes back the path the list call produced. On Windows the same file
-    // arrives with different drive-letter and directory casing, so an exact
-    // string compare makes deleting a listed server a silent no-op.
-    vi.mocked(fs.realpathSync).mockImplementation(((p: string) => n(p).toLowerCase()) as typeof fs.realpathSync);
-    mockReadFileSync.mockImplementation((p: fs.PathLike) => {
-      if (n(String(p)).toLowerCase().endsWith('/.claude.json')) {
-        return JSON.stringify({ mcpServers: { leak: { command: 'x' } } });
-      }
-      throw enoent();
-    });
-
-    removeMcpServer('leak', '/Mock/Home/.claude.json', 'user');
-
-    expect([...atomicWrites().keys()]).toEqual(['/Mock/Home/.claude.json']);
-    expect(JSON.parse(atomicWrites().get('/Mock/Home/.claude.json')!).mcpServers).toEqual({});
-  });
-
-  it('refuses a write target that is not a known MCP config file', () => {
-    vi.mocked(fs.realpathSync).mockImplementation(((p: string) => p) as typeof fs.realpathSync);
-
-    expect(() => removeMcpServer('x', '/mock/home/.ssh/authorized_keys', 'user'))
-      .toThrow(/Not a writable MCP config path/);
-    expect(atomicWrites().size).toBe(0);
-  });
-});
-
-// 1c69afb: with a profile pinned through CLAUDE_CONFIG_DIR, MCP add/remove/get
+// 1c69afb: with a profile pinned through CLAUDE_CONFIG_DIR, MCP add/get
 // must operate on the pinned profile's config dir. Before the fix, addMcpServer
 // always wrote ~/.claude.json and getClaudeConfig always read ~/.claude* — so a
 // profiled project registered servers against the default account and the panel
-// showed a config the launched CLI never reads; removeMcpServer's allowlist had
-// no configDir entries, so deleting a profile server threw.
+// showed a config the launched CLI never reads.
 describe('profile-scoped MCP config', () => {
   const profileDir = path.join('/mock/home', '.finevibe', 'profiles', 'work');
   const profileClaudeJson = path.join(profileDir, '.claude.json');
-  const profileConfig = (servers: Record<string, unknown>) => {
-    mockReadFileSync.mockImplementation((p: fs.PathLike) => {
-      if (n(String(p)) === n(profileClaudeJson)) return JSON.stringify({ mcpServers: servers });
-      throw enoent();
-    });
-  };
 
   beforeEach(() => {
     // The add-side config-dir gate accepts only dirs the store handed out.
@@ -1072,7 +1131,7 @@ describe('profile-scoped MCP config', () => {
   });
 
   it('addMcpServer accepts the profile dir spelled with other casing', () => {
-    // Canonical compare, as on the remove side: the store records
+    // Canonical compare: the store records
     // C:\profiles\work, the renderer sends c:\profiles\work.
     vi.mocked(fs.realpathSync).mockImplementation(((p: string) => n(p).toLowerCase()) as typeof fs.realpathSync);
 
@@ -1093,52 +1152,6 @@ describe('profile-scoped MCP config', () => {
     expect(config.mcpServers).toEqual([
       { name: 'profileServer', url: 'profile-url', status: 'configured', scope: 'user', filePath: profileClaudeJson },
     ]);
-  });
-
-  it('removeMcpServer deletes from the profile store and writes back only that file', () => {
-    profileConfig({ keep: { command: 'k' }, zap: { command: 'z' } });
-
-    removeMcpServer('zap', profileClaudeJson, 'user', undefined, profileDir);
-
-    expect([...atomicWrites().keys()]).toEqual([n(profileClaudeJson)]);
-    expect(JSON.parse(atomicWrites().get(n(profileClaudeJson))!).mcpServers).toEqual({
-      keep: { command: 'k' },
-    });
-  });
-
-  it('removeMcpServer accepts the profile file echoed back with different case and separators', () => {
-    // 57a0f8a: the allowlist is built from configDir; the renderer echoes the
-    // listed path spelled with other casing/separators. Comparing canonical
-    // forms (realpath + case fold, mocked here as the folded FS) must accept
-    // it; an exact string compare threw and the delete no-opped.
-    vi.mocked(fs.realpathSync).mockImplementation(((p: string) => n(p).toLowerCase()) as typeof fs.realpathSync);
-    // The folded FS the realpath mock models is case-insensitive, like the
-    // Windows/macOS filesystems this tolerance targets: reads must answer for
-    // every spelling of the file, not just the exact one.
-    mockReadFileSync.mockImplementation((p: fs.PathLike) => {
-      if (n(String(p)).toLowerCase() === n(profileClaudeJson).toLowerCase()) {
-        return JSON.stringify({ mcpServers: { keep: { command: 'k' }, zap: { command: 'z' } } });
-      }
-      throw enoent();
-    });
-    const echoed = n(profileClaudeJson).toUpperCase();
-
-    removeMcpServer('zap', echoed, 'user', undefined, profileDir);
-
-    expect([...atomicWrites().keys()].map((k) => k.toLowerCase())).toEqual([n(echoed).toLowerCase()]);
-    expect(JSON.parse([...atomicWrites().values()][0]).mcpServers).toEqual({
-      keep: { command: 'k' },
-    });
-  });
-
-  it('refuses a profile config file when no config dir was given', () => {
-    // The profile tree is writable only through a declared configDir; an
-    // unpinned remove must not write into it.
-    profileConfig({ zap: { command: 'z' } });
-
-    expect(() => removeMcpServer('zap', profileClaudeJson, 'user'))
-      .toThrow(/Not a writable MCP config path/);
-    expect(atomicWrites().size).toBe(0);
   });
 });
 
@@ -1205,7 +1218,9 @@ describe.runIf(pythonAvailable)('subagent registry scripts', () => {
   });
 
   it('prunes entries past the stale window when it writes', () => {
-    const old = Date.now() - 600000 - 1000;
+    // 3600000 must match the real export (src/main/hook-commands.ts STOP_STALE_MS;
+    // hook-commands.test.ts asserts 3600000).
+    const old = Date.now() - 3600000 - 1000;
     realFs.writeFileSync(path.join(dir, `${SID}.subagents`), JSON.stringify({ ids: { lost: old } }));
     fire('SubagentStart', { agent_id: 'a1' });
     expect(ids()).toEqual(['a1']);
@@ -1232,5 +1247,39 @@ describe.runIf(pythonAvailable)('subagent registry scripts', () => {
     }
     fire('SessionStart', { source: 'clear' });
     expect(JSON.parse(realFs.readFileSync(bg, 'utf8'))).toEqual({ tasks: [] });
+  });
+});
+
+// OPEN-113: the tool_input cap is executed for real - a cap that only exists
+// in the source text proves nothing about the JSON it produces.
+describe.runIf(pythonAvailable)('inspector event script tool_input cap', () => {
+  const SID = 'vibeyard-toolinput-cap';
+  let dir: string;
+
+  beforeAll(() => { dir = realFs.mkdtempSync(path.join(realOs.tmpdir(), 'vibeyard-ti-')); });
+  afterAll(() => { if (dir) realFs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('caps an oversized string value inside tool_input and keeps the rest intact', () => {
+    installHooks();
+    // Point the script's embedded STATUS_DIR at the temp dir.
+    const body = eventScriptBody('PostToolUse').replace(/^status_dir=.*$/m, `status_dir=${JSON.stringify(dir)}`);
+    const eventsPath = path.join(dir, `${SID}.events`);
+    realFs.rmSync(eventsPath, { force: true });
+    const res = spawnSync(pythonBin, ['-c', body], {
+      input: JSON.stringify({
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Write',
+        tool_input: { file_path: '/tmp/a.txt', content: 'x'.repeat(5000) },
+      }),
+      env: { ...process.env, CLAUDE_IDE_SESSION_ID: SID },
+      encoding: 'utf8',
+    });
+    expect(res.status, res.stderr).toBe(0);
+    const lines = realFs.readFileSync(eventsPath, 'utf8').trim().split('\n');
+    const line = JSON.parse(lines[lines.length - 1]);
+    expect(line.tool_name).toBe('Write');
+    expect(line.tool_input.file_path).toBe('/tmp/a.txt');
+    expect(line.tool_input.content).toHaveLength(2003); // 2000 kept + '...'
+    expect(line.tool_input.content.endsWith('...')).toBe(true);
   });
 });
