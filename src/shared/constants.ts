@@ -99,3 +99,7 @@ export const SPAWN_REJECTED_EXIT_REASON = 'spawn-rejected';
 export function isSpawnRejectedExitReason(exitReason?: string): boolean {
   return exitReason === SPAWN_REJECTED_EXIT_REASON;
 }
+
+/** The fork's GitHub Discussions: the sidebar card opens this page, main polls its `.atom` feed. */
+export const DISCUSSIONS_BASE_URL = 'https://github.com/leo-3889/finevibe/discussions';
+export const DISCUSSIONS_SORT_QUERY = '?discussions_q=sort:date_created';

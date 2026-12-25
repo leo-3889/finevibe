@@ -42,7 +42,7 @@ today — those are the ones to trim on the next touch of the row.
 | Git panel files | max 100 | `components/git-panel.ts:8` | §21 |
 | Debug events | max 500 | `components/debug-panel.ts:13` | §16 |
 | GitHub member cache TTL / fetch timeout | 1 h / `AbortSignal.timeout(15 000)` on every contents + download fetch | `components/team/github-fetcher.ts:11,15` | §7 |
-| Discussions poll / concurrent fetches | 1 h / one feed fetch in flight | `discussions-badge.ts:10,19` | §7 |
+| Discussions poll / concurrent fetches | 1 h / one feed fetch in flight; main gives up after 15 s and reads at most 1 MiB | `discussions-badge.ts` (`POLL_INTERVAL`), `src/main/discussions-feed.ts` | §7 |
 | Share crypto | PBKDF2 100 000 iters, 16-B salt, 12-B IV | `sharing/share-crypto.ts:11-13` | §7, [security boundaries](../security-boundaries.md) |
 | Locales | en + zh-CN, 38 namespaces each, key-for-key parity (zh-CN falls back to English on any future gap); the parity gate is `src/renderer/i18n.test.ts` (`locale parity (locales/*.json)`) — the gate IS the claim, no key count is maintained | `src/renderer/i18n.test.ts` | §9 |
 | Folder watches | 2 000 per main process, least-recently-watched evicted | `src/main/file-watcher.ts:15` | [performance](../performance.md), [session lifecycle](../session-lifecycle.md) |

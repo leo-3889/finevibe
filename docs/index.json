@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 480714,
+  "docs_size_bytes": 481290,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -168,7 +168,7 @@
     },
     {
       "path": "docs/features/limits.md",
-      "size_bytes": 11310,
+      "size_bytes": 11404,
       "lines": 99,
       "read_when": "Read this when you need the value of a cap, timeout, TTL or size limit (Appendix A is the canonical index of limits), or which modules lack direct tests. Part of the [feature reference](../FEATURES.md) (Appendix A, Appendix B). Each row: behavior, owning module(s), tests, notes. `UNTESTED` = no test file exercises the module directly.",
       "sections": [
@@ -212,6 +212,7 @@
         "src/main/chrome-import/decrypt.ts",
         "src/main/close-state.ts",
         "src/main/codex-session-watcher.ts",
+        "src/main/discussions-feed.ts",
         "src/main/disk-health.ts",
         "src/main/file-watcher.ts",
         "src/main/frontmatter.ts",
@@ -307,8 +308,8 @@
     },
     {
       "path": "docs/features/platform-ipc-security.md",
-      "size_bytes": 25024,
-      "lines": 133,
+      "size_bytes": 25057,
+      "lines": 134,
       "read_when": "Read this when changing MCP servers, keychain/prerequisites, the npm launcher or auto-updater, any IPC channel, or a security gate. Part of the [feature reference](../FEATURES.md) (§23, §27, §28, §29, §30). Each row: behavior, owning module(s), tests, notes. `UNTESTED` = no test file exercises the module directly.",
       "sections": [
         "23. MCP",
@@ -382,7 +383,7 @@
     },
     {
       "path": "docs/features/preferences-ui.md",
-      "size_bytes": 21866,
+      "size_bytes": 21960,
       "lines": 71,
       "read_when": "Read this when changing preferences sections, theme/zoom/locale, profiles UI, translations, notifications, the large-file/tool detectors, or a small surface not covered elsewhere. Part of the [feature reference](../FEATURES.md) (§8, §9, §10, §14, §16). Each row: behavior, owning module(s), tests, notes. `UNTESTED` = no test file exercises the module directly.",
       "sections": [
@@ -510,7 +511,7 @@
     },
     {
       "path": "docs/features/projects-files-git.md",
-      "size_bytes": 28314,
+      "size_bytes": 28537,
       "lines": 58,
       "read_when": "Read this when changing the sidebar, project add/remove/grouping, the file tree or file manager, the git panel, file watching, directory browsing or project search, or the sidebar's project list search. Part of the [feature reference](../FEATURES.md) (§2, §21, §22, §31). Each row: behavior, owning module(s), tests, notes. `UNTESTED` = no test file exercises the module directly.",
       "sections": [
@@ -585,6 +586,8 @@
         "src/main/config-watcher.ts",
         "src/main/copilot-config.test.ts",
         "src/main/copilot-config.ts",
+        "src/main/discussions-feed.test.ts",
+        "src/main/discussions-feed.ts",
         "src/main/file-watcher.test.ts",
         "src/main/file-watcher.ts",
         "src/main/frontmatter.ts",
@@ -1247,8 +1250,8 @@
     },
     {
       "path": "docs/security-mcp-and-paths.md",
-      "size_bytes": 22113,
-      "lines": 237,
+      "size_bytes": 22245,
+      "lines": 240,
       "read_when": "Read this when changing MCP connect/write paths, the pty launch gate, filesystem enumerate/confirm gates, managed-config reads, or the gate-root set.",
       "sections": [
         "MCP, launch and filesystem gates",
@@ -1262,6 +1265,7 @@
         "src/main/app-scheme.test.ts",
         "src/main/app-scheme.ts",
         "src/main/claude-cli.ts",
+        "src/main/discussions-feed.ts",
         "src/main/fs-utils.ts",
         "src/main/ipc-channel-parity.test.ts",
         "src/main/ipc-handlers.ts",

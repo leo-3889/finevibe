@@ -164,10 +164,13 @@ treats as potentially trustworthy. The navigation guard accepts exactly `app://f
 prevented — so a stray anchor in rendered content still cannot navigate the window off the app document.
 
 The renderer's own network surface is CSP-bounded, and the bound was set from measurement (2026-10-28):
-`src/renderer/index.html` ships `connect-src 'self' https:`, which is exactly what the renderer does — four
-`fetch()` sites (GitHub contents API + release/asset downloads over https, `./CHANGELOG.md` on `'self'`, the
-discussions `.atom` feed), no cleartext, no WebSocket, no XHR, no service worker. `http:` was removed from the
-policy with that census; a future cleartext fetch fails at the policy, not silently. `frame-src *` stays
+`src/renderer/index.html` ships `connect-src 'self' https:`, which is exactly what the renderer does — three
+`fetch()` sites (GitHub contents API + file downloads over https, `./CHANGELOG.md` on `'self'`), no cleartext,
+no WebSocket, no XHR, no service worker. `http:` was removed from the policy with that census; a future
+cleartext fetch fails at the policy, not silently. The discussions feed is fetched by main
+(`src/main/discussions-feed.ts`): github.com sends no CORS header, and the URL is fixed in main, so the
+renderer cannot steer it.
+`frame-src *` stays
 because the in-app browser tab's guests load arbitrary sites (guests are isolated by the preload pin, not by
 this directive), and `style-src 'unsafe-inline'` is required by components that set inline style attributes
 through `innerHTML`. `script-src 'self'` means no inline script authored in the renderer; the single exception

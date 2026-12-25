@@ -22,29 +22,8 @@ const { mockAppState, appStateListeners } = vi.hoisted(() => {
 
 vi.mock('./state', () => ({ appState: mockAppState }));
 
-// Mock fetch globally
-const mockFetch = vi.fn();
-vi.stubGlobal('fetch', mockFetch);
-vi.stubGlobal('DOMParser', class {
-  parseFromString(text: string, _type: string) {
-    const entries: Array<{ querySelector: (sel: string) => { textContent: string } | null }> = [];
-    const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
-    let match;
-    while ((match = entryRegex.exec(text)) !== null) {
-      const content = match[1];
-      const publishedMatch = /<published>(.*?)<\/published>/.exec(content);
-      entries.push({
-        querySelector: (sel: string) => {
-          if (sel === 'published' && publishedMatch) return { textContent: publishedMatch[1] };
-          return null;
-        },
-      });
-    }
-    return {
-      querySelectorAll: (sel: string) => sel === 'entry' ? entries : [],
-    };
-  }
-});
+const mockFeed = vi.fn<() => Promise<string[]>>();
+vi.stubGlobal('window', { finevibe: { app: { getDiscussionTimestamps: mockFeed } } });
 
 import {
   init,
@@ -52,12 +31,8 @@ import {
   markSeen,
   onChange,
   _resetForTesting,
+  DISCUSSIONS_URL,
 } from './discussions-badge';
-
-function buildAtomFeed(timestamps: string[]): string {
-  const entries = timestamps.map(t => `<entry><published>${t}</published><updated>${t}</updated></entry>`).join('');
-  return `<?xml version="1.0"?><feed>${entries}</feed>`;
-}
 
 beforeEach(() => {
   _resetForTesting();
@@ -65,7 +40,7 @@ beforeEach(() => {
   mockAppState.setDiscussionsLastSeen.mockClear();
   mockAppState.on.mockReset();
   appStateListeners.clear();
-  mockFetch.mockReset();
+  mockFeed.mockReset();
   vi.useFakeTimers();
 });
 
@@ -78,20 +53,9 @@ describe('discussions-badge', () => {
     expect(getNewCount()).toBe(0);
   });
 
-  it('requests the feed sorted by creation date', async () => {
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve('<feed></feed>') });
-
-    init();
-    for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    expect(mockFetch.mock.calls[0][0]).toContain('discussions_q=sort:date_created');
-  });
-
   it('counts all entries as new when no lastSeen is set', async () => {
-    const feed = buildAtomFeed(['2026-04-12T10:00:00Z', '2026-04-11T09:00:00Z']);
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve(feed) });
+    const feed = ['2026-04-12T10:00:00Z', '2026-04-11T09:00:00Z'];
+    mockFeed.mockResolvedValueOnce(feed);
 
     init();
     // Fire state-loaded to trigger poll
@@ -103,12 +67,12 @@ describe('discussions-badge', () => {
 
   it('counts only entries newer than lastSeen', async () => {
     mockAppState.discussionsLastSeen = '2026-04-11T12:00:00Z';
-    const feed = buildAtomFeed([
+    const feed = [
       '2026-04-12T10:00:00Z',
       '2026-04-11T09:00:00Z',
       '2026-04-10T08:00:00Z',
-    ]);
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve(feed) });
+    ];
+    mockFeed.mockResolvedValueOnce(feed);
 
     init();
     for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
@@ -118,8 +82,8 @@ describe('discussions-badge', () => {
   });
 
   it('markSeen resets count and persists latest timestamp', async () => {
-    const feed = buildAtomFeed(['2026-04-12T10:00:00Z', '2026-04-11T09:00:00Z']);
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve(feed) });
+    const feed = ['2026-04-12T10:00:00Z', '2026-04-11T09:00:00Z'];
+    mockFeed.mockResolvedValueOnce(feed);
 
     init();
     for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
@@ -132,8 +96,8 @@ describe('discussions-badge', () => {
   });
 
   it('notifies listeners on poll', async () => {
-    const feed = buildAtomFeed(['2026-04-12T10:00:00Z']);
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve(feed) });
+    const feed = ['2026-04-12T10:00:00Z'];
+    mockFeed.mockResolvedValueOnce(feed);
 
     init();
     const cb = vi.fn();
@@ -145,8 +109,8 @@ describe('discussions-badge', () => {
   });
 
   it('notifies listeners on markSeen', async () => {
-    const feed = buildAtomFeed(['2026-04-12T10:00:00Z']);
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve(feed) });
+    const feed = ['2026-04-12T10:00:00Z'];
+    mockFeed.mockResolvedValueOnce(feed);
 
     init();
     for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
@@ -159,8 +123,8 @@ describe('discussions-badge', () => {
   });
 
   it('unsubscribe stops notifications', async () => {
-    const feed = buildAtomFeed(['2026-04-12T10:00:00Z']);
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve(feed) });
+    const feed = ['2026-04-12T10:00:00Z'];
+    mockFeed.mockResolvedValueOnce(feed);
 
     init();
     const cb = vi.fn();
@@ -174,17 +138,7 @@ describe('discussions-badge', () => {
   });
 
   it('silently handles fetch errors', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('network error'));
-
-    init();
-    for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(getNewCount()).toBe(0);
-  });
-
-  it('silently handles non-ok responses', async () => {
-    mockFetch.mockResolvedValueOnce({ ok: false });
+    mockFeed.mockRejectedValueOnce(new Error('network error'));
 
     init();
     for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
@@ -194,7 +148,7 @@ describe('discussions-badge', () => {
   });
 
   it('handles empty feed gracefully', async () => {
-    mockFetch.mockResolvedValueOnce({ ok: true, text: () => Promise.resolve('<feed></feed>') });
+    mockFeed.mockResolvedValueOnce([]);
 
     init();
     for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
@@ -205,23 +159,27 @@ describe('discussions-badge', () => {
 
   // C3RP-09: a feed fetch slower than the poll interval used to overlap itself.
   it('does not start a poll while one is in flight', async () => {
-    let release: (res: unknown) => void = () => {};
-    mockFetch.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    let release: (res: string[]) => void = () => {};
+    mockFeed.mockImplementation(() => new Promise(resolve => { release = resolve; }));
 
     init();
     for (const cb of appStateListeners.get('state-loaded') ?? []) cb();
     await vi.advanceTimersByTimeAsync(0);
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFeed).toHaveBeenCalledTimes(1);
 
     vi.advanceTimersByTime(3_600_000); // next tick with the first fetch parked
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFeed).toHaveBeenCalledTimes(1);
 
-    release({ ok: true, text: () => Promise.resolve(buildAtomFeed(['2026-04-12T10:00:00Z'])) });
+    release(['2026-04-12T10:00:00Z']);
     await vi.advanceTimersByTimeAsync(0);
     expect(getNewCount()).toBe(1);
 
     // The gate disarms in the finally: the following tick polls again.
     vi.advanceTimersByTime(3_600_000);
-    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFeed).toHaveBeenCalledTimes(2);
   });
+});
+
+it('the card opens the discussions of the fork', () => {
+  expect(DISCUSSIONS_URL).toBe('https://github.com/leo-3889/finevibe/discussions?discussions_q=sort:date_created');
 });

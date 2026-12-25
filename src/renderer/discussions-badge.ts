@@ -1,12 +1,8 @@
 import { appState } from './state.js';
+import { DISCUSSIONS_BASE_URL, DISCUSSIONS_SORT_QUERY } from '../shared/constants.js';
 import { stopInterval, type IntervalHandle } from '../shared/async-utils.js';
 
-// The GitHub repo slug follows the fork rename: the repository is `leo-3889/finevibe`
-// (GitHub redirects the old `leo-3889/vibeyard` URLs, but the live slug is finevibe).
-const DISCUSSIONS_BASE = 'https://github.com/leo-3889/finevibe/discussions';
-const SORT_QUERY = '?discussions_q=sort:date_created';
-export const DISCUSSIONS_URL = DISCUSSIONS_BASE + SORT_QUERY;
-const FEED_URL = DISCUSSIONS_BASE + '.atom' + SORT_QUERY;
+export const DISCUSSIONS_URL = DISCUSSIONS_BASE_URL + DISCUSSIONS_SORT_QUERY;
 const POLL_INTERVAL = 3_600_000;
 
 type ChangeCallback = () => void;
@@ -26,30 +22,17 @@ async function poll(): Promise<void> {
   if (inFlight) return;
   inFlight = true;
   try {
-    const res = await fetch(FEED_URL);
-    if (!res.ok) return;
-    const text = await res.text();
-    const doc = new DOMParser().parseFromString(text, 'application/xml');
-    const entries = doc.querySelectorAll('entry');
-    if (entries.length === 0) return;
-
-    let newest: string | null = null;
-    const timestamps: string[] = [];
-    for (const entry of entries) {
-      const published = entry.querySelector('published')?.textContent?.trim();
-      if (published) {
-        timestamps.push(published);
-        if (!newest || published > newest) newest = published;
-      }
-    }
-    latestTimestamp = newest;
+    // Main fetches the feed: github.com refuses cross-origin reads from here.
+    const timestamps = await window.finevibe.app.getDiscussionTimestamps();
+    if (timestamps.length === 0) return;
+    latestTimestamp = timestamps.reduce((a, b) => (b > a ? b : a));
 
     const lastSeen = appState.discussionsLastSeen;
     const prevCount = newCount;
     newCount = lastSeen ? timestamps.filter(t => t > lastSeen).length : timestamps.length;
     if (newCount !== prevCount) notify();
   } catch {
-    // Silently skip — network errors, rate limits, etc.
+    // Main already absorbs network errors; this is an app tearing down.
   } finally {
     inFlight = false;
   }

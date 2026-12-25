@@ -75,7 +75,8 @@ channel-parity scan, not by an `ipc-handlers.test.ts` case (the handler is auto-
 - **session**: `session:buildResumeWithPrompt`, `session:transcriptExists`, `session:exportArchive`,
   `session:cancelDeepSearch`, `session:deepSearch`, `session:resyncStatus`, `session:syncRestored`,
   `session:release`
-- **app**: `app:getVersion`, `app:getBrowserPreloadPath`, `app:openExternal` (`src/main/ipc/app-domains.ts`),
+- **app**: `app:getVersion`, `app:getBrowserPreloadPath`, `app:getDiscussionTimestamps`,
+  `app:openExternal` (`src/main/ipc/app-domains.ts`),
   `app:focus` and `browser:saveScreenshot` (`src/main/ipc-handlers.ts`), `app:closeConfirmed` +
   `app:closeCancelled` and `browser:clearIsolatedStorage` (`src/main/main.ts` — the two close lanes sit beside
   the `close`/`before-quit` handlers whose quit-vs-window-close split they answer) + pushed `app:quitting`

@@ -8,6 +8,7 @@
  */
 import { app, ipcMain, shell } from 'electron';
 import * as path from 'path';
+import { fetchDiscussionTimestamps } from '../discussions-feed';
 import { addMcpServer, type McpServerConfig } from '../claude-cli';
 
 export interface AppDomainsDeps {
@@ -20,6 +21,7 @@ export interface AppDomainsDeps {
 export function registerAppDomains(deps: AppDomainsDeps): void {
   ipcMain.handle('app:getVersion', () => app.getVersion());
   ipcMain.handle('app:getBrowserPreloadPath', () => deps.getBrowserPreloadPath());
+  ipcMain.handle('app:getDiscussionTimestamps', () => fetchDiscussionTimestamps());
 
   ipcMain.handle('app:openExternal', (_event, url: string) => {
     let parsed: URL;

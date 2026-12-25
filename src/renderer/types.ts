@@ -123,6 +123,8 @@ export interface FinevibeApi {
     getVersion(): Promise<string>;
     openExternal(url: string): Promise<void>;
     getBrowserPreloadPath(): Promise<string>;
+    /** Publication times of the fork's GitHub Discussions; empty when unreachable. */
+    getDiscussionTimestamps(): Promise<string[]>;
     onQuitting(callback: () => void): () => void;
     onConfirmClose(callback: () => void): () => void;
     closeConfirmed(): void;
