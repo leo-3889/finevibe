@@ -897,7 +897,7 @@ describe('launcher linux desktop entry', () => {
         'Icon=old-icon',
         'Categories=Development;IDE;',
         'MimeType=x-scheme-handler/finevibe;',
-        'Comment=Tenant IDE for AI CLI tools',
+        'Comment=A terminal-centric IDE for AI CLI tools',
       ].join('\n'),
       appPath,
     );
@@ -951,7 +951,7 @@ describe('launcher linux desktop entry', () => {
     expect(text).toContain('Name=FineVibe');
     expect(text).toContain('Categories=Development;IDE;');
     expect(text).toContain('MimeType=x-scheme-handler/finevibe;');
-    expect(text).toContain('Comment=Tenant IDE for AI CLI tools');
+    expect(text).toContain('Comment=A terminal-centric IDE for AI CLI tools');
   });
 
   // DEFECT 53: the env prefix is UNCONDITIONAL (default), mirroring the
@@ -981,7 +981,7 @@ describe('launcher linux desktop entry', () => {
     expect(text).toContain('Type=Application');
     expect(text).toContain('Categories=Development;');
     expect(text).toContain('Terminal=false');
-    expect(text).toContain('Comment=Tenant IDE for AI CLI tools');
+    expect(text).toContain('Comment=A terminal-centric IDE for AI CLI tools');
     expect(text).toContain(`Exec=env APPIMAGE_EXTRACT_AND_RUN=1 "${appPath}" %U`);
     expect(text).toContain('Icon=finevibe');
     expect(text).toContain('StartupWMClass=FineVibe');

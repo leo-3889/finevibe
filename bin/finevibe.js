@@ -435,7 +435,7 @@ function buildDesktopEntry(embeddedContent, appPath, useFuseMount = false) {
         'Type=Application',
         'Categories=Development;',
         'Terminal=false',
-        'Comment=Tenant IDE for AI CLI tools',
+        'Comment=A terminal-centric IDE for AI CLI tools',
       ];
   // Everything after the program token except the desktop field codes (%U,
   // %F, …). `env`/`VAR=value` prefixes stay with the program, they are not
@@ -519,7 +519,8 @@ function installDesktopIntegration({ appPath, extractRoot, dataDir, useFuseMount
     const names = fs.readdirSync(path.join(share, 'applications')).filter((n) => n.endsWith('.desktop')).sort();
     if (names.length > 0) embedded = fs.readFileSync(path.join(share, 'applications', names[0]), 'utf8');
   } catch {
-    // no packaged .desktop — fall back to the generated base entry
+    // An AppImage keeps its entry at the image root instead, and that one always
+    // passes --no-sandbox. The generated entry leaves the choice to AppRun.
   }
   const entryFile = path.join(dataDir, 'applications', 'finevibe.desktop');
   fs.mkdirSync(path.dirname(entryFile), { recursive: true });

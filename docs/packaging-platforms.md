@@ -113,9 +113,8 @@ dock icons:
 Linux has no in-file exe icon (unlike the Windows `.exe` version/icon
 resources described under the Windows sections), so the
 npm-launcher/AppImage path gets its integration from `bin/finevibe.js`'s
-post-install step: it extracts the embedded desktop entry and hicolor icons
-into `$XDG_DATA_HOME` (`~/.local/share/applications/finevibe.desktop`, with
-the icon entries rewritten to the installed AppImage path), giving the
+post-install step: it writes `finevibe.desktop` and the image's hicolor icons
+into `$XDG_DATA_HOME` (`~/.local/share/applications/finevibe.desktop`), giving the
 launcher the same menu/dock identity as the deb. Wayland docks ignore the
 `BrowserWindow` icon and match a running window to its `.desktop` file via
 `StartupWMClass=FineVibe`, so that value must stay in sync with the app's
@@ -146,9 +145,9 @@ CLI or git started from the AppImage never loads its libraries.
 The npm launcher still starts the AppImage with `APPIMAGE_EXTRACT_AND_RUN=1`
 (works with and without FUSE, costs a temp copy per launch) and writes the same
 `env` prefix into the installed `.desktop` entry.
-`FINEVIBE_APPIMAGE_MOUNT=1` on a host with `/dev/fuse` mounts it instead. Only
-the Exec *program* is replaced there: the embedded entry's arguments, including
-its `--no-sandbox`, carry over. The `.deb` is a plain installed tree with a
+`FINEVIBE_APPIMAGE_MOUNT=1` on a host with `/dev/fuse` mounts it instead. The
+entry is the launcher's own, not the one at the root of the image, which always
+passes `--no-sandbox`: this way `AppRun` decides. The `.deb` is a plain installed tree with a
 setuid `chrome-sandbox` or an AppArmor profile, and needs none of this.
 
 `scripts/linux/start-check.sh <command>` starts a packaged build on a virtual

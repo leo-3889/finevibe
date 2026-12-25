@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 478617,
+  "docs_size_bytes": 478572,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -955,8 +955,8 @@
     },
     {
       "path": "docs/packaging-platforms.md",
-      "size_bytes": 16657,
-      "lines": 289,
+      "size_bytes": 16612,
+      "lines": 288,
       "read_when": "Read this when changing the update feed, the Ubuntu .deb build and desktop integration, AppImage/Wayland/GPU posture, Windows verification, ad-hoc packages, or the release-sharing network gates.",
       "sections": [
         "Update policy",
