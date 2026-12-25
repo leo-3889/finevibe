@@ -19,6 +19,10 @@
 
 ---
 
+<p align="center">
+  <img src="docs/images/sessions.png" alt="Six agent sessions side by side in the swarm grid, with the status of each one in the tabs and the sidebar" width="900" />
+</p>
+
 FineVibe runs the real command-line tools you already have installed, with your own logins, each in its own
 terminal. Around them it adds what a plain terminal lacks: live status, a task board, a built-in browser, Git,
 history and separate profiles. It has no telemetry or analytics.
@@ -28,14 +32,30 @@ history and separate profiles. It has no telemetry or analytics.
 ### Sessions
 
 - **Many agents at once** — tabs, named tab groups, split view, or a swarm grid that shows every session together.
-- **Live status** — each session shows whether it is working (`…`), needs your input (`??`), is done (`✓`), stopped
-  early (`?`) or is ready (`·`), with optional desktop notifications and a sound. This also works for tools that
-  have no hook system.
+- **Live status** — each session shows its state in its tab and in the sidebar, with optional desktop notifications
+  and a sound. This also works for tools that have no hook system.
 - **Resume and history** — sessions are recorded from the start. Search them, pick one up again after a restart,
   or export it as a zip or a single transcript.
 - **Cost and context tracking** — spend, tokens and context window per session (Claude Code only).
 - **A terminal that behaves** — select text by dragging even in full-screen apps, paste images and files
   straight into any agent, and keep a plain project shell one shortcut away.
+
+**Session states** — the sidebar lists the active sessions of all your projects; a click opens one:
+
+<table>
+  <tr>
+    <td width="45%"><img src="docs/images/states.png" alt="Active sessions list with one session in each of the six states" /></td>
+    <td>
+      <code>…</code> working<br/>
+      <code>??</code> needs your input<br/>
+      <code>✓</code> done<br/>
+      <code>?</code> stopped early<br/>
+      <code>·</code> ready, nothing asked yet<br/>
+      <code>○</code> not opened since FineVibe started<br/><br/>
+      The list shows working, needs input and done at first. Choose the others in Preferences → Appearance.
+    </td>
+  </tr>
+</table>
 
 ### Projects
 
@@ -44,6 +64,20 @@ history and separate profiles. It has no telemetry or analytics.
 - **Files and Git** — file tree, diffs, staging and worktrees next to your sessions.
 - **An organized sidebar** — folders, search, and stars for the projects you use most.
 - **Start from a URL** — paste a GitHub or Codeberg address to clone the repository and create the project.
+
+**Folders** — group projects by dragging one onto another, then fold, rename or move the whole group:
+
+<p align="center">
+  <img src="docs/images/folders.png" alt="Sidebar with a starred project and the folders Acme, Side projects and Archive" width="300" />
+</p>
+
+**The board** — every card shows which tool will run it, and starts with one click:
+
+![Kanban board with the columns Backlog, Ready, Running and Done](docs/images/board.png)
+
+**Git** — staged, changed and new files in the sidebar, with the diff next to them:
+
+![Git panel with the changed files and the diff of one of them](docs/images/git.png)
 
 ### Working with agents
 
@@ -55,6 +89,16 @@ history and separate profiles. It has no telemetry or analytics.
 - **Live sharing** — share a terminal with someone over an encrypted peer-to-peer connection, read-only or
   read-write.
 - **MCP inspector and session inspector** — look at what your MCP servers offer and what a session is doing.
+
+**The built-in browser** — pick an element on your page and tell an agent what to change:
+
+![A button picked in the built-in browser, with an instruction ready to send to an agent](docs/images/browser.png)
+
+**The team** — each persona starts a chat with its own role and instructions:
+
+![Team view with six personas, each with a Chat button](docs/images/team.png)
+
+The pictures show a demo project with sample sessions.
 
 Light and dark themes, English and Simplified Chinese. [`docs/FEATURES.md`](docs/FEATURES.md) describes every feature in
 detail.
