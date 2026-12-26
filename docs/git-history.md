@@ -21,7 +21,7 @@ history-touching operation, and every push in this repository. Scope: git histor
 remotes only — no code, no tests.
 
 Provenance: recorded 2026-10-21, kept in the maintainer's local-only work queue
-(gitignored, so invisible to a fresh clone), and summarized in `CLAUDE.md` as "Git history constraint (standing)". This file
+(gitignored, so invisible to a fresh clone), and summarized in `AGENTS.md` as "Git history constraint (standing)". This file
 is the public statement of the same rule; when the two disagree, the constraint itself
 has not changed — the doc has, and this file wins as the published contract.
 
@@ -34,6 +34,8 @@ The fork `leo-3889/finevibe` MUST always be able to rebuild/rebase onto `origin`
   `feat/multi-provider-status-and-profile-scoping`, and never rewrite the pre-rename
   commits. That branch backed upstream PR #167 (closed 2026-12-25): its published history
   stays as the PR shows it.
+- **NEVER** push `archive/*` tags. They are local backups; some hold history from before the privacy scrub or the
+  squash below.
 - Keep `origin` fetchable. The rebase target has to stay reachable for the constraint to
   mean anything; do not prune the remote, its refs, or the fetched objects the fork
   descends from.
@@ -91,4 +93,4 @@ means the constraint is already broken: fix the history question first, never th
 ## Related
 
 - [Release procedure](release.md) — what the release push targets, and why.
-- `CLAUDE.md` — the one-paragraph contributor-guide summary of this file.
+- `AGENTS.md` — the one-paragraph contributor-guide summary of this file.

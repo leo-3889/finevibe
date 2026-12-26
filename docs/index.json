@@ -1,6 +1,6 @@
 {
   "generated_by": "dev/audit/docs-manifest.js",
-  "docs_size_bytes": 484987,
+  "docs_size_bytes": 486784,
   "docs": [
     {
       "path": "docs/FEATURES.md",
@@ -15,7 +15,7 @@
     },
     {
       "path": "docs/README.md",
-      "size_bytes": 7898,
+      "size_bytes": 7936,
       "lines": 89,
       "read_when": "Read this when line and its Key facts, and every doc over 15 KB carries a linked Sections list, so the first screen tells you whether to keep reading.",
       "sections": [
@@ -951,8 +951,8 @@
     },
     {
       "path": "docs/git-history.md",
-      "size_bytes": 4944,
-      "lines": 95,
+      "size_bytes": 5074,
+      "lines": 97,
       "read_when": "Read this when pushing, rebasing, rewriting history, or touching remotes in this fork — it binds every branch and every push",
       "sections": [
         "The rule",
@@ -1351,14 +1351,15 @@
     },
     {
       "path": "docs/testing.md",
-      "size_bytes": 6496,
-      "lines": 112,
+      "size_bytes": 8125,
+      "lines": 134,
       "read_when": "Read this when adding or changing a check, touching `src/e2e/` or `scripts/e2e/`, or needing to know what the suite does and does not prove.",
       "sections": [
         "Sections",
         "The unit gate",
         "The contained E2E",
-        "What the E2E does not cover"
+        "What the E2E does not cover",
+        "Run the app on a private profile"
       ],
       "code_targets": [
         "main.ts",
@@ -1366,6 +1367,7 @@
         "src/e2e/harness-main.cjs",
         "src/e2e/sessions-header.test.ts",
         "src/main/main.ts",
+        "src/shared/types.ts",
         "test/console-guard.ts",
         "test/electron-stub.ts",
         "vitest.config.ts",

@@ -86,7 +86,7 @@ references**:
 - They resolve in the maintainer's **local-only work queue** — `todos/AUDIT_STATUS.md`
   (open findings, one row per line, hence "row 61"), `todos/features/*-plan.md` (the
   `P*-*` / `S*-*` / phase / § numbering), and `todos/archives/` (closed phases).
-- `todos/` is **gitignored** (see `CLAUDE.md`, "Todos layout"). On a fresh clone the
+- `todos/` is **gitignored** (see `AGENTS.md`, "Todos layout"). On a fresh clone the
   queue does not exist, so an id has no target to resolve to. That is by design: the queue
   is a private scratchpad, the docs under `docs/` are the published record.
 - The rule that keeps them honest: **the sentence carrying an id states the behavior

@@ -27,7 +27,7 @@ todos/archives/
 ```
 
 There is no `todos/features/`, no `archives/README.md` index and no archive subfolders.
-`CLAUDE.md`'s "Todos layout" section describes the intended shape (feature plans in
+`AGENTS.md`'s "Todos layout" section describes the intended shape (feature plans in
 `features/`, everything closed in `archives/`, grouped by topic) - that shape is a
 convention to follow when the work exists, not a description of the current folder. Do
 not cite a `todos/` path you have not just listed.
@@ -148,7 +148,7 @@ regression - that takes one command and has twice saved a false alarm here.
   `feat/multi-provider-status-and-profile-scoping` (PR #167) and `extract/hosts-standalone`
   (multi-host). Stale lines are `archive/*` tags, not branches.
 - Upstream PR #167 was closed on 2026-12-25; its branch still must not be rebuilt. The constraint
-  lives in `CLAUDE.md`'s "Git history constraint" section; there is no separate archive
+  lives in `AGENTS.md`'s "Git history constraint" section; there is no separate archive
   file for it on this tree.
 - Never force-push or rewrite `feat/multi-provider-status-and-profile-scoping`: its
   published history stays as that PR shows it.

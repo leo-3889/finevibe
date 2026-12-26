@@ -49,7 +49,7 @@ step and no `<link>` is needed. Fonts with a `.woff2` extension are copied to `a
 needs a loader in that script.
 
 If you skip this, the JS bundles fine but the component renders unstyled. (This is a property of the
-renderer build, not of `CLAUDE.md`: `npm run build:renderer` runs `scripts/build-renderer.mjs`, which
+renderer build, not of `AGENTS.md`: `npm run build:renderer` runs `scripts/build-renderer.mjs`, which
 bundles the scripts and, in a second pass, `styles.css`, prints the per-owner size breakdown, and fails
 the build over either of its two budgets: `ENTRY_BUDGET_KIB` (entry chunk) and `TOTAL_BUDGET_KIB` (all shipped
 JS), `scripts/build-renderer.mjs:31-32`. Read that script, not `package.json`, for the esbuild options.)
@@ -75,7 +75,7 @@ Examples already in the repo: `better-sqlite3`, `node-pty`.
 
 ## Step 5 — Verify (required, not optional)
 
-There is **no hot reload** — every change needs a rebuild. Run the full documented gate (`CLAUDE.md`), not
+There is **no hot reload** — every change needs a rebuild. Run the full documented gate (`AGENTS.md`), not
 just the build:
 
 ```bash

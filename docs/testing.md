@@ -33,6 +33,7 @@
 | The unit gate | what `npm test` covers, and why Electron is excluded |
 | The contained E2E | the harness, the container policy, the host-impact gate |
 | What the E2E does not cover | the Windows-only surface left to CI/manual legs |
+| Run the app on a private profile | checking a change in the real app, and taking README pictures |
 
 ## The unit gate
 
@@ -109,3 +110,24 @@ ship without them and a release cannot ship without the E2E.
 The container is Linux: ConPTY / `node-pty` on Win32, NSIS and portable
 packaging, SmartScreen/signing and the update feed stay with
 [packaging-platforms.md](packaging-platforms.md) and the Windows CI legs.
+
+## Run the app on a private profile
+
+For a check in the real app, or a picture for the README. The owner's own FineVibe may be running: never stop it,
+and never let a test run read or write its profile.
+
+1. Make an empty folder outside the repository with `home/.finevibe/`, `tmp/` and `udata/`. Put an empty
+   `.finevibe-migrated` file in `home/.finevibe/` so nothing is copied from an older install.
+2. Write `home/.finevibe/state.json` (`PersistedState` in `src/shared/types.ts`) with the projects you need.
+3. Point `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP` into that folder. Session status files
+   then stay in it too.
+4. Put a stand-in `claude` script first on `PATH`. With no CLI found, the app stops at an error box; with the real
+   one, the test uses the owner's login.
+5. Start the unpacked zip or `electron .` with `--user-data-dir=<folder>/udata --remote-debugging-port=<free port>`
+   and drive it over the DevTools protocol (`Runtime.evaluate`, `Page.captureScreenshot`). A covered window pauses
+   Git polling: send `Emulation.setFocusEmulationEnabled` first.
+6. Stop only processes started from that folder, including the stand-in scripts, then delete the folder.
+
+For README pictures as well: use a neutral short path (it shows in the sidebar), made-up project names and sample
+session text, start with `--force-device-scale-factor=1.25`, store the PNG in `docs/images/`, and look at every
+picture for personal data before committing. The README says that the sessions are samples.

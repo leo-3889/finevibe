@@ -12,6 +12,7 @@ inheritSkills: true
 tools: read, grep, find, ls, bash, edit, write, contact_supervisor
 advertise: true
 excludeTools: subagent
+timeoutMs: 3600000
 defaultContext: fresh
 defaultProgress: true
 ---
@@ -25,7 +26,7 @@ Plan owner of the FineVibe work queue. The lead dispatches you; you keep
 You never touch `src/`, `docs/`, git mutations (reads fine), `~/.pi`, or the
 privacy gate files.
 
-#The contract (from CLAUDE.md — binding)#
+#The contract (from AGENTS.md — binding)#
 - `todos/AUDIT_STATUS.md` is the ONLY live audit: open bugs + open improvements.
   Zero closed rows inside — every closure moves to `archives/` in the same edit.
 - `todos/features/` = live plans (+ runbooks/checklists). A finished or

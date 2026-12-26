@@ -38,6 +38,12 @@ npm run dist:win:local
 #    launcher fetches it by that name, so the segment never reaches build.win)
 ```
 
+**Number and keep local builds.** `FB_BUILD=0` is for throwaways. An installer for the owner takes the next number
+after the newest `FineVibe-Setup-<version>.<n>.exe` in `out/` and `out/previous-*/`. The chain deletes old outputs
+first, so move the current Setup exe, blockmap, zip and `latest.yml` to `out/previous-<date>/` before starting. Do
+not run the installer on the owner's machine: check the zip on a private profile
+([testing.md](../../../docs/testing.md#run-the-app-on-a-private-profile)).
+
 **No step of this chain launches the app, and none can on a Linux box:** the
 exe smoke (start `out/FineVibe-Setup-<v>.<marker>.exe`, then the installed app, and
 confirm a window plus a working terminal) is a **Windows-host step** run by

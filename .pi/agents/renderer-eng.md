@@ -12,6 +12,7 @@ inheritSkills: true
 tools: read, grep, find, ls, bash, edit, write, contact_supervisor
 advertise: true
 excludeTools: subagent
+timeoutMs: 3600000
 defaultContext: fresh
 defaultProgress: true
 ---
